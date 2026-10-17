@@ -3,3 +3,5 @@ dist/
 *.log
 .env
 .DS_Store
+# 本机临时探查区：一次性测试脚本与调试产物，永不入库（沿用孵化项目 RpaPhaseTwo 的 tmp/ 惯例）
+tmp/
