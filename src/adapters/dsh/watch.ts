@@ -9,6 +9,13 @@
  * 4. 竞态处理：fingerprint 前后比对 + 最多一次有界重读（EN04 实测执行窗高频写日志会撞读取竞态）；
  * 5. 输出合同：`watching: …` → `MONITOR_READY {…JSON…}` → `RESULT: waited=…s …`，与 Python 逐字对齐。
  *
+ * 3.5b deadline 分级扩展（对 Python 原型校验域的有意放宽，默认值不变）：
+ * - deadline 校验域 (0,280] → (0,900]，默认仍 280；分级口径（CLI usage 与 MCP sessionWatch 描述同步文档化）：
+ *   ≤280 短查 / ≤600 常规批次 / ≤900 长任务；>280 的取值仅建议用于长任务看守且须压低 interval；
+ * - idle_stall 校验域从「仅 ≥0」收紧为：0=关闭 或 (0,870] 且必须 < deadline（闲置判定早于总时限收敛，
+ *   避免 deadline 到期与 idle 判定在同一时刻竞争出口）；默认仍 240（280 短查档内自洽）。
+ * - D7 参数只增不改名：--deadline/--idle-stall 名称与默认值均未变，仅校验域变化。
+ *
  * zstd 解压选型（阶段 2 第一项实测，2026-10-18，样本=真实 session.v4.jsonl.zstd）：
  * - DSH 日志是【多帧 zstd 拼接】（追加式写入，每批一帧；实测 39KB 样本 7 帧、161KB 样本 68 帧）；
  * - Node 内置 zlib zstd（v22.15+/v24，zstdDecompressSync/zstdDecompress/createZstdDecompress）
@@ -101,11 +108,11 @@ export interface WatchArgs {
   cwd: string;
   /** 轮次起点游标（发送本轮指令前冻结；--once 未提供时为 -1） */
   afterSeq: number;
-  /** 总时长上限秒（校验域 (0,280]，默认 280） */
+  /** 总时长上限秒（3.5b 校验域 (0,900]，默认 280；分级：≤280 短查 / ≤600 常规 / ≤900 长任务） */
   deadline: number;
   /** 轮询间隔秒（校验域 (0,20]，默认 20） */
   interval: number;
-  /** 无新事件判定阈值秒（默认 240；0=关闭） */
+  /** 无新事件判定阈值秒（3.5b：默认 240；0=关闭；否则须 ∈(0,870] 且 < deadline） */
   idleStall: number;
   /** 单次巡检形态（立时返回当前状态） */
   once: boolean;
@@ -602,8 +609,9 @@ export async function watchSession(args: WatchArgs): Promise<string> {
 
 /**
  * CLI 参数解析与校验（对齐 argparse L251-267 的规则与语序）：
- * 必填 session-dir/session-id/cwd；deadline∈(0,280]、interval∈(0,20]、idle-stall≥0；
- * 持续监控必须显式提供冻结的 after-seq，--once 缺省 -1。
+ * 必填 session-dir/session-id/cwd；3.5b 分级域：deadline∈(0,900]、interval∈(0,20]、
+ * idle-stall 为 0（关闭）或 ∈(0,870] 且 < deadline；持续监控必须显式提供冻结的 after-seq，
+ * --once 缺省 -1。
  */
 export function parseWatchArgs(argv: readonly string[]): ParsedWatchArgs {
   let sessionDir: string | undefined;
@@ -672,9 +680,13 @@ export function parseWatchArgs(argv: readonly string[]): ParsedWatchArgs {
     }
   }
 
-  // Python L260：域校验（语序对齐：deadline → interval → idle-stall 合并为一条文案）
-  if (!(0 < deadline && deadline <= 280) || !(0 < interval && interval <= 20) || idleStall < 0) {
-    return { ok: false, error: 'deadline须在(0,280]、interval须在(0,20]、idle-stall不能为负' };
+  // 3.5b 分级域校验（语序对齐：deadline → interval → idle-stall 合并为一条文案）：
+  // deadline (0,900]；interval (0,20]；idle-stall 0=关闭，否则 (0,870] 且须早于 deadline 收敛
+  if (!(0 < deadline && deadline <= 900) || !(0 < interval && interval <= 20)) {
+    return { ok: false, error: 'deadline须在(0,900]、interval须在(0,20]' };
+  }
+  if (idleStall < 0 || idleStall > 870 || (idleStall > 0 && idleStall >= deadline)) {
+    return { ok: false, error: 'idle-stall须为0（关闭）或(0,870]内且小于deadline' };
   }
   // Python L262-267：after-seq 缺省逻辑（持续监控必须显式冻结）
   if (afterSeq === undefined) {

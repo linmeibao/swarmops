@@ -1,22 +1,41 @@
 #!/usr/bin/env node
 /**
- * SwarmOps · CLI 入口（阶段 3 实现）
+ * SwarmOps · CLI 入口（阶段 3 实现；3.5b 增补 register + init 模板接入 + watch 分级）
  *
- * 三命令（bin=swarmops，npx 零安装试用）：
- * - swarmops init [目录]     项目内建 .agents/ 骨架 + 填空式计划文档模板（幂等：已有 PLAN.md 不覆盖）
+ * 四命令（bin=swarmops，npx 零安装试用）：
+ * - swarmops init [目录]     项目内建 .agents/ 骨架 + 模板填充（3.5b：优先复制包内 templates/*.tmpl
+ *                            并填充 {{PROJECT_NAME}} 等占位符；templates 缺失时退回内置模板。幂等：已存在不覆盖）
  * - swarmops status [--cwd X] 列当前工作区会话状态（复用 sessionList，按 cwd 过滤）
  * - swarmops watch [...]     看守（参数与输出合同对齐 watch_session.py：--once/持续均支持，
- *                            watching → MONITOR_READY → RESULT 行逐字同构；--once 等价 MCP sessionWatch）
+ *                            watching → MONITOR_READY → RESULT 行逐字同构；--once 等价 MCP sessionWatch；
+ *                            3.5b：deadline 分级 (0,900]，280 短查/600 常规/900 长任务，默认仍 280）
+ * - swarmops register [--write] [--yes]
+ *                            生成 DSH MCP 注册配置片段+粘贴指引+新机器五步（3.5b 新增）；
+ *                            --write 直写宿主 cordis.patch.yml（写前卡片确认/TTY 交互、自动备份、
+ *                            UTF-8 无 BOM、写后回读验证中文完好；agent 场景经用户确认后加 --yes）
  *
- * 退出码：0 成功；1 运行错误（RPC/日志读取失败）；2 用法错误（未知命令/参数）。
+ * 退出码：0 成功；1 运行错误（RPC/日志读取失败/写入验证失败）；2 用法错误（未知命令/参数/未确认）。
  * 传播承诺（第一小时体验）：npx swarmops init → 2~5 分钟出 .agents 骨架 → 对 Agent 说"按流水线跑任务1"。
  */
 
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createInterface } from 'node:readline';
+import { createRequire } from 'node:module';
 
 import { DshAuth, DshRpc, DshSessions, parseWatchArgs, samePath, watchSession } from './index.js';
 import type { SessionInfo } from './core/types.js';
+
+/** 包版本（单一来源=package.json；读不到时降级占位，不阻塞命令） */
+const SWARMOPS_VERSION: string = (() => {
+  try {
+    const require = createRequire(import.meta.url);
+    return (require('../package.json') as { version: string }).version;
+  } catch {
+    return '(unknown)';
+  }
+})();
 
 /** 从会话条目取 cwd：顶层优先（2026-10-17 上游漂移后 cwd 在条目顶层）、投影兜底（旧版 DSH） */
 function sessionCwdOf(session: SessionInfo): string | null {
@@ -32,19 +51,28 @@ function usage(): string {
     'swarmops — 多会话 Agent 流水线的运维与治理层（v1 仅 DSH）',
     '',
     '用法:',
-    '  swarmops init [目录]        项目内建 .agents/ 骨架 + 填空式计划文档模板（默认当前目录）',
+    '  swarmops init [目录]        项目内建 .agents/ 骨架 + 模板填充（默认当前目录；幂等不覆盖）',
     '  swarmops status [--cwd X]   列工作区会话状态（--cwd 默认当前目录）',
     '  swarmops watch [参数...]    会话日志看守（参数对齐 watch_session.py，见下）',
+    '  swarmops register           生成 DSH MCP 注册配置片段+新机器五步指引（--write 直写宿主配置）',
     '',
-    'watch 参数（与 Python 原型 watch_session.py 一致）:',
+    'watch 参数（与 Python 原型 watch_session.py 一致；3.5b 分级扩展）:',
     '  --session-dir <目录>   会话日志目录（…\\sessions\\--<cwd化名>--\\session-<id>\\）【必填】',
-    '  --session-id <uuid>    会话 UUID【必填】',
+    '  --session-id <uuid>    会话 UUID【必填】（与日志头 id 一致，DSH 实测为 session-<uuid> 全形态）',
     '  --cwd <目录>           锁定工作区 cwd【必填】',
     '  --after-seq <n>        轮次起点游标（持续看守必填；--once 缺省 -1）',
     '  --once                 立时巡检一次即返回（等价 MCP sessionWatch）',
-    '  --deadline <s>         总时长上限秒（(0,280]，默认 280）',
+    '  --deadline <s>         总时长上限秒（(0,900]，默认 280）',
+    '                         分级表：≤280 短查 / ≤600 常规批次 / ≤900 长任务',
+    '                         （>280 建议仅用于长任务看守，并压低 --interval；默认档不变）',
     '  --interval <s>         轮询间隔秒（(0,20]，默认 20）',
-    '  --idle-stall <s>       无新事件判定阈值秒（默认 240；0=关闭）',
+    '  --idle-stall <s>       无新事件判定阈值秒（默认 240；0=关闭；须 ∈(0,870] 且 < deadline）',
+    '',
+    'register 参数:',
+    '  --write                把 MCP 注册条目直写进宿主 cordis.patch.yml（默认只输出片段到 stdout）',
+    '                         写入前需确认（TTY 交互确认；非交互走用户卡片确认后加 --yes）；',
+    '                         写入自动备份原文件、UTF-8 无 BOM、写后回读验证中文完好，失败自动还原',
+    '  --yes                  跳过交互确认（仅在用户已明确确认后使用）',
     '',
     '退出码: 0 成功 / 1 运行错误 / 2 用法错误',
   ].join('\n');
@@ -119,7 +147,84 @@ function writeTextFile(file: string, content: string): void {
   }
 }
 
-/** cmdInit：建 .agents/ 骨架 + 填空式计划文档（幂等：已有 PLAN.md 不覆盖） */
+/** 仅在文件不存在时写入（幂等：已存在返回 false 且不改动）；UTF-8 无 BOM */
+function writeNewFile(file: string, content: string): boolean {
+  if (existsSync(file)) return false;
+  try {
+    writeFileSync(file, content, { encoding: 'utf8', flag: 'wx' });
+    return true;
+  } catch (err) {
+    throw new Error(`写入 ${file} 失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * 模板目录解析（3.5b init 接入 templates/）：
+ * 环境变量 SWARMOPS_TEMPLATES_DIR 覆盖（测试/定制注入）> 包根 templates/（3.5a 交付物）。
+ * 包根由 dist/cli.js 位置推导：dist 的上一级；源码态运行时同样按上级目录推导。
+ */
+function resolveTemplatesDir(): string {
+  const override = process.env['SWARMOPS_TEMPLATES_DIR'];
+  if (override !== undefined && override !== '') return resolve(override);
+  const here = dirname(fileURLToPath(import.meta.url)); // <包根>/dist（或 <包根>/src）
+  return join(dirname(here), 'templates');
+}
+
+/** 枚举模板目录下的 *.tmpl（目标名=去 .tmpl 后缀，如 PLAN.md.tmpl → PLAN.md） */
+function listTemplates(dir: string): Array<{ src: string; dest: string }> {
+  if (!existsSync(dir)) return [];
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((name) => name.endsWith('.tmpl'))
+    .map((name) => ({ src: join(dir, name), dest: name.slice(0, -'.tmpl'.length) }));
+}
+
+/**
+ * 占位符填充：{{KEY}} 大写键按映射替换；未知键原样保留并收集（不猜测值冒充——
+ * 未知键由使用者手填，init 输出里列出待填键名）。
+ */
+function fillTemplate(text: string, values: Record<string, string>): { text: string; unknownKeys: string[] } {
+  const unknown = new Set<string>();
+  const out = text.replace(/\{\{([A-Z0-9_]+)\}\}/g, (whole, key: string) => {
+    if (key in values) return values[key];
+    unknown.add(key);
+    return whole;
+  });
+  return { text: out, unknownKeys: [...unknown].sort() };
+}
+
+/** 3.5a 模板合同补充键：默认 .agents/ 落位路径（AGENT_GUIDE 占位符约定，总调度裁决「以模板实际内容为准」） */
+function pathTemplateValues(agentsDir: string): Record<string, string> {
+  return {
+    PLAYBOOK_PATH: join(agentsDir, 'PLAYBOOK.md'),
+    PLAN_PATH: join(agentsDir, 'PLAN.md'),
+    HANDOFF_PATH: join(agentsDir, 'HANDOFF.md'),
+    CLI_NAME: 'swarmops',
+  };
+}
+
+/** init 场景的内置占位符映射（模板交给 3.5a，占位符合同以模板实际使用为准，缺的键原样保留） */
+function builtinTemplateValues(targetDir: string, agentsDir: string): Record<string, string> {
+  return {
+    PROJECT_NAME: basename(targetDir),
+    PROJECT_ROOT: targetDir,
+    SWARMOPS_VERSION: SWARMOPS_VERSION,
+    DATE: new Date().toISOString().slice(0, 10),
+    ...pathTemplateValues(agentsDir),
+  };
+}
+
+/**
+ * cmdInit：建 .agents/ 骨架 + 填充模板（3.5b）。
+ * 模板来源：包内 templates/*.tmpl（3.5a 交付：PLAN.md.tmpl/AGENT_GUIDE.md.tmpl/HANDOFF.md.tmpl），
+ * 复制进 .agents/ 并填充 {{PROJECT_NAME}} 等占位符；templates 缺失时 PLAN.md 退回内置模板。
+ * 幂等合同不变：任何已有文件一律不覆盖（flag:'wx' 双保险）。
+ */
 async function cmdInit(args: string[]): Promise<number> {
   const targetDir = resolve(args[0] ?? '.');
   const agentsDir = join(targetDir, '.agents');
@@ -137,22 +242,364 @@ async function cmdInit(args: string[]): Promise<number> {
   }
   // 空目录占位（sessions/ 暂无内容）
   writeTextFile(join(agentsDir, 'sessions', '.gitkeep'), '');
-  // 计划文档模板与目录说明（flag:'wx' 双保险：绝不覆盖已有文件）
-  writeTextFile(join(agentsDir, 'README.md'), AGENTS_README);
-  writeTextFile(planFile, PLAN_TEMPLATE);
+  // 目录说明
+  writeNewFile(join(agentsDir, 'README.md'), AGENTS_README);
+
+  // 模板填充（3.5b）：优先包内 templates/，缺失退回内置 PLAN 模板；
+  // docs/PLAYBOOK.md 随模板落盘 .agents/（PLAYBOOK L5 合同「模板与方法论落入项目 .agents/」；
+  // AGENT_GUIDE 指针表与 {{PLAYBOOK_PATH}} 默认值均指向 .agents/PLAYBOOK.md，缺源不阻塞 init）
+  const templatesDir = resolveTemplatesDir();
+  const templates = listTemplates(templatesDir);
+  const values = builtinTemplateValues(targetDir, agentsDir);
+  const written: string[] = [];
+  const unknownKeyReport = new Map<string, string[]>(); // 文件 → 未填充键
+
+  const playbookSource = join(dirname(templatesDir), 'docs', 'PLAYBOOK.md');
+  if (existsSync(playbookSource)) {
+    if (writeNewFile(join(agentsDir, 'PLAYBOOK.md'), readFileSync(playbookSource, 'utf8'))) {
+      written.push('PLAYBOOK.md');
+    }
+  }
+
+  if (templates.length > 0) {
+    // AGENT_GUIDE 单独落位（模板注释合同，3.5a）：项目根有 AGENTS.md → 落独立片段
+    // .agents/AGENT_GUIDE.md 供手工拼接（init 不自动改用户根文件）；根无 → 直接创建
+    // .agents/AGENTS.md（新项目零根文件侵入，AGENT_GUIDE 内容即该文件正文）。
+    const guideTemplate = templates.find((t) => t.dest === 'AGENT_GUIDE.md');
+    for (const template of templates) {
+      if (template === guideTemplate) continue;
+      const destFile = join(agentsDir, template.dest);
+      const raw = readFileSync(template.src, 'utf8');
+      const filled = fillTemplate(raw, values);
+      if (writeNewFile(destFile, filled.text)) {
+        written.push(template.dest);
+        if (filled.unknownKeys.length > 0) unknownKeyReport.set(template.dest, filled.unknownKeys);
+      }
+    }
+    if (guideTemplate !== undefined) {
+      const filledGuide = fillTemplate(readFileSync(guideTemplate.src, 'utf8'), values);
+      const rootAgentsFile = join(targetDir, 'AGENTS.md');
+      const guideDest = existsSync(rootAgentsFile) ? 'AGENT_GUIDE.md' : 'AGENTS.md';
+      if (writeNewFile(join(agentsDir, guideDest), filledGuide.text)) {
+        written.push(guideDest);
+        if (filledGuide.unknownKeys.length > 0) unknownKeyReport.set(guideDest, filledGuide.unknownKeys);
+      }
+    }
+  }
+  if (!existsSync(planFile)) {
+    const planTemplate = templates.find((t) => t.dest === 'PLAN.md');
+    const planBody =
+      planTemplate !== undefined
+        ? fillTemplate(readFileSync(planTemplate.src, 'utf8'), values).text
+        : PLAN_TEMPLATE;
+    writeNewFile(planFile, planBody);
+  }
 
   console.log(`已生成 .agents/ 骨架于 ${agentsDir}`);
-  console.log('  .agents/PLAN.md     填空式流水线计划（先填空）');
+  console.log(`  .agents/PLAN.md     流水线计划（${templates.some((t) => t.dest === 'PLAN.md') ? 'templates/PLAN.md.tmpl 填充' : '内置模板，先填空'}）`);
+  if (written.includes('PLAYBOOK.md')) {
+    console.log('  .agents/PLAYBOOK.md 方法论主文档（docs/PLAYBOOK.md 落盘副本）');
+  } else if (!existsSync(join(agentsDir, 'PLAYBOOK.md'))) {
+    console.log(`  ! 未发现 ${playbookSource}——.agents/ 无方法论副本，AGENT_GUIDE 指针待手指向`);
+  }
+  for (const name of written.filter((n) => !['PLAN.md', 'PLAYBOOK.md', 'AGENT_GUIDE.md', 'AGENTS.md'].includes(n))) {
+    console.log(`  .agents/${name.padEnd(19)} templates/${name}.tmpl 填充`);
+  }
+  if (written.includes('AGENTS.md')) {
+    console.log('  .agents/AGENTS.md   新会话第一读指引（AGENT_GUIDE 模板填充；项目根尚无 AGENTS.md，直接生效）');
+  } else if (written.includes('AGENT_GUIDE.md')) {
+    console.log('  .agents/AGENT_GUIDE.md  新会话指引片段（项目根已有 AGENTS.md——按模板注释手工拼接，init 不改根文件）');
+  }
+  for (const [file, keys] of unknownKeyReport) {
+    console.log(`  ! .agents/${file} 有待手填占位符：${keys.join(', ')}（init 不猜测值）`);
+  }
   console.log('  .agents/README.md   目录职责说明');
   console.log('  .agents/session/    交接档目录（收口产物）');
   console.log('  .agents/plans/      批次计划与决策记录');
   console.log('  .agents/sessions/   会话登记');
   console.log('  .agents/audit/      本机审计产物（建议 .gitignore）');
+  if (templates.length === 0) {
+    console.log(`  （未发现模板目录 ${templatesDir}——PLAN.md 用内置模板；装好 SwarmOps 包后 templates/ 随包分发）`);
+  }
   console.log('');
   console.log('下一步（第一小时体验路径）：');
-  console.log('  1. 填 PLAN.md 的 <尖括号> 占位；');
+  console.log('  1. 填 PLAN.md 的 <尖括号>/{{占位符}}；');
   console.log('  2. 对 Agent 说："按流水线跑任务1"→ 自动开窗/待命/开工/看守；');
   console.log('  3. 第一个批次收口后，交接档落 .agents/session/。');
+  return 0;
+}
+
+/** ============ swarmops register ============ */
+
+/**
+ * DSH MCP 注册配置文件路径（3.5b 实测探明，2026-10-18）：
+ * %APPDATA%\dsh-desktop\harness\profiles\web\cordis.patch.yml —— DSH web profile 的 patch 层
+ * （cordis.yml 本体由 DSH 管理，明确注释"Edit cordis.patch.yml, not this file"）。
+ * 顶层 YAML 数组；MCP server 经首个 `- insert:` 条目注入列表，条目形态（本机 5 个 stdio 实锤）：
+ *   - id: mcp-<名>
+ *     name: '@deepseek-ai/dsh-mcp-client'
+ *     config: { transport: stdio, serverName: <名>, command: <可执行>, args: [...] }
+ * APPDATA 可注入（测试伪造宿主目录；跨平台退回 ~/AppData/Roaming）。
+ */
+function resolveDshPatchFile(): string {
+  const appData = process.env['APPDATA'] ?? join(process.env['HOME'] ?? process.env['USERPROFILE'] ?? '', 'AppData', 'Roaming');
+  return join(appData, 'dsh-desktop', 'harness', 'profiles', 'web', 'cordis.patch.yml');
+}
+
+/**
+ * dist/mcp/server.js 绝对路径推导（MCP server 启动形态 = node <dist>/mcp/server.js，stdio）。
+ * CLI 编译产物在 dist/cli.js，server 在 dist/mcp/server.js；源码态运行时给出构建提示。
+ */
+function resolveServerJs(): { path: string; exists: boolean; needsBuild: boolean } {
+  const here = dirname(fileURLToPath(import.meta.url)); // <包根>/dist
+  const pkgRoot = dirname(here);
+  const serverJs = join(pkgRoot, 'dist', 'mcp', 'server.js');
+  const exists = existsSync(serverJs);
+  return { path: serverJs, exists, needsBuild: !exists };
+}
+
+/** MCP 注册条目 YAML 文本（形态对齐本机 mcp-memory/playwright 等实测条目；单引号内 Windows 路径原样） */
+function buildMcpEntryText(serverJsPath: string): string {
+  return [
+    `- id: mcp-swarmops`,
+    `  name: '@deepseek-ai/dsh-mcp-client'`,
+    `  config:`,
+    `    transport: stdio`,
+    `    serverName: swarmops`,
+    `    command: node`,
+    `    args: [ '${serverJsPath}' ]`,
+  ].join('\n');
+}
+
+/** 条目文本按指定缩进整块缩进（顶层条目 0 缩进 → insert 列表内条目缩进） */
+function indentBlock(block: string, spaces: number): string {
+  const pad = ' '.repeat(spaces);
+  return block
+    .split('\n')
+    .map((line) => (line === '' ? line : pad + line))
+    .join('\n');
+}
+
+/**
+ * 把 MCP 条目插入 cordis.patch.yml 文本（只做文本级拼接，不引 YAML 库；写后回读验证兜底）：
+ * - 已含 mcp-swarmops 条目 → 返回 null（由调用方走幂等分支）；
+ * - 有 `- insert:` 条目 → 在其插入列表尾部追加（列表内条目缩进取样，缺省 4 空格）；
+ * - 无 `- insert:` → 在首个顶层条目之前新建整个 insert 块。
+ */
+function insertMcpEntryIntoText(text: string, entryBlock: string): { text: string; insertedLines: number; mode: 'insert-list' | 'new-insert' } | null {
+  const lines = text.split('\n');
+  const already = lines.some((line) => /^\s*- id: mcp-swarmops\s*$/.test(line));
+  if (already) return null;
+
+  const insertIdx = lines.findIndex((line) => /^- insert:\s*$/.test(line));
+  if (insertIdx >= 0) {
+    // insert 列表范围：insert 行之后，直到第一个"非空且缩进≤1"的行（顶层新条目）或 EOF；
+    // 空行与缩进注释跳过继续（属于列表排版）
+    let end = insertIdx + 1;
+    while (end < lines.length) {
+      const line = lines[end];
+      if (line.trim() === '') { end += 1; continue; }
+      const indent = line.length - line.trimStart().length;
+      if (indent <= 1) break;
+      end += 1;
+    }
+    // 列表内条目缩进取样（取列表中第一个 "- id:" 前导空格数）
+    let indentSample = 4;
+    for (let i = insertIdx + 1; i < end; i += 1) {
+      const m = lines[i].match(/^(\s+)- id:/);
+      if (m) { indentSample = m[1].length; break; }
+    }
+    const entryLines = indentBlock(entryBlock, indentSample).split('\n');
+    lines.splice(end, 0, ...entryLines);
+    return { text: lines.join('\n'), insertedLines: entryLines.length, mode: 'insert-list' };
+  }
+
+  // 无 insert 条目：在首个顶层条目（非注释的 "- " 行）之前插入完整 insert 块；全文只有注释/空行时追加末尾
+  let anchor = lines.findIndex((line) => !line.trimStart().startsWith('#') && line.trimStart().startsWith('- '));
+  if (anchor < 0) anchor = lines.length;
+  const insertBlock = [`- insert:`, indentBlock(entryBlock, 4)].join('\n');
+  const entryLines = insertBlock.split('\n');
+  lines.splice(anchor, 0, ...entryLines);
+  return { text: lines.join('\n'), insertedLines: entryLines.length, mode: 'new-insert' };
+}
+
+/** 中文锚点提取（写后回读验证用）：含非 ASCII 字符的行截片段，最多 8 条 */
+function extractChineseAnchors(text: string): string[] {
+  const anchors: string[] = [];
+  for (const line of text.split('\n')) {
+    if (anchors.length >= 8) break;
+    if (/[^\x00-\x7F]/.test(line) && line.trim() !== '') {
+      anchors.push(line.trim().slice(0, 30));
+    }
+  }
+  return anchors;
+}
+
+/**
+ * 写入后回读验证（配置文件编码铁律落地）：字节级 UTF-8 无 BOM + 中文锚点完好 + 新条目在位。
+ * 任一失败返回失败原因（调用方用备份还原）。
+ */
+function verifyWrittenFile(filePath: string, beforeBytes: number, anchors: string[]): string | null {
+  let buf: Buffer;
+  try {
+    buf = readFileSync(filePath);
+  } catch (err) {
+    return `回读失败：${err instanceof Error ? err.message : String(err)}`;
+  }
+  if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return '回读验证失败：文件带 UTF-8 BOM（要求无 BOM）';
+  }
+  const text = buf.toString('utf8');
+  for (const anchor of anchors) {
+    if (!text.includes(anchor)) {
+      return `回读验证失败：中文锚点丢失「${anchor.slice(0, 15)}…」`;
+    }
+  }
+  if (!text.includes('- id: mcp-swarmops')) {
+    return '回读验证失败：mcp-swarmops 条目未在写入后文件中找到';
+  }
+  if (buf.length <= beforeBytes) {
+    return `回读验证失败：文件字节数未增长（写入前 ${beforeBytes}，写入后 ${buf.length}）`;
+  }
+  return null;
+}
+
+/** TTY 交互确认（--write 默认路径；非 TTY 由调用方拒绝） */
+function confirmViaTTY(prompt: string): Promise<boolean> {
+  return new Promise((resolveConfirm) => {
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    rl.question(prompt, (answer) => {
+      rl.close();
+      resolveConfirm(answer.trim().toLowerCase() === 'yes');
+    });
+  });
+}
+
+/**
+ * cmdRegister：生成 DSH MCP 注册配置片段 + 粘贴指引 + 新机器五步摘要（3.5b 新增）。
+ * 默认只输出到 stdout（零写入）；--write 直写宿主 cordis.patch.yml：
+ * 确认门（TTY 交互 / agent 场景用户确认后 --yes）→ 自动备份 → UTF-8 无 BOM 写入 →
+ * 回读验证（BOM/中文锚点/条目在位/字节增长），任一失败用备份自动还原并报错。
+ */
+async function cmdRegister(args: string[]): Promise<number> {
+  let write = false;
+  let yes = false;
+  for (const arg of args) {
+    if (arg === '--write') write = true;
+    else if (arg === '--yes') yes = true;
+    else {
+      console.error(`register：未知参数 ${arg}（仅支持 --write、--yes）`);
+      return 2;
+    }
+  }
+
+  const server = resolveServerJs();
+  const patchFile = resolveDshPatchFile();
+  const entryBlock = buildMcpEntryText(server.path);
+  const HOST_FILE = '%APPDATA%\\dsh-desktop\\harness\\profiles\\web\\cordis.patch.yml';
+
+  console.log('SwarmOps · DSH MCP 注册配置（3.5b 实测探明形态）');
+  console.log('');
+  console.log(`宿主配置文件：${HOST_FILE}`);
+  console.log(`本机实际路径：${patchFile}${existsSync(patchFile) ? '' : '（未发现——新机器需先安装 DSH 桌面端并启动过一次）'}`);
+  console.log(`server 启动形态：node ${server.path}（stdio）`);
+  if (!server.exists) {
+    console.log('  ! dist/mcp/server.js 不存在——请先 npm run build（或重装 swarmops 包）');
+  }
+  console.log('');
+  console.log('把以下条目加进宿主配置文件顶部的 `- insert:` 列表（无则新建一个）：');
+  console.log('');
+  for (const line of indentBlock(entryBlock, 4).split('\n')) {
+    console.log(line);
+  }
+  console.log('');
+  console.log('粘贴指引：条目插入 `- insert:` 之后、下一个顶层 `- id:` 之前，缩进与既有 mcp- 条目对齐');
+  console.log('         （4 空格起，config 内层再缩 2）；serverName 即会话内工具前缀（mcp__swarmops__*）。');
+  console.log('');
+  console.log('新机器五步（装包后即可跑流水线）：');
+  console.log('  1. 装 Node >= 20.19（https://nodejs.org；node -v 核对）；');
+  console.log('  2. 安装 SwarmOps：npm i -g swarmops（或 npx swarmops 零安装试用）；');
+  console.log('  3. 注册 MCP：swarmops register → 把上面条目贴进宿主配置的 insert: 列表；');
+  console.log('     或 swarmops register --write 自动写入（写前自动备份，写后回读验证中文）；');
+  console.log('  4. 重启 DSH（桌面端完全退出再启动，patch 层重新生效）；');
+  console.log('  5. 新会话验证：swarmops status 能列会话 → swarmops init 建项目骨架 →');
+  console.log('     对 Agent 说"按流水线跑任务1"。');
+
+  if (!write) {
+    console.log('');
+    console.log('（默认只输出片段不写入；确认后可加 --write 直写宿主配置）');
+    return 0;
+  }
+
+  // ---- --write 路径 ----
+  if (!existsSync(patchFile)) {
+    console.error(`register --write：宿主配置文件不存在（${patchFile}）——新机器先安装并启动一次 DSH 再注册，或按上面片段手工粘贴。`);
+    return 1;
+  }
+
+  const originalBytes = readFileSync(patchFile);
+  const originalText = originalBytes.toString('utf8');
+  const insertResult = insertMcpEntryIntoText(originalText, entryBlock);
+  if (insertResult === null) {
+    console.log(`已注册：${patchFile} 中已存在 mcp-swarmops 条目——register 幂等，不重复写入。`);
+    return 0;
+  }
+
+  // 确认门：TTY 交互确认；非交互（agent 场景）必须显式 --yes（表示用户已走卡片确认）
+  if (!yes) {
+    if (!process.stdin.isTTY) {
+      console.error('register --write：非交互环境需要用户确认——请在会话确认卡片获得用户同意后加 --yes 重跑。');
+      return 2;
+    }
+    console.log('');
+    console.log(`即将写入：${patchFile}`);
+    console.log(`写入方式：在 ${insertResult.mode === 'insert-list' ? '既有 insert: 列表尾部' : '文件首部新建 insert: 块'}追加 ${insertResult.insertedLines} 行（mcp-swarmops 条目）`);
+    console.log(`自动备份：${patchFile}.bak-<时间戳>-swarmops-register`);
+    const confirmed = await confirmViaTTY('确认写入？输入 yes 继续，其他任意键放弃：');
+    if (!confirmed) {
+      console.log('已放弃写入（未做任何修改）。');
+      return 2;
+    }
+  }
+
+  // 写前自动备份（字节级复制原文件）
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  const backupFile = `${patchFile}.bak-${stamp}-swarmops-register`;
+  try {
+    writeFileSync(backupFile, originalBytes);
+  } catch (err) {
+    console.error(`register --write：备份失败（${backupFile}）——${err instanceof Error ? err.message : String(err)}，已中止写入。`);
+    return 1;
+  }
+
+  // UTF-8 无 BOM 写入（Node utf8 编码默认无 BOM）
+  const newText = insertResult.text;
+  try {
+    writeFileSync(patchFile, newText, { encoding: 'utf8' });
+  } catch (err) {
+    writeFileSync(patchFile, originalBytes); // 写失败即还原
+    console.error(`register --write：写入失败并已还原原文件——${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+
+  // 写后回读验证（中文锚点/BOM/条目在位）；失败自动还原
+  const anchors = extractChineseAnchors(originalText);
+  const failure = verifyWrittenFile(patchFile, originalBytes.length, anchors);
+  if (failure !== null) {
+    try {
+      writeFileSync(patchFile, originalBytes);
+      console.error(`register --write：${failure}——已用备份还原原文件（${backupFile}）。`);
+    } catch (restoreErr) {
+      console.error(`register --write：${failure}——且还原失败，请手工用备份恢复：${backupFile}（${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}）`);
+    }
+    return 1;
+  }
+
+  console.log('');
+  console.log(`写入完成：${patchFile}`);
+  console.log(`  备份：${backupFile}`);
+  console.log('  验证：UTF-8 无 BOM ✓ 中文锚点完好 ✓ mcp-swarmops 条目在位 ✓');
+  console.log('  生效：重启 DSH 后 patch 层重新加载，会话内工具前缀 mcp__swarmops__*。');
   return 0;
 }
 
@@ -187,7 +634,11 @@ async function cmdStatus(args: string[]): Promise<number> {
     return 2;
   }
 
-  const sessions = new DshSessions(new DshRpc(new DshAuth()));
+  // SWARMOPS_HARNESS_LOG：测试注入口（假日志→mock DSH web，探针不依赖真实 DSH 运行时）；
+  // 未设置时走默认推导，生产行为零变化（与 mcp/server.ts 的注入点对齐）
+  const harnessLogOverride = process.env['SWARMOPS_HARNESS_LOG'];
+  const auth = new DshAuth({ harnessLogPath: harnessLogOverride !== undefined && harnessLogOverride !== '' ? harnessLogOverride : undefined });
+  const sessions = new DshSessions(new DshRpc(auth));
   const all = await sessions.sessionList();
 
   const rows: StatusRow[] = [];
@@ -260,6 +711,8 @@ async function main(): Promise<number> {
       return await cmdStatus(argv.slice(1));
     case 'watch':
       return await cmdWatch(argv.slice(1));
+    case 'register':
+      return await cmdRegister(argv.slice(1));
     default:
       console.error(`未知命令：${command}`);
       console.error(usage());

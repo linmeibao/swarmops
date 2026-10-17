@@ -490,8 +490,9 @@ const TOOLS: readonly Tool[] = [
   {
     name: 'sessionWatch',
     description:
-      '对会话日志做 --once 立时巡检（读一次日志返回当前六态：RUNNING/WAITING_START/TURN_END kind=completed|aborted）。'
-      + '仅巡检形态；持续看守走独立子代理（D8），不进 MCP。',
+      '对会话日志做 --once 立时巡检（读一次日志返回当前六态：RUNNING/WAITING_START/TURN_END kind=completed|aborted|error）。'
+      + '仅巡检形态；持续看守走独立子代理（D8），不进 MCP。'
+      + '持续看守 deadline 分级口径（3.5b）：≤280 短查 / ≤600 常规批次 / ≤900 长任务（秒），idle-stall 须 < deadline。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -799,7 +800,10 @@ async function handleToolCall(
 
 /** 组装并启动 stdio MCP server（dist 下由 node 直接运行本文件） */
 export async function main(): Promise<void> {
-  const auth = new DshAuth();
+  // SWARMOPS_HARNESS_LOG：测试注入口（指向假日志，让探针不依赖真实 DSH 运行时）；
+  // 未设置时走默认推导，生产行为零变化（与 auth.ts harnessLogPath 最高优先级选项衔接）。
+  const harnessLogOverride = process.env['SWARMOPS_HARNESS_LOG'];
+  const auth = new DshAuth({ harnessLogPath: harnessLogOverride !== undefined && harnessLogOverride !== '' ? harnessLogOverride : undefined });
   const rpc = new DshRpc(auth);
   const sessions = new DshSessions(rpc);
   const audit = new AuditLogger(resolveAuditRoot());
