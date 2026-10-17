@@ -44,3 +44,27 @@ export type { DshRpcOptions } from './adapters/dsh/rpc.js';
 // adapters/dsh：会话编排六工具
 export { DEFAULT_CLIENT_TIME_ZONE, DshSessions } from './adapters/dsh/sessions.js';
 export type { DshSessionsOptions } from './adapters/dsh/sessions.js';
+
+// adapters/dsh：日志看守（阶段 2；D7 只加不删追加）
+export {
+  WatchReadError,
+  classify,
+  eventCursors,
+  fingerprint,
+  parseWatchArgs,
+  readEvents,
+  readState,
+  samePath,
+  selectLog,
+  validateMetadata,
+  watchSession,
+} from './adapters/dsh/watch.js';
+export type {
+  ParsedWatchArgs,
+  WatchArgs,
+  WatchBoundaryMeta,
+  WatchCursorKind,
+  WatchFingerprint,
+  WatchState,
+  WatchStatus,
+} from './adapters/dsh/watch.js';

@@ -8,7 +8,7 @@
   },
   "main": "./dist/index.js",
   "engines": {
-    "node": ">=20"
+    "node": ">=20.19.0"
   },
   "scripts": {
     "build": "tsc",
@@ -27,5 +27,8 @@
   "devDependencies": {
     "@types/node": "^20.19.43",
     "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "@mongodb-js/zstd": "^7.0.0"
   }
 }
