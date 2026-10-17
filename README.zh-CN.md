@@ -2,15 +2,69 @@
 
 [English](README.md) | 简体中文
 
-> 为你的 Agent 会话提供运维与治理——调度、看守、验证、把关多会话 Agent 流水线。
+> 面向 DSH（DeepSeek Harness）上多会话 Agent 流水线的治理层：总调度、隔离执行窗、独立看守三权分立，附一条可回溯重放的证据链。
 
-**一句话**：给多会话 Agent 流水线装上治理层——调度者 / 执行单元 / 独立看守三权分立，授权门 + 停机门禁 + 收口双条件，全程证据可回溯。
+## 这是什么？
 
-SwarmOps 是 DSH（DeepSeek Harness）平台上的多会话 Agent 流水线**治理层**。它不与那些"把活派出去"的编排框架竞争，而是补上它们缺的那一块：授权回路、停机门禁、收口判定与可回溯的证据链。
+SwarmOps 是 DSH 平台上 Agent 集群的**治理层**。它不是把活派出去的编排框架，而是补上编排缺的那一块：授权回路、停机门禁、收口判定，以及可回溯重放的证据链。
 
-核心是分权。**调度者**拆批次、发开工令；每个批次跑在独立的**执行窗**（隔离会话）里；**独立看守**只读会话日志、原样回报边界，不解读、不决策；**人**是最终授权点。任何一方都不能替代另一方——既当看守又做决策就不再是第三方证词，既当调度又亲自执行就不再是控制点。
+你待在同一个**总调度**会话里。它为每个批次开一个隔离的**执行窗**并发开工令；一个**独立看守子代理**只读该会话日志，原样回报状态，不解读、不裁决。一批要收口，必须状态判定与交接档同时成立——人始终是最终授权点。
 
-SwarmOps 管的是集群（swarm），每个工作单元是一个会话（session）。
+```text
+一批次的一轮
+你 = 总调度（主会话，只调度不执行）
+W = 执行窗（每批一个，彼此隔离）
+V = 看守子代理（只读日志，只报状态）
+
+[1] 开窗          你: sessionCreate          -----> W: 读档待命
+[2] 冻结尾游标    你: sessionWatch --once    -----> afterSeq = N
+                   （必须早于开工令，否则证据窗
+                    会被事后改写）
+[3] 开工令        你: sessionPrompt          -----> W: 开始写代码
+                   W: 日志事件               -----> V: watch --relay
+                   V: 只报状态，不裁决
+RUNNING | WAITING_START | IDLE_STALL | TURN_END
+kind=completed | aborted | error；单棒 300s，
+总墙钟 2400s，全程沿用同一 afterSeq = N
+[4] 核验收口       you: sessionLastReply     -----> 末轮正文
+                   当且仅当双条件同时成立才算收口：
+                     [a] turn/end = completed   且
+                     [b] 冻结游标 N 之后落下新交接档
+[5] 交接档落盘归档 -> 本批收口 -> 开下一批
+```
+
+这样画的原因：看守只报状态、绝不做判断（自监自证禁令）；总调度只调度、绝不亲自执行；人是最终授权点。游标必须在开工令**之前**冻结，证据窗口才不会被事后改写；一轮要收口必须**两个**条件同时成立，`completed` 本身不算验收。
+
+## 适用谁 / 在哪用？
+
+- **你在 DSH 上跑多会话 Agent 流水线**——一个总调度会话驱动多个执行窗，"这批到底真完了吗"必须拿日志说话，而不是凭记忆。
+- **你要的是授权、停机与收口**——谁授权了什么、日志实际说了什么、这一批何时才算真正做完。
+- **它不做什么**——不是编排框架、不是工作流 DSL、不是 worker 运行时。它治理的是已经存在的会话；每个工作单元本身就是一个 DSH 会话。
+
+## 60 秒快速开始
+
+需要 Node.js >= 20.19 与一个 DSH 宿主；尚未发布 npm，从源码构建。
+
+```bash
+git clone <仓库地址> && cd swarmops && npm install && npm run build && npm link
+swarmops register --write        # 注册条目写入宿主配置，然后重启 DSH
+cd <你的项目> && swarmops init --guide-to-root   # 生成 .agents/ 与 AGENTS.md
+swarmops status --cwd <你的项目>                 # 看该工作区的会话
+swarmops watch --once --session-dir <目录> --session-id <uuid> --cwd <你的项目>
+```
+
+然后在这个项目里新开一个会话，对它说 `启动流水线。`——上面的生命周期就会自己跑起来（方法论见 `docs/PLAYBOOK.md`）。
+
+## 一批怎么跑
+
+1. **开窗**——在目标 workspace `sessionCreate`（默认预演，`confirm: true` 才真建）。
+2. **读档待命**——执行窗读完材料等开工令；`sessionSetPermission` 锁死它的权限。
+3. **冻结尾游标**——总调度在发开工令**之前**跑 `sessionWatch --once`，本轮全程沿用该 `afterSeq`。
+4. **开工令**——`sessionPrompt` 注入任务，执行窗开始写代码。
+5. **看守**——独立看守子代理跑 `swarmops watch --relay`（单棒 300 s、总墙钟 2400 s）回报六态判定。
+6. **终态证词**——`TURN_END kind=completed | aborted | error`，配 `sessionLastReply` 取末轮正文。
+7. **复核收口**——总调度按收口双条件核验：`turn/end` 为 `completed` **且**冻结游标之后落下新交接档。
+8. **归档再开**——交接档落 `.agents/session/`，本批收口，下一批开窗。
 
 ## 功能特性
 
@@ -29,7 +83,7 @@ SwarmOps 管的是集群（swarm），每个工作单元是一个会话（sessio
 ## 环境要求
 
 - **Node.js ≥ 20.19**（包内声明 `"node": ">=20.19.0"`）。
-- **DSH 宿主**——SwarmOps 是 DSH 生态工具。v1 只提供 DSH 适配器；MCP server 由 DSH 宿主以 stdio 方式拉起，CLI 读取的是 DSH 的会话日志与宿主配置。
+- **DSH 宿主**——SwarmOps 是 DSH 生态工具。v1 只提供 DSH 适配器；MCP server 由 DSH 宿主以 stdio 方式拉起，CLI 读取的是 DSH 会话日志与宿主配置。
 - **尚未发布到 npm——从源码安装。**
 
 ## 安装
@@ -52,44 +106,6 @@ npm link
 npm run build   # tsc
 npm test        # tsc && node --test "test/**/*.test.js"
 ```
-
-## 快速开始
-
-新机器四步。目标：装完包后 `init` 一条命令，新会话零指令自动加载项目的"脑"。
-
-1. **装 Node.js ≥ 20.19**（自带 npm），用 `node -v` 验证。
-
-2. **装包（发布前形态）**：
-
-   ```bash
-   git clone <仓库地址>
-   cd swarmops
-   npm install
-   npm run build
-   npm link
-   ```
-
-3. **把 MCP server 注册进 DSH 宿主**：
-
-   ```bash
-   swarmops register            # 只输出条目，自己粘贴
-   swarmops register --write    # 或直接写入（写前有确认）
-   ```
-
-   `--write` 会备份宿主文件、UTF-8 无 BOM 写入、写后回读验证，任一步失败自动还原原文件。条目落在宿主的 `cordis.patch.yml`，写完后需重启 DSH 让 patch 层重新加载。
-
-4. **给项目接线并开跑**：
-
-   ```bash
-   cd <你的项目目录>
-   swarmops init --guide-to-root
-   ```
-
-   这会建出 `.agents/`（PLAN 计划、PLAYBOOK 方法论、交接档目录、审计目录），并把 Agent 指引追加到项目根 `AGENTS.md`。`init` 是幂等的：已存在的文件一律不覆盖，同名指引节已存在则跳过不重复写。然后在新会话里对 Agent 说：
-
-   > 启动流水线。
-
-   之后流水线自动走：读档待命 → 开工令 → 执行 → 看守 → 收口复核 → 交接档落盘（方法论细则见 `docs/PLAYBOOK.md`）。
 
 ## 用法
 

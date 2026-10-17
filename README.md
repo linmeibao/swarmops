@@ -2,13 +2,70 @@
 
 English | [简体中文](README.zh-CN.md)
 
-> Operations & governance for your agent sessions — schedule, watch, verify, gatekeep multi-session agent pipelines.
+> Governance for multi-session agent pipelines on DSH (DeepSeek Harness): a dispatcher, isolated execution sessions, and an independent watcher with separated powers — plus an evidence trail you can replay.
 
-SwarmOps is the **governance layer** for multi-session agent pipelines on the DSH (DeepSeek Harness) platform. It does not compete with orchestration frameworks that move work around; it adds the part they leave out: an authorization loop, stop-the-line gates, a completion gate, and an evidence trail you can replay.
+## What is this?
 
-The core idea is separation of powers. A **dispatcher** plans batches and issues work orders. Each batch runs in its own isolated **execution session**. An **independent watcher** reads the session log and reports boundaries without interpreting them. The **human** is the final authorization point. No component can substitute for another — a watcher that also decides is no longer a third-party witness, and a dispatcher that also executes is no longer a control point.
+SwarmOps is the **governance layer** for agent swarms on the DSH platform. Not an orchestration framework that moves work around — it adds what they leave out: an authorization loop, stop-the-line gates, a completion gate, and evidence you can replay.
 
-SwarmOps manages the swarm; each worker is a session.
+You stay in one **dispatcher** session. It opens an isolated **execution session** per batch and sends work orders; an **independent watcher subagent** reads that log and reports state without judging it. A batch closes only when the verdict and a handoff document agree — and you remain the final authorization point.
+
+```text
+ONE ROUND OF A BATCH
+you = dispatcher (main session, never executes)
+W = execution session, one per batch, isolated
+V = watcher subagent, READ-ONLY, never decides
+
+[1] open window    you: sessionCreate        -----> W: reads and holds
+[2] freeze cursor  you: sessionWatch --once  -----> afterSeq = N
+                  (must happen BEFORE the order:
+                   the evidence window cannot be
+                   rewritten after the fact)
+[3] work order     you: sessionPrompt        -----> W: writes the code
+                  W: log events              -----> V: watch --relay
+                  V: state only, no verdict ->
+RUNNING | WAITING_START | IDLE_STALL | TURN_END
+kind=completed | aborted | error; 300 s per hop,
+2400 s wall clock, same afterSeq = N throughout
+[4] verify/close   you: sessionLastReply     -----> last bodies
+                  CLOSED only if the TWIN GATE holds:
+                    [a] turn/end = completed    AND
+                    [b] new handoff doc after cursor N
+[5] archive handoff -> batch closed -> next batch
+```
+
+Why it is drawn this way: the watcher reports state and never decides (self-witnessing is banned), the dispatcher schedules and never executes, and the human authorizes. The cursor is frozen *before* the work order so the evidence window cannot be rewritten after the fact, and a round needs **both** twin conditions — `completed` alone is never acceptance.
+
+## Who / where is it for?
+
+- **You run multi-session agent pipelines on DSH** — one dispatcher session driving several worker sessions, where "did that batch really finish?" must be answered from the log, not from memory.
+- **You need authorization, stop-the-line, and closure** — who authorized what, what the log actually said, and when a batch was truly done.
+- **It is not** an orchestration framework, a workflow DSL, or a worker runtime. It governs sessions that already exist; every worker is a DSH session.
+
+## 60-second quick start
+
+Requires Node.js >= 20.19 and a DSH host. Not on npm yet, so build from source.
+
+```bash
+git clone <repository-url> && cd swarmops && npm install && npm run build && npm link
+swarmops register --write        # MCP entry -> host config, then restart DSH
+cd <your-project> && swarmops init --guide-to-root   # .agents/ + AGENTS.md guide
+swarmops status --cwd <your-project>                 # sessions in this workspace
+swarmops watch --once --session-dir <dir> --session-id <uuid> --cwd <your-project>
+```
+
+Then open a session in that project and say `Start the pipeline.` — the lifecycle above runs itself (methodology: `docs/PLAYBOOK.md`).
+
+## How a batch is run
+
+1. **Open a window** — `sessionCreate` in the target workspace (dry-run by default, `confirm: true` to execute).
+2. **Read and hold** — the worker reads its material and waits for the work order; `sessionSetPermission` pins its permissions.
+3. **Freeze the cursor** — the dispatcher runs `sessionWatch --once` *before* sending the work order, and keeps that `afterSeq` for the whole round.
+4. **Work order** — `sessionPrompt` injects the task; the execution session writes the code.
+5. **Watch** — an independent watcher subagent runs `swarmops watch --relay` (300 s per hop, 2400 s wall clock) and reports the six-state verdict.
+6. **Terminal testimony** — `TURN_END kind=completed | aborted | error`, plus `sessionLastReply` for the last round's bodies.
+7. **Review and close** — the dispatcher applies the completion twin gate: `turn/end` completed **and** a new handoff document after the frozen cursor.
+8. **Archive and repeat** — the handoff lands in `.agents/session/`, the batch is closed, the next batch opens.
 
 ## Features
 
@@ -50,44 +107,6 @@ Build and test scripts:
 npm run build   # tsc
 npm test        # tsc && node --test "test/**/*.test.js"
 ```
-
-## Quick Start
-
-Four steps on a new machine. The goal: after installing, a single `init` command and a new session picks up the project's "brain" with zero instructions.
-
-1. **Install Node.js ≥ 20.19** (bundled npm included) and verify with `node -v`.
-
-2. **Install the package** (pre-release form):
-
-   ```bash
-   git clone <repository-url>
-   cd swarmops
-   npm install
-   npm run build
-   npm link
-   ```
-
-3. **Register the MCP server with the DSH host**:
-
-   ```bash
-   swarmops register            # print the entry and paste it yourself
-   swarmops register --write    # or write it directly (asks for confirmation)
-   ```
-
-   `--write` backs up the host file, writes UTF-8 without BOM, reads back to verify, and restores the original if anything fails. The entry lives in the host's `cordis.patch.yml`; restart DSH afterwards so the patch layer reloads.
-
-4. **Wire up a project and start a pipeline**:
-
-   ```bash
-   cd <your-project>
-   swarmops init --guide-to-root
-   ```
-
-   This creates `.agents/` (PLAN, PLAYBOOK, handoff directory, audit directory) and appends the agent guide to the project's root `AGENTS.md`. `init` is idempotent: existing files are never overwritten, and the guide section is skipped if already present. Then tell the agent in a new session:
-
-   > Start the pipeline.
-
-   The pipeline then follows: read-and-hold → work order → execution → watch → completion review → handoff archived (see `docs/PLAYBOOK.md`).
 
 ## Usage
 
