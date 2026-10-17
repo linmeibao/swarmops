@@ -4,15 +4,18 @@
  *
  * 四命令（bin=swarmops，npx 零安装试用）：
  * - swarmops init [目录]     项目内建 .agents/ 骨架 + 模板填充（3.5b：优先复制包内 templates/*.tmpl
- *                            并填充 {{PROJECT_NAME}} 等占位符；templates 缺失时退回内置模板。幂等：已存在不覆盖）
+ *                            并填充 {{PROJECT_NAME}} 等占位符；templates 缺失时退回内置模板。幂等：已存在不覆盖。
+ *                            3.5c：--guide-to-root 把 AGENT_GUIDE 自动写入项目根 AGENTS.md——根无则创建、
+ *                            已有则追加独立二级节（同名节存在则跳过不重复写）；默认行为不变（D7 只增不改名））
  * - swarmops status [--cwd X] 列当前工作区会话状态（复用 sessionList，按 cwd 过滤）
  * - swarmops watch [...]     看守（参数与输出合同对齐 watch_session.py：--once/持续均支持，
  *                            watching → MONITOR_READY → RESULT 行逐字同构；--once 等价 MCP sessionWatch；
  *                            3.5b：deadline 分级 (0,900]，280 短查/600 常规/900 长任务，默认仍 280）
  * - swarmops register [--write] [--yes]
  *                            生成 DSH MCP 注册配置片段+粘贴指引+新机器五步（3.5b 新增）；
- *                            --write 直写宿主 cordis.patch.yml（写前卡片确认/TTY 交互、自动备份、
- *                            UTF-8 无 BOM、写后回读验证中文完好；agent 场景经用户确认后加 --yes）
+ *                            --write 直写宿主 cordis.patch.yml（写前卡片确认/TTY 问答 y/n、自动备份、
+ *                            UTF-8 无 BOM、写后回读验证中文完好；agent 场景经用户确认后加 --yes。
+ *                            3.5c：TTY 确认改问答式 y/n，语义不变——y 写入、n 拒绝）
  *
  * 退出码：0 成功；1 运行错误（RPC/日志读取失败/写入验证失败）；2 用法错误（未知命令/参数/未确认）。
  * 传播承诺（第一小时体验）：npx swarmops init → 2~5 分钟出 .agents 骨架 → 对 Agent 说"按流水线跑任务1"。
@@ -22,7 +25,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
-import { createRequire } from 'node:module';
+import { Readable } from 'node:stream';
 
 import { DshAuth, DshRpc, DshSessions, parseWatchArgs, samePath, watchSession } from './index.js';
 import type { SessionInfo } from './core/types.js';
@@ -30,8 +33,8 @@ import type { SessionInfo } from './core/types.js';
 /** 包版本（单一来源=package.json；读不到时降级占位，不阻塞命令） */
 const SWARMOPS_VERSION: string = (() => {
   try {
-    const require = createRequire(import.meta.url);
-    return (require('../package.json') as { version: string }).version;
+    const pkgPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
+    return (JSON.parse(readFileSync(pkgPath, 'utf8')) as { version: string }).version;
   } catch {
     return '(unknown)';
   }
@@ -51,7 +54,9 @@ function usage(): string {
     'swarmops — 多会话 Agent 流水线的运维与治理层（v1 仅 DSH）',
     '',
     '用法:',
-    '  swarmops init [目录]        项目内建 .agents/ 骨架 + 模板填充（默认当前目录；幂等不覆盖）',
+    '  swarmops init [目录] [--guide-to-root]  项目内建 .agents/ 骨架 + 模板填充（默认当前目录；幂等不覆盖）',
+    '                             --guide-to-root：AGENT_GUIDE 内容自动写入项目根 AGENTS.md',
+    '                             （根无则创建；已有则追加独立二级节，同名节存在则跳过不重复写）',
     '  swarmops status [--cwd X]   列工作区会话状态（--cwd 默认当前目录）',
     '  swarmops watch [参数...]    会话日志看守（参数对齐 watch_session.py，见下）',
     '  swarmops register           生成 DSH MCP 注册配置片段+新机器五步指引（--write 直写宿主配置）',
@@ -70,9 +75,15 @@ function usage(): string {
     '',
     'register 参数:',
     '  --write                把 MCP 注册条目直写进宿主 cordis.patch.yml（默认只输出片段到 stdout）',
-    '                         写入前需确认（TTY 交互确认；非交互走用户卡片确认后加 --yes）；',
+    '                         写入前需确认（TTY 问答 y/n；非交互走用户卡片确认后加 --yes）；',
     '                         写入自动备份原文件、UTF-8 无 BOM、写后回读验证中文完好，失败自动还原',
     '  --yes                  跳过交互确认（仅在用户已明确确认后使用）',
+    '',
+    'init 参数:',
+    '  --guide-to-root        把 AGENT_GUIDE 内容自动写入项目根 AGENTS.md（3.5c）：',
+    '                         根无 AGENTS.md → 创建并写入；已有 → 追加独立二级节',
+    '                         （## SwarmOps Agent Guide，同名节存在则跳过不重复写）；',
+    '                         写入 UTF-8 无 BOM，写后回读验证中文完好；不带参数时默认行为不变',
     '',
     '退出码: 0 成功 / 1 运行错误 / 2 用法错误',
   ].join('\n');
@@ -219,14 +230,86 @@ function builtinTemplateValues(targetDir: string, agentsDir: string): Record<str
   };
 }
 
+/** --guide-to-root 写入根 AGENTS.md 的结果（三态：创建/追加/跳过；failed 时错误已抛出） */
+interface GuideToRootResult {
+  action: 'created' | 'appended' | 'skipped';
+}
+
+/**
+ * 3.5c --guide-to-root：把 AGENT_GUIDE 内容写入项目根 AGENTS.md（幂等三态）：
+ * - 根无 AGENTS.md → 创建并写入（guide 即正文，新项目零指令自动加载"脑"）；
+ * - 已有 → 追加独立二级节（## SwarmOps Agent Guide），不覆盖既有内容；
+ * - 追加前检查同名节（## SwarmOps Agent Guide）已存在 → 跳过不重复写。
+ * UTF-8 无 BOM（Node utf8 默认），写后回读验证中文锚点完好，失败抛错（init 退出 1）。
+ * 编码铁律：显式无 BOM 写入 + 回读校验，禁止任何编码推断改写。
+ */
+function writeGuideToRoot(rootAgentsFile: string, guideText: string): GuideToRootResult {
+  const GUIDE_SECTION_HEADER = '## SwarmOps Agent Guide';
+  // 统一形态：无论创建还是追加，guide 正文都包裹在独立二级节下——重跑判定只看节标记，幂等无歧义
+  const sectionBlock = `${GUIDE_SECTION_HEADER}\n${guideText}`;
+
+  if (!existsSync(rootAgentsFile)) {
+    writeFileSync(rootAgentsFile, sectionBlock, { encoding: 'utf8' }); // utf8 默认无 BOM
+    verifyGuideRootWrite(rootAgentsFile, guideText);
+    return { action: 'created' };
+  }
+
+  const existing = readFileSync(rootAgentsFile, 'utf8');
+  // 同名节已存在 → 跳过（幂等：不重复追加）。
+  // 判据①：追加/创建形态的节标记「## SwarmOps Agent Guide」；
+  // 判据②：手工粘贴过的真实 guide 首节标题（须含 SwarmOps，避免误伤用户自己的同名小节）。
+  const firstGuideHeading = guideText.split('\n').find((line) => line.startsWith('## '))?.trim() ?? '';
+  if (
+    existing.split('\n').some((line) => line.trim() === GUIDE_SECTION_HEADER) ||
+    (firstGuideHeading.includes('SwarmOps') && existing.includes(firstGuideHeading))
+  ) {
+    return { action: 'skipped' };
+  }
+  // 追加独立二级节：既有内容与追加块之间空一行分隔；结尾无换行则补换行
+  const separator = existing.endsWith('\n') ? (existing.endsWith('\n\n') ? '' : '\n') : '\n\n';
+  const appended = `${existing}${separator}${sectionBlock}`;
+  writeFileSync(rootAgentsFile, appended, { encoding: 'utf8' }); // utf8 默认无 BOM
+  verifyGuideRootWrite(rootAgentsFile, guideText);
+  return { action: 'appended' };
+}
+
+/** --guide-to-root 写后回读验证：无 BOM + 中文锚点完好（编码铁律落地），失败抛错 */
+function verifyGuideRootWrite(rootAgentsFile: string, guideText: string): void {
+  const buf = readFileSync(rootAgentsFile);
+  if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    throw new Error(`--guide-to-root 回读验证失败：${rootAgentsFile} 带 UTF-8 BOM（要求无 BOM）`);
+  }
+  const anchors = extractChineseAnchors(guideText);
+  const text = buf.toString('utf8');
+  for (const anchor of anchors) {
+    if (!text.includes(anchor)) {
+      throw new Error(`--guide-to-root 回读验证失败：中文锚点丢失「${anchor.slice(0, 15)}…」（${rootAgentsFile}）`);
+    }
+  }
+}
+
 /**
  * cmdInit：建 .agents/ 骨架 + 填充模板（3.5b）。
  * 模板来源：包内 templates/*.tmpl（3.5a 交付：PLAN.md.tmpl/AGENT_GUIDE.md.tmpl/HANDOFF.md.tmpl），
  * 复制进 .agents/ 并填充 {{PROJECT_NAME}} 等占位符；templates 缺失时 PLAN.md 退回内置模板。
  * 幂等合同不变：任何已有文件一律不覆盖（flag:'wx' 双保险）。
+ * 3.5c：--guide-to-root 时 AGENT_GUIDE 内容额外写入项目根 AGENTS.md（幂等三态，见 writeGuideToRoot）。
  */
 async function cmdInit(args: string[]): Promise<number> {
-  const targetDir = resolve(args[0] ?? '.');
+  let guideToRoot = false;
+  const positional: string[] = [];
+  for (const arg of args) {
+    if (arg === '--guide-to-root') guideToRoot = true;
+    else if (arg.startsWith('--')) {
+      console.error(`init：未知参数 ${arg}（仅支持 --guide-to-root）`);
+      return 2;
+    } else positional.push(arg);
+  }
+  if (positional.length > 1) {
+    console.error('init：至多一个目录参数');
+    return 2;
+  }
+  const targetDir = resolve(positional[0] ?? '.');
   const agentsDir = join(targetDir, '.agents');
   const planFile = join(agentsDir, 'PLAN.md');
 
@@ -284,6 +367,24 @@ async function cmdInit(args: string[]): Promise<number> {
         written.push(guideDest);
         if (filledGuide.unknownKeys.length > 0) unknownKeyReport.set(guideDest, filledGuide.unknownKeys);
       }
+      // 3.5c --guide-to-root：AGENT_GUIDE 内容自动写入项目根 AGENTS.md（幂等三态）；
+      // .agents/ 落位行为不变（.agents/AGENTS.md 或独立片段），根文件写入是增量能力
+      if (guideToRoot) {
+        const rootResult = writeGuideToRoot(rootAgentsFile, filledGuide.text);
+        switch (rootResult.action) {
+          case 'created':
+            console.log(`  根 AGENTS.md 已创建并写入 AGENT_GUIDE 内容（--guide-to-root）`);
+            break;
+          case 'appended':
+            console.log(`  根 AGENTS.md 已追加独立二级节「## SwarmOps Agent Guide」（--guide-to-root）`);
+            break;
+          case 'skipped':
+            console.log(`  根 AGENTS.md 已含「## SwarmOps Agent Guide」节——跳过，不重复写入（--guide-to-root 幂等）`);
+            break;
+          default:
+            break; // failed：错误已在 writeGuideToRoot 内抛出
+        }
+      }
     }
   }
   if (!existsSync(planFile)) {
@@ -308,7 +409,11 @@ async function cmdInit(args: string[]): Promise<number> {
   if (written.includes('AGENTS.md')) {
     console.log('  .agents/AGENTS.md   新会话第一读指引（AGENT_GUIDE 模板填充；项目根尚无 AGENTS.md，直接生效）');
   } else if (written.includes('AGENT_GUIDE.md')) {
-    console.log('  .agents/AGENT_GUIDE.md  新会话指引片段（项目根已有 AGENTS.md——按模板注释手工拼接，init 不改根文件）');
+    console.log(
+      guideToRoot
+        ? '  .agents/AGENT_GUIDE.md  新会话指引片段（项目根 AGENTS.md 已由 --guide-to-root 追加独立节，本副本供手工合并）'
+        : '  .agents/AGENT_GUIDE.md  新会话指引片段（项目根已有 AGENTS.md——按模板注释手工拼接，init 不改根文件）',
+    );
   }
   for (const [file, keys] of unknownKeyReport) {
     console.log(`  ! .agents/${file} 有待手填占位符：${keys.join(', ')}（init 不猜测值）`);
@@ -464,13 +569,40 @@ function verifyWrittenFile(filePath: string, beforeBytes: number, anchors: strin
   return null;
 }
 
-/** TTY 交互确认（--write 默认路径；非 TTY 由调用方拒绝） */
-function confirmViaTTY(prompt: string): Promise<boolean> {
+/** TTY 交互确认输入源（测试注入口；生产环境未设置时走 process.stdin，行为零变化） */
+export interface TtyConfirmIO {
+  input: NodeJS.ReadableStream;
+  output: NodeJS.WritableStream;
+  isTTY: boolean;
+}
+
+/** 默认 TTY 输入源 = 真实 stdin/stdout（生产路径唯一形态，测试用 SWARMOPS_TTY_INPUT 覆盖） */
+function resolveTtyIO(): TtyConfirmIO {
+  const injected = process.env['SWARMOPS_TTY_INPUT'];
+  if (injected !== undefined && injected !== '') {
+    // 测试注入形态：'y'/'n'——把一行文本变成可读流，喂给 readline（模拟 TTY 回答）
+    return {
+      input: Readable.from([`${injected}\n`]),
+      output: process.stdout,
+      isTTY: true, // 注入即视为交互环境（测试模拟 TTY 回答路径）
+    };
+  }
+  return { input: process.stdin, output: process.stdout, isTTY: process.stdin.isTTY === true };
+}
+
+/**
+ * TTY 问答式确认（--write 默认路径；3.5c：y/n 形态）：
+ * 提示"写入 SwarmOps 条目？(y/n)"——y/yes → 写入；n 或其他任意输入 → 拒绝。
+ * 非交互无 --yes 时由调用方拒绝（保持 3.5b 行为）。
+ */
+async function confirmViaTTY(prompt: string): Promise<boolean> {
+  const io = resolveTtyIO();
   return new Promise((resolveConfirm) => {
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    const rl = createInterface({ input: io.input, output: io.output });
     rl.question(prompt, (answer) => {
       rl.close();
-      resolveConfirm(answer.trim().toLowerCase() === 'yes');
+      const normalized = answer.trim().toLowerCase();
+      resolveConfirm(normalized === 'y' || normalized === 'yes');
     });
   });
 }
@@ -545,9 +677,9 @@ async function cmdRegister(args: string[]): Promise<number> {
     return 0;
   }
 
-  // 确认门：TTY 交互确认；非交互（agent 场景）必须显式 --yes（表示用户已走卡片确认）
+  // 确认门：TTY 问答式确认（3.5c：y/n）；非交互（agent 场景）必须显式 --yes（表示用户已走卡片确认）
   if (!yes) {
-    if (!process.stdin.isTTY) {
+    if (!resolveTtyIO().isTTY) {
       console.error('register --write：非交互环境需要用户确认——请在会话确认卡片获得用户同意后加 --yes 重跑。');
       return 2;
     }
@@ -555,7 +687,7 @@ async function cmdRegister(args: string[]): Promise<number> {
     console.log(`即将写入：${patchFile}`);
     console.log(`写入方式：在 ${insertResult.mode === 'insert-list' ? '既有 insert: 列表尾部' : '文件首部新建 insert: 块'}追加 ${insertResult.insertedLines} 行（mcp-swarmops 条目）`);
     console.log(`自动备份：${patchFile}.bak-<时间戳>-swarmops-register`);
-    const confirmed = await confirmViaTTY('确认写入？输入 yes 继续，其他任意键放弃：');
+    const confirmed = await confirmViaTTY('检测到 DSH 配置（cordis.patch.yml），写入 SwarmOps 条目？(y/n)：');
     if (!confirmed) {
       console.log('已放弃写入（未做任何修改）。');
       return 2;

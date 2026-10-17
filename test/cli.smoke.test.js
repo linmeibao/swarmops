@@ -8,7 +8,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { MockDshServer, writeSyntheticV4Log, makeScratch, spawnCli, PKG_ROOT } from './helpers.mjs';
@@ -257,4 +257,136 @@ test('CLI register --write：非交互且未确认时拒绝（退出 2，不写�
   assert.equal(refused.code, 2, '非交互未确认必须拒绝');
   assert.ok(refused.stderr.includes('--yes'), '应提示确认路径');
   assert.equal(readFileSync(patchFile, 'utf8'), '# 伪造宿主（空 patch 层）\n', '未确认不得写入');
+});
+
+test('CLI init --guide-to-root：三态幂等（无根创建/有追加/同名节跳过）+ 默认行为不变 + 无 BOM', async () => {
+  const scratch = makeScratch('cli-init-guide-root');
+  const env = { ...process.env, SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR };
+  const { writeFileSync } = await import('node:fs');
+
+  // 态 1：根无 AGENTS.md → 创建并写入
+  const projA = join(scratch, 'proj-create');
+  const runA = await spawnCli(['init', projA, '--guide-to-root'], env);
+  assert.equal(runA.code, 0, `态 1 init 退出码非 0：${runA.stderr}`);
+  assert.ok(runA.stdout.includes('根 AGENTS.md 已创建'), '态 1 应提示创建');
+  const rootA = join(projA, 'AGENTS.md');
+  assert.equal(existsSync(rootA), true, '态 1 根 AGENTS.md 应创建');
+  const bufA = readFileSync(rootA);
+  assert.equal(bufA[0] === 0xef && bufA[1] === 0xbb && bufA[2] === 0xbf, false, '态 1 必须无 BOM');
+  const textA = bufA.toString('utf8');
+  assert.ok(textA.includes('执行窗工作指南（proj-create）'), '态 1 根文件应含 AGENT_GUIDE 填充内容');
+  assert.ok(textA.includes('窗口纪律'), '态 1 中文内容应完好（UTF-8 回读）');
+  assert.ok(textA.includes('## SwarmOps Agent Guide'), '态 1 创建态应带节标记（重跑判定依据）');
+  // 创建态重跑幂等：删掉 .agents 骨架后重跑（模拟骨架被重建），根文件不得重复追加
+  const createdBefore = readFileSync(rootA, 'utf8');
+  rmSync(join(projA, '.agents'), { recursive: true, force: true });
+  const rerunCreate = await spawnCli(['init', projA, '--guide-to-root'], env);
+  assert.equal(rerunCreate.code, 0);
+  assert.ok(rerunCreate.stdout.includes('跳过'), '创建态重跑应跳过不重复写');
+  assert.equal(readFileSync(rootA, 'utf8'), createdBefore, '创建态重跑后根文件字节不变');
+  assert.equal((readFileSync(rootA, 'utf8').match(/## SwarmOps Agent Guide/g) ?? []).length, 1, '节标记只允许出现一次');
+
+  // 态 2：根已有 AGENTS.md（用户资产）→ 追加独立二级节，不覆盖既有内容
+  const projB = join(scratch, 'proj-append');
+  mkdirSync(projB, { recursive: true });
+  writeFileSync(join(projB, 'AGENTS.md'), '# 项目既有根 AGENTS.md（用户资产）\n', 'utf8');
+  const runB = await spawnCli(['init', projB, '--guide-to-root'], env);
+  assert.equal(runB.code, 0, `态 2 init 退出码非 0：${runB.stderr}`);
+  assert.ok(runB.stdout.includes('已追加独立二级节'), '态 2 应提示追加');
+  const rootB = join(projB, 'AGENTS.md');
+  const bufB = readFileSync(rootB);
+  assert.equal(bufB[0] === 0xef && bufB[1] === 0xbb && bufB[2] === 0xbf, false, '态 2 必须无 BOM');
+  const textB = bufB.toString('utf8');
+  assert.ok(textB.startsWith('# 项目既有根 AGENTS.md（用户资产）'), '态 2 既有内容必须在最前（不覆盖）');
+  assert.ok(textB.includes('## SwarmOps Agent Guide'), '态 2 应追加同名二级节');
+  assert.ok(textB.includes('执行窗工作指南（proj-append）'), '态 2 AGENT_GUIDE 内容应追加在节内');
+  // 二级节独立：节标题之后才是 guide 正文
+  const sectionIdx = textB.indexOf('## SwarmOps Agent Guide');
+  assert.ok(sectionIdx > textB.indexOf('# 项目既有根'), '态 2 追加节应在既有内容之后');
+
+  // 态 3：首次 init 但根文件已含同名节 → 跳过不重复写（幂等）
+  // （注：对已 init 过的项目二次 init 会命中 .agents/PLAN.md 全局幂等早退，不进 guide-to-root 逻辑；
+  //   同名节跳过语义用「根文件预置同名节 + 首次 init」验证）
+  const projC = join(scratch, 'proj-skip');
+  mkdirSync(projC, { recursive: true });
+  const rootC = join(projC, 'AGENTS.md');
+  const presetC = '# 项目根 AGENTS.md（已含 SwarmOps 节）\n\n## SwarmOps Agent Guide\n\n既有节内容（不得重复追加）\n';
+  writeFileSync(rootC, presetC, 'utf8');
+  const runC = await spawnCli(['init', projC, '--guide-to-root'], env);
+  assert.equal(runC.code, 0, '态 3 init 应成功');
+  assert.ok(runC.stdout.includes('跳过'), '态 3 应提示跳过');
+  assert.equal(readFileSync(rootC, 'utf8'), presetC, '态 3 根文件不得被改动（不重复写）');
+
+  // 附加：已 init 过的项目再跑 --guide-to-root → 命中全局幂等早退，根文件不变
+  const before = readFileSync(rootA, 'utf8');
+  const rerun = await spawnCli(['init', projA, '--guide-to-root'], env);
+  assert.equal(rerun.code, 0);
+  assert.ok(rerun.stdout.includes('不覆盖'), '已初始化项目二次 init 走全局幂等早退');
+  assert.equal(readFileSync(rootA, 'utf8'), before, '全局幂等早退路径下根文件不变');
+
+  // 默认行为不变：不带 --guide-to-root 时不触碰根文件（D7 参数只增不改名）
+  const projD = join(scratch, 'proj-default');
+  const runD = await spawnCli(['init', projD], env);
+  assert.equal(runD.code, 0);
+  assert.ok(runD.stdout.includes('--guide-to-root') === false, '默认模式不应输出 guide-to-root 提示');
+  assert.equal(existsSync(join(projD, 'AGENTS.md')), false, '默认模式不得创建根 AGENTS.md');
+});
+
+/** register TTY 交互路径的伪造宿主环境（y/n mock 用） */
+async function makeRegisterHost(label) {
+  const scratch = makeScratch(label);
+  const appData = join(scratch, 'appdata');
+  const profilesDir = join(appData, 'dsh-desktop', 'harness', 'profiles', 'web');
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  mkdirSync(profilesDir, { recursive: true });
+  const patchFile = join(profilesDir, 'cordis.patch.yml');
+  // 中文锚点 + 既有 insert 列表（形态对照真实宿主）
+  const original = [
+    '# 你的 patch 层（伪造宿主样本）：中文锚点（3.5c TTY 问答）',
+    '- insert:',
+    '    - id: mcp-memory',
+    "      name: '@deepseek-ai/dsh-mcp-client'",
+    '      config:',
+    '        transport: stdio',
+    '        serverName: memory',
+    "        command: 'C:\\\\fake\\\\mcp-server-memory.cmd'",
+    '        args: []',
+    '',
+  ].join('\n');
+  writeFileSync(patchFile, original, 'utf8');
+  return { env: { ...process.env, APPDATA: appData }, patchFile, original };
+}
+
+test('CLI register TTY 问答（mock 注入）：y → 走六要素写入链（备份/无 BOM/中文锚点/幂等）', async () => {
+  const { env, patchFile } = await makeRegisterHost('cli-register-tty-y');
+  // 模拟交互 TTY 回答 y（SWARMOPS_TTY_INPUT 注入；不带 --yes，走 TTY 问答路径）
+  const run = await spawnCli(['register', '--write'], { ...env, SWARMOPS_TTY_INPUT: 'y' }, { timeoutMs: 15_000 });
+  assert.equal(run.code, 0, `y 回答应写入成功：${run.stderr}`);
+  assert.ok(run.stdout.includes('写入 SwarmOps 条目？(y/n)'), '应输出问答提示');
+  const buf = readFileSync(patchFile);
+  assert.equal(buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf, false, '必须无 BOM');
+  const text = buf.toString('utf8');
+  assert.ok(text.includes('- id: mcp-swarmops'), 'y 回答应写入条目（走既有写入链）');
+  assert.ok(text.includes('中文锚点（3.5c TTY 问答）'), '中文锚点必须完好（回读验证）');
+  // 既有写入链的备份动作应发生
+  const { readdirSync } = await import('node:fs');
+  const backups = readdirSync(join(patchFile, '..')).filter((n) => n.includes('swarmops-register'));
+  assert.equal(backups.length, 1, 'y 路径应生成写前备份');
+  // 幂等：再次 y 不重复插入
+  const again = await spawnCli(['register', '--write'], { ...env, SWARMOPS_TTY_INPUT: 'y' }, { timeoutMs: 15_000 });
+  assert.equal(again.code, 0);
+  assert.ok(again.stdout.includes('已注册'), '幂等提示应出现');
+});
+
+test('CLI register TTY 问答（mock 注入）：n → 拒绝写入（退出 2，宿主文件不变）', async () => {
+  const { env, patchFile, original } = await makeRegisterHost('cli-register-tty-n');
+  const run = await spawnCli(['register', '--write'], { ...env, SWARMOPS_TTY_INPUT: 'n' }, { timeoutMs: 15_000 });
+  assert.equal(run.code, 2, 'n 回答应拒绝（退出 2）');
+  assert.ok(run.stdout.includes('写入 SwarmOps 条目？(y/n)'), '应输出问答提示');
+  assert.ok(run.stdout.includes('已放弃写入'), '应提示放弃');
+  assert.equal(readFileSync(patchFile, 'utf8'), original, 'n 回答不得改写宿主文件');
+  // 非 y/yes 任意输入同样拒绝（如 q）
+  const runQ = await spawnCli(['register', '--write'], { ...env, SWARMOPS_TTY_INPUT: 'q' }, { timeoutMs: 15_000 });
+  assert.equal(runQ.code, 2, '非 y/yes 输入应拒绝');
+  assert.equal(readFileSync(patchFile, 'utf8'), original, '任意非 y 输入不得改写宿主文件');
 });
