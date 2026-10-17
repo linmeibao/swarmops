@@ -268,7 +268,8 @@ function matchesSelf(session: SessionInfo, matchers: SelfSessionMatchers): boole
   const values = projectionValues(session);
 
   if (matchers.cwd !== undefined) {
-    const cwd = values?.cwd;
+    // cwd 读取：顶层优先（2026-10-17 上游漂移后 cwd 在条目顶层）、投影兜底（旧版 DSH）
+    const cwd = typeof session.cwd === 'string' ? session.cwd : values?.cwd;
     if (typeof cwd !== 'string') return false;
     if (cwd.toLowerCase() !== matchers.cwd.toLowerCase()) return false;
   }

@@ -42,8 +42,11 @@ type RawEvent = Record<string, unknown>;
 /** 游标口径：'seq'=正文显式 seq 字段；'ordinal'=行顺序隐式游标（Python L116 kind） */
 export type WatchCursorKind = 'seq' | 'ordinal';
 
-/** 状态串：Python classify 返回 'RUNNING'/'WAITING_START'/'TURN_END kind=…' 字符串（L148-149） */
-export type WatchStatus = 'RUNNING' | 'WAITING_START' | `TURN_END kind=${'completed' | 'aborted'}`;
+/** 状态串：Python classify 返回 'RUNNING'/'WAITING_START'/'TURN_END kind=…' 字符串（L148-149）。
+ * kind=error 为 SwarmOps 扩展（Python 原型枚举缺此形态）：2026-10-17 实测 DSH 会话存在
+ * turn/end reason={kind:"error",error:{code:"PI_AI_ERROR",…}}（模型输出 JSON 坏致轮失败），
+ * 原型枚举不含 error 会抛 WatchReadError，导致看守对失败轮盲区——按同语义纳入。 */
+export type WatchStatus = 'RUNNING' | 'WAITING_START' | `TURN_END kind=${'completed' | 'aborted' | 'error'}`;
 
 /** 边界元数据：只保留 type/seq/time/kind，绝不让监控缓存持有正文（Python L137 注释） */
 export interface WatchBoundaryMeta {
@@ -51,8 +54,8 @@ export interface WatchBoundaryMeta {
   seq: number;
   /** 事件 time（毫秒 epoch）；缺失为 null（对齐 Python event.get('time') → None） */
   time: number | null;
-  /** turn/end 时的结束原因（L144 boundary['kind']） */
-  kind?: 'completed' | 'aborted';
+  /** turn/end 时的结束原因（L144 boundary['kind']）；error=轮次异常终止（SwarmOps 扩展） */
+  kind?: 'completed' | 'aborted' | 'error';
 }
 
 /**
@@ -386,11 +389,13 @@ export function classify(
         time: typeof event['time'] === 'number' ? event['time'] : null,
       };
       if (type === 'turn/end') {
-        // Python L139-143：data.reason.kind 必须是 completed/aborted
+        // Python L139-143：data.reason.kind 枚举 completed/aborted；
+        // SwarmOps 扩展：error=轮次异常终止（2026-10-17 PI_AI_ERROR 实测形态），同语义纳入不再抛。
+        // error 详情（message/code）属事件正文，按"边界不持正文"合同不进 boundary，调度者按 seq 回查。
         const data = event['data'];
         const reason = typeof data === 'object' && data !== null ? (data as RawEvent)['reason'] : undefined;
         const kind = typeof reason === 'object' && reason !== null ? (reason as RawEvent)['kind'] : undefined;
-        if (kind !== 'completed' && kind !== 'aborted') {
+        if (kind !== 'completed' && kind !== 'aborted' && kind !== 'error') {
           throw new WatchReadError('未知 turn/end reason.kind');
         }
         boundary.kind = kind;
@@ -399,8 +404,8 @@ export function classify(
   }
   if (boundary === null) return { status: 'WAITING_START', boundary: null }; // Python L145-146
   if (boundary.type === 'turn/start') return { status: 'RUNNING', boundary }; // Python L147-148
-  // kind 已由上方 throw 守护保证为 completed/aborted（类型层面收窄可选项）
-  const endKind = boundary.kind as 'completed' | 'aborted';
+  // kind 已由上方守护保证为 completed/aborted/error（类型层面收窄可选项）
+  const endKind = boundary.kind as 'completed' | 'aborted' | 'error';
   return { status: `TURN_END kind=${endKind}`, boundary }; // Python L149
 }
 

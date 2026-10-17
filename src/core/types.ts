@@ -152,6 +152,13 @@ export interface SessionInfo {
   updatedAt?: string;
   running?: boolean;
   blank?: boolean;
+  /**
+   * 会话工作目录。
+   * 上游漂移实录（2026-10-17 阶段 3 实测，DSH 升级后）：cwd 已从 projections.values.cwd
+   * 上移到条目顶层（744 条实测 values.cwd 全无值、顶层 cwd 有值）；D7 只加不删，
+   * 投影字段保留兼容旧版 DSH，读取方按「顶层优先、投影兜底」取值。
+   */
+  cwd?: string;
   projections?: SessionProjectionBag;
   /** 其余顶层字段（workspaceId 等）透传——D6 挂账：session/list 条目只见 cwd 不见 workspaceId */
   [key: string]: unknown;
