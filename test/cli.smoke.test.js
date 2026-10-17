@@ -8,7 +8,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { MockDshServer, writeSyntheticV4Log, makeScratch, spawnCli, PKG_ROOT } from './helpers.mjs';
@@ -140,6 +140,141 @@ test('CLI watch：deadline 分级域 CLI 侧校验（900 过 / 901 用法错误�
   ]);
   assert.equal(idleGe.code, 2, 'idle-stall=deadline 应拒');
   assert.ok(idleGe.stderr.includes('小于deadline'), '错误文案应说明 idle-stall < deadline');
+});
+
+test('CLI watch --relay：超过单棒自动接力，同轮冻结 after-seq 不前移，completed 后收口', async () => {
+  const scratch = makeScratch('cli-watch-relay-slice');
+  const uuid = '66666666-aaaa-4bbb-8ccc-000000000006';
+  const sessionId = `session-${uuid}`;
+  const sessionDir = join(scratch, 'logs', sessionId);
+  mkdirSync(sessionDir, { recursive: true });
+  const logPath = join(sessionDir, 'session.v4.jsonl');
+  const createdAt = Date.now();
+  const header = { type: 'session', version: 4, id: sessionId, createdAt, cwd: scratch };
+  const turnStart = { type: 'turn/start', seq: 0, time: createdAt + 1, data: { turn: 1 } };
+  writeFileSync(logPath, `${JSON.stringify(header)}\n${JSON.stringify(turnStart)}\n`, 'utf8');
+
+  // 单棒 2 秒后仍 RUNNING；2.7 秒追加 completed，要求 CLI 自动进入第二棒并命中终态。
+  const append = new Promise((resolve) => setTimeout(() => {
+    const turnEnd = { type: 'turn/end', seq: 1, time: Date.now(), data: { turn: 1, reason: { kind: 'completed', reason: 'stop' } } };
+    appendFileSync(logPath, `${JSON.stringify(turnEnd)}\n`, 'utf8');
+    resolve();
+  }, 2700));
+  const runPromise = spawnCli([
+    'watch', '--session-dir', sessionDir, '--session-id', sessionId, '--cwd', scratch,
+    '--after-seq', '-1', '--relay', '--relay-slice', '2', '--relay-total', '6',
+    '--interval', '0.1', '--idle-stall', '0',
+  ], {}, { timeoutMs: 10_000 });
+  const [run] = await Promise.all([runPromise, append]);
+
+  assert.equal(run.code, 0, `relay 应正常收口：${run.stderr}`);
+  assert.ok(run.stdout.includes('RELAY_BEGIN '), '应记录接力配置');
+  assert.ok(run.stdout.includes('RELAY_HANDOFF '), '首棒 RUNNING 到期后应自动接力');
+  assert.ok(run.stdout.includes('RELAY_END '), 'completed 后应结束接力');
+  assert.ok(run.stdout.includes('TURN_END kind=completed'), '第二棒应捕获完成边界');
+  const ready = run.stdout.split('\n').filter((line) => line.startsWith('MONITOR_READY ')).map((line) => JSON.parse(line.slice('MONITOR_READY '.length)));
+  assert.ok(ready.length >= 2, `应至少启动两棒：${run.stdout}`);
+  assert.ok(ready.every((item) => item.after_seq === -1), '同一轮接力每棒必须沿用原冻结 after_seq，不得前移');
+  const handoffLine = run.stdout.split('\n').find((line) => line.startsWith('RELAY_HANDOFF '));
+  const handoff = JSON.parse(handoffLine.slice('RELAY_HANDOFF '.length));
+  assert.equal(handoff.after_seq, -1);
+  assert.match(run.stdout, /RELAY_END \{[^\n]*"reason":"turn_end_completed"/);
+});
+
+test('CLI watch --relay：采样跨过 completed + 下一轮 start 时仍在首个 turn/end 收口', async () => {
+  const scratch = makeScratch('cli-watch-relay-boundary-race');
+  const uuid = '99999999-dddd-4eee-8fff-000000000009';
+  const sessionId = `session-${uuid}`;
+  const sessionDir = join(scratch, 'logs', sessionId);
+  mkdirSync(sessionDir, { recursive: true });
+  const createdAt = Date.now();
+  const events = [
+    { type: 'session', version: 4, id: sessionId, createdAt, cwd: scratch },
+    { type: 'turn/start', seq: 0, time: createdAt + 1, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: createdAt + 2, data: { turn: 1, reason: { kind: 'completed', reason: 'stop' } } },
+    { type: 'turn/start', seq: 2, time: createdAt + 3, data: { turn: 2 } },
+  ];
+  writeFileSync(join(sessionDir, 'session.v4.jsonl'), events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+
+  const run = await spawnCli([
+    'watch', '--session-dir', sessionDir, '--session-id', sessionId, '--cwd', scratch,
+    '--after-seq', '-1', '--relay', '--relay-slice', '1', '--relay-total', '3',
+    '--interval', '0.1', '--idle-stall', '0',
+  ], {}, { timeoutMs: 8_000 });
+  assert.equal(run.code, 0, `跨边界场景应安全收口：${run.stderr}`);
+  assert.ok(run.stdout.includes('RUNNING'), '六态只看到最后的 turn/start，构造出真实交错');
+  assert.match(run.stdout, /RELAY_END \{[^\n]*"reason":"turn_end_completed"[^\n]*"turn_end_seq":1/);
+  assert.equal(run.stdout.includes('RELAY_HANDOFF '), false, '识别到首个 completed 后不得接力进入下一轮');
+});
+
+test('CLI watch --relay：总墙钟到期明确停止并报告 frozen cursor', async () => {
+  const scratch = makeScratch('cli-watch-relay-total');
+  const uuid = '88888888-cccc-4ddd-8eee-000000000008';
+  const sessionId = `session-${uuid}`;
+  const sessionDir = join(scratch, 'logs', sessionId);
+  mkdirSync(sessionDir, { recursive: true });
+  const createdAt = Date.now();
+  const header = { type: 'session', version: 4, id: sessionId, createdAt, cwd: scratch };
+  const turnStart = { type: 'turn/start', seq: 0, time: createdAt + 1, data: { turn: 1 } };
+  writeFileSync(join(sessionDir, 'session.v4.jsonl'), `${JSON.stringify(header)}\n${JSON.stringify(turnStart)}\n`, 'utf8');
+
+  const run = await spawnCli([
+    'watch', '--session-dir', sessionDir, '--session-id', sessionId, '--cwd', scratch,
+    '--after-seq', '-1', '--relay', '--relay-slice', '2', '--relay-total', '4',
+    '--interval', '0.1', '--idle-stall', '0',
+  ], {}, { timeoutMs: 8_000 });
+  assert.equal(run.code, 3, `总墙钟未收口应返回 relay 非终态退出码3：${run.stderr}`);
+  assert.match(run.stdout, /RELAY_STOP \{[^\n]*"reason":"wall_clock_limit"[^\n]*"after_seq":-1/);
+  assert.ok(run.stdout.includes('RELAY_HANDOFF '), '总时限前至少发生一次自动接力');
+});
+
+test('CLI watch --relay：aborted/error/IDLE_STALL/READ_ERROR 均明确停止', async () => {
+  for (const kind of ['aborted', 'error']) {
+    const scratch = makeScratch(`cli-watch-relay-${kind}`);
+    const uuid = kind === 'aborted' ? 'aaaaaaaa-1111-4bbb-8ccc-00000000000a' : 'bbbbbbbb-2222-4ccc-8ddd-00000000000b';
+    const sessionId = `session-${uuid}`;
+    const sessionDir = join(scratch, 'logs', sessionId);
+    mkdirSync(sessionDir, { recursive: true });
+    const now = Date.now();
+    const events = [
+      { type: 'session', version: 4, id: sessionId, createdAt: now, cwd: scratch },
+      { type: 'turn/start', seq: 0, time: now + 1, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: now + 2, data: { turn: 1, reason: { kind, reason: 'stop' } } },
+    ];
+    writeFileSync(join(sessionDir, 'session.v4.jsonl'), events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+    const run = await spawnCli([
+      'watch', '--session-dir', sessionDir, '--session-id', sessionId, '--cwd', scratch,
+      '--after-seq', '-1', '--relay', '--relay-slice', '2', '--relay-total', '4',
+    ], {}, { timeoutMs: 8_000 });
+    assert.equal(run.code, kind === 'error' ? 1 : 0, `${kind} 的退出码应保留失败语义`);
+    assert.ok(run.stdout.includes(`RELAY_STOP {"reason":"turn_end_${kind}"`), `${kind} 必须明确停止`);
+  }
+
+  const idleScratch = makeScratch('cli-watch-relay-idle');
+  const idleUuid = 'cccccccc-3333-4ddd-8eee-00000000000c';
+  const idleSession = `session-${idleUuid}`;
+  const idleDir = join(idleScratch, 'logs', idleSession);
+  mkdirSync(idleDir, { recursive: true });
+  const oldTime = Date.now() - 5000;
+  const idleEvents = [
+    { type: 'session', version: 4, id: idleSession, createdAt: oldTime, cwd: idleScratch },
+    { type: 'command/done', seq: 0, time: oldTime + 1, data: { kind: 'success', text: 'quiet' } },
+  ];
+  writeFileSync(join(idleDir, 'session.v4.jsonl'), idleEvents.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+  const idle = await spawnCli([
+    'watch', '--session-dir', idleDir, '--session-id', idleSession, '--cwd', idleScratch,
+    '--after-seq', '-1', '--relay', '--relay-slice', '2', '--relay-total', '4', '--idle-stall', '1',
+  ], {}, { timeoutMs: 8_000 });
+  assert.equal(idle.code, 3, 'relay idle-stall 未收口应返回非终态退出码3');
+  assert.ok(idle.stdout.includes('RELAY_STOP {"reason":"idle_stall"'), '显式 idle-stall 应停止接力');
+
+  const missingScratch = makeScratch('cli-watch-relay-read-error');
+  const missing = await spawnCli([
+    'watch', '--session-dir', join(missingScratch, 'missing'), '--session-id', 'session-dddddddd-4444-4eee-8fff-00000000000d',
+    '--cwd', missingScratch, '--after-seq', '-1', '--relay', '--relay-slice', '2', '--relay-total', '4',
+  ], {}, { timeoutMs: 8_000 });
+  assert.equal(missing.code, 1, 'READ_ERROR 应返回非零');
+  assert.ok(missing.stdout.includes('RELAY_STOP {"reason":"read_error"'), 'READ_ERROR 必须明确停止接力');
 });
 
 test('CLI register：默认只输出片段零写入；--write --yes 写伪造宿主（备份/无 BOM/中文完好/幂等）', async () => {
@@ -389,4 +524,58 @@ test('CLI register TTY 问答（mock 注入）：n → 拒绝写入（退出 2�
   const runQ = await spawnCli(['register', '--write'], { ...env, SWARMOPS_TTY_INPUT: 'q' }, { timeoutMs: 15_000 });
   assert.equal(runQ.code, 2, '非 y/yes 输入应拒绝');
   assert.equal(readFileSync(patchFile, 'utf8'), original, '任意非 y 输入不得改写宿主文件');
+});
+
+test('CLI register --force（S2 热升级）：旧版条目原地替换（版本注释/备份/中文锚点/幂等回归）', async () => {
+  const { env, patchFile } = await makeRegisterHost('cli-register-force');
+  // 手工写入【旧版 0.1.0 部署态】条目（无版本注释）——复刻真实升级路径：
+  // 真实宿主当前就是 0.1.0 首装条目，--force 要替换的正是这种无注释形态
+  const { writeFileSync } = await import('node:fs');
+  const legacyEntry = [
+    '# 你的 patch 层（伪造宿主样本）：中文锚点（3.5c TTY 问答）',
+    '- insert:',
+    '    - id: mcp-memory',
+    "      name: '@deepseek-ai/dsh-mcp-client'",
+    '      config:',
+    '        transport: stdio',
+    '        serverName: memory',
+    "        command: 'C:\\\\fake\\\\mcp-server-memory.cmd'",
+    '        args: []',
+    '    - id: mcp-swarmops',
+    "      name: '@deepseek-ai/dsh-mcp-client'",
+    '      config:',
+    '        transport: stdio',
+    '        serverName: swarmops',
+    '        command: node',
+    "        args: [ 'E:\\\\legacy\\\\dist\\\\mcp\\\\server.js' ]",
+    '',
+  ].join('\n');
+  writeFileSync(patchFile, legacyEntry, 'utf8');
+
+  // --force：原地替换（旧版无注释 → 新版带版本注释，内容真实变化）
+  const forced = await spawnCli(['register', '--write', '--yes', '--force'], env);
+  assert.equal(forced.code, 0, `--force 替换应成功：${forced.stderr}`);
+  assert.ok(forced.stdout.includes('需重启 DSH'), '--yes 路径应如实提示升级后需重启宿主加载新 server');
+  const afterForce = readFileSync(patchFile, 'utf8');
+  assert.ok(/# swarmops v\d+\.\d+\.\d+/.test(afterForce), '替换后条目应带版本注释行');
+  assert.ok(!afterForce.includes('E:\\\\legacy'), '旧条目 args 路径应被替换掉');
+  assert.ok(afterForce.includes('dist',), '新条目应指向当前 dist 路径');
+  assert.ok((afterForce.match(/- id: mcp-swarmops/g) ?? []).length === 1, '替换后条目应恰好一份（不得双份）');
+  assert.ok(afterForce.includes('中文锚点（3.5c TTY 问答）'), '替换后中文锚点完好');
+  assert.ok(afterForce.includes('- id: mcp-memory'), '既有 memory 条目不得被误伤');
+  // 条目仍应在 insert 列表内（memory 之后）
+  const swarmIdx2 = afterForce.indexOf('- id: mcp-swarmops');
+  const memIdx2 = afterForce.indexOf('- id: mcp-memory');
+  assert.ok(swarmIdx2 > memIdx2, '替换后条目位置应保持在 insert 列表尾部');
+  // 备份应恰好 1 份且内容=旧版部署态
+  const { readdirSync } = await import('node:fs');
+  const backups = readdirSync(join(patchFile, '..')).filter((n) => n.includes('swarmops-register'));
+  assert.equal(backups.length, 1, '替换应生成一份写前备份');
+  assert.equal(readFileSync(join(patchFile, '..', backups[0]), 'utf8'), legacyEntry, '备份应=替换前旧版文件');
+
+  // 幂等回归：不带 --force 再次 --write --yes 不写（3.5b 行为不变）
+  const again = await spawnCli(['register', '--write', '--yes'], env);
+  assert.equal(again.code, 0);
+  assert.ok(again.stdout.includes('已注册'), '幂等提示应出现');
+  assert.equal(readFileSync(patchFile, 'utf8'), afterForce, '幂等模式下文件不变');
 });

@@ -17,18 +17,32 @@
  *                            UTF-8 无 BOM、写后回读验证中文完好；agent 场景经用户确认后加 --yes。
  *                            3.5c：TTY 确认改问答式 y/n，语义不变——y 写入、n 拒绝）
  *
- * 退出码：0 成功；1 运行错误（RPC/日志读取失败/写入验证失败）；2 用法错误（未知命令/参数/未确认）。
+ * 退出码：0 成功/turn-end completed|aborted；1 运行错误或 relay 读取失败；2 用法错误；
+ * 3 relay 达到总墙钟或显式 idle-stall，任务仍未观察到 turn/end（非收口，需总调度决策）。
  * 传播承诺（第一小时体验）：npx swarmops init → 2~5 分钟出 .agents 骨架 → 对 Agent 说"按流水线跑任务1"。
  */
 
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 
-import { DshAuth, DshRpc, DshSessions, parseWatchArgs, samePath, watchSession } from './index.js';
+import {
+  DshAuth,
+  DshRpc,
+  DshSessions,
+  formatOnceResultLine,
+  parseWatchArgs,
+  readBodies,
+  readState,
+  readTurnEnds,
+  samePath,
+  watchSession,
+} from './index.js';
 import type { SessionInfo } from './core/types.js';
+import type { WatchArgs } from './adapters/dsh/watch.js';
 
 /** 包版本（单一来源=package.json；读不到时降级占位，不阻塞命令） */
 const SWARMOPS_VERSION: string = (() => {
@@ -72,12 +86,21 @@ function usage(): string {
     '                         （>280 建议仅用于长任务看守，并压低 --interval；默认档不变）',
     '  --interval <s>         轮询间隔秒（(0,20]，默认 20）',
     '  --idle-stall <s>       无新事件判定阈值秒（默认 240；0=关闭；须 ∈(0,870] 且 < deadline）',
+    '  --seq-from <n>         正文回查闭区间起点（S1 反哺；与 --seq-to 成对，仅 --once 形态）',
+    '                         输出 BODY_DUMP 单行 JSON（区间内 assistant 轮次正文）+ RESULT 状态行',
+    '  --relay                子代理内自动接力：每棒到期仍 RUNNING/WAITING_START 时沿用原游标续棒',
+    '  --relay-slice <s>      relay 单棒秒数（默认 300=5分钟；范围 1..300）',
+    '  --relay-total <s>      relay 总墙钟秒数（默认 2400=40分钟；范围 relay-slice..2400）',
+    '                         relay 默认关闭 idle-stall（让静默长任务也能到5分钟棒界）；显式 --idle-stall 可提前停报',
     '',
     'register 参数:',
     '  --write                把 MCP 注册条目直写进宿主 cordis.patch.yml（默认只输出片段到 stdout）',
     '                         写入前需确认（TTY 问答 y/n；非交互走用户卡片确认后加 --yes）；',
     '                         写入自动备份原文件、UTF-8 无 BOM、写后回读验证中文完好，失败自动还原',
     '  --yes                  跳过交互确认（仅在用户已明确确认后使用）',
+    '  --force                热升级写入（S2）：条目已存在时原地替换（带版本注释）并备份/回读；',
+    '                         注意：实测宿主不会因既有条目替换自动重拉 server，MCP 进程需重启 DSH 才加载新 server；',
+    '                         无 --force 保持幂等不写',
     '',
     'init 参数:',
     '  --guide-to-root        把 AGENT_GUIDE 内容自动写入项目根 AGENTS.md（3.5c）：',
@@ -85,7 +108,7 @@ function usage(): string {
     '                         （## SwarmOps Agent Guide，同名节存在则跳过不重复写）；',
     '                         写入 UTF-8 无 BOM，写后回读验证中文完好；不带参数时默认行为不变',
     '',
-    '退出码: 0 成功 / 1 运行错误 / 2 用法错误',
+    '退出码: 0 成功/turn-end completed|aborted / 1 运行错误 / 2 用法错误 / 3 relay 到期但未收口',
   ].join('\n');
 }
 
@@ -463,9 +486,13 @@ function resolveServerJs(): { path: string; exists: boolean; needsBuild: boolean
   return { path: serverJs, exists, needsBuild: !exists };
 }
 
-/** MCP 注册条目 YAML 文本（形态对齐本机 mcp-memory/playwright 等实测条目；单引号内 Windows 路径原样） */
-function buildMcpEntryText(serverJsPath: string): string {
+/** MCP 注册条目 YAML 文本（形态对齐本机 mcp-memory/playwright 等实测条目；单引号内 Windows 路径原样）。
+ * S2 反哺：首行带版本注释——①配置自描述部署版本；②版本升级时条目字节变化，
+ * 便于审计。但实测宿主不会因既有 MCP 条目替换自动重拉进程；升级后的 MCP server
+ * 代码须 DSH 重启加载。YAML 注释宿主解析器忽略，无结构风险。 */
+export function buildMcpEntryText(serverJsPath: string, version: string): string {
   return [
+    `# swarmops v${version}（此条由 swarmops register 维护；升级后重启 DSH 以加载新 MCP server）`,
     `- id: mcp-swarmops`,
     `  name: '@deepseek-ai/dsh-mcp-client'`,
     `  config:`,
@@ -491,7 +518,7 @@ function indentBlock(block: string, spaces: number): string {
  * - 有 `- insert:` 条目 → 在其插入列表尾部追加（列表内条目缩进取样，缺省 4 空格）；
  * - 无 `- insert:` → 在首个顶层条目之前新建整个 insert 块。
  */
-function insertMcpEntryIntoText(text: string, entryBlock: string): { text: string; insertedLines: number; mode: 'insert-list' | 'new-insert' } | null {
+export function insertMcpEntryIntoText(text: string, entryBlock: string): { text: string; insertedLines: number; mode: 'insert-list' | 'new-insert' } | null {
   const lines = text.split('\n');
   const already = lines.some((line) => /^\s*- id: mcp-swarmops\s*$/.test(line));
   if (already) return null;
@@ -541,10 +568,53 @@ function extractChineseAnchors(text: string): string[] {
 }
 
 /**
+ * S2 反哺：原地替换既有 mcp-swarmops 条目块（--force 热升级路径）。
+ * 定位规则与 insertMcpEntryIntoText 的"已存在"判定同源：从 `- id: mcp-swarmops`
+ * 行起，回吞紧邻的 swarmops 版本注释行（若有），到下一个同缩进 `- id:` 行、
+ * insert 列表结束（缩进≤1 的顶层行）或 EOF 止——整块替换为新条目。
+ * 未命中返回 null（调用方走插入分支）。
+ */
+export function replaceMcpEntryInText(text: string, entryBlock: string): { text: string; replacedLines: number } | null {
+  const lines = text.split('\n');
+  const startIdx = lines.findIndex((line) => /^\s*- id: mcp-swarmops\s*$/.test(line));
+  if (startIdx < 0) return null;
+  const entryIndent = lines[startIdx].length - lines[startIdx].trimStart().length;
+  // 回吞紧邻版本注释行（buildMcpEntryText 首行形态；旧版 0.1.0 条目无注释则不吞）
+  let blockStart = startIdx;
+  const prev = lines[startIdx - 1];
+  if (prev !== undefined && prev.trim().startsWith('# swarmops v')) {
+    blockStart = startIdx - 1;
+  }
+  // 条目块结束：下一个"缩进 <= 条目缩进"的 `- id:` 行，或缩进 <=1 的顶层行（insert 列表外），或 EOF
+  let endIdx = lines.length;
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim() === '') continue; // 空行属于排版，跳过继续找边界
+    const indent = line.length - line.trimStart().length;
+    const isEntrySibling = /^(\s*)- id:/.test(line) && indent <= entryIndent;
+    const isTopLevel = indent <= 1 && line.trimStart().startsWith('- ');
+    if (isEntrySibling || isTopLevel) {
+      endIdx = i;
+      break;
+    }
+  }
+  const entryIndentSample = ' '.repeat(entryIndent);
+  const newLines = indentBlock(entryBlock, entryIndent).split('\n');
+  // 缩进取样兜底：indentBlock 按传入缩进整块缩进，边界行保留（不含在替换块内）
+  if (newLines.length > 0 && entryIndentSample.length === 0) {
+    // entryIndent=0（顶层条目形态）时无需额外处理
+  }
+  lines.splice(blockStart, endIdx - blockStart, ...newLines);
+  return { text: lines.join('\n'), replacedLines: newLines.length };
+}
+
+/**
  * 写入后回读验证（配置文件编码铁律落地）：字节级 UTF-8 无 BOM + 中文锚点完好 + 新条目在位。
  * 任一失败返回失败原因（调用方用备份还原）。
+ * S2：expectGrowth=false 用于 --force 原地替换（条目行数可减，字节不保证增长），
+ * 只验证 BOM/锚点/条目在位；默认 true 保持首装插入的严格增长检查。
  */
-function verifyWrittenFile(filePath: string, beforeBytes: number, anchors: string[]): string | null {
+function verifyWrittenFile(filePath: string, beforeBytes: number, anchors: string[], expectGrowth = true): string | null {
   let buf: Buffer;
   try {
     buf = readFileSync(filePath);
@@ -563,7 +633,7 @@ function verifyWrittenFile(filePath: string, beforeBytes: number, anchors: strin
   if (!text.includes('- id: mcp-swarmops')) {
     return '回读验证失败：mcp-swarmops 条目未在写入后文件中找到';
   }
-  if (buf.length <= beforeBytes) {
+  if (expectGrowth && buf.length <= beforeBytes) {
     return `回读验证失败：文件字节数未增长（写入前 ${beforeBytes}，写入后 ${buf.length}）`;
   }
   return null;
@@ -616,18 +686,20 @@ async function confirmViaTTY(prompt: string): Promise<boolean> {
 async function cmdRegister(args: string[]): Promise<number> {
   let write = false;
   let yes = false;
+  let force = false;
   for (const arg of args) {
     if (arg === '--write') write = true;
     else if (arg === '--yes') yes = true;
+    else if (arg === '--force') force = true;
     else {
-      console.error(`register：未知参数 ${arg}（仅支持 --write、--yes）`);
+      console.error(`register：未知参数 ${arg}（仅支持 --write、--yes、--force）`);
       return 2;
     }
   }
 
   const server = resolveServerJs();
   const patchFile = resolveDshPatchFile();
-  const entryBlock = buildMcpEntryText(server.path);
+  const entryBlock = buildMcpEntryText(server.path, SWARMOPS_VERSION);
   const HOST_FILE = '%APPDATA%\\dsh-desktop\\harness\\profiles\\web\\cordis.patch.yml';
 
   console.log('SwarmOps · DSH MCP 注册配置（3.5b 实测探明形态）');
@@ -671,11 +743,22 @@ async function cmdRegister(args: string[]): Promise<number> {
 
   const originalBytes = readFileSync(patchFile);
   const originalText = originalBytes.toString('utf8');
+  // S2 配置升级：条目已存在时 --force 原地替换并写入新版本注释；
+  // 它更新宿主配置但不保证现有 server 进程重拉（需 DSH 重启），无 --force 保持幂等不写。
   const insertResult = insertMcpEntryIntoText(originalText, entryBlock);
-  if (insertResult === null) {
+  const replaceResult = insertResult === null && force ? replaceMcpEntryInText(originalText, entryBlock) : null;
+  if (insertResult === null && replaceResult === null) {
+    if (force) {
+      console.error('register --write --force：条目替换失败（既有条目块定位不到边界）——不动宿主文件，请人工核对 patch 结构。');
+      return 1;
+    }
     console.log(`已注册：${patchFile} 中已存在 mcp-swarmops 条目——register 幂等，不重复写入。`);
+    console.log(`  （升级部署请加 --force：原地替换条目并更新版本注释；要加载新版 MCP server 需重启 DSH）`);
     return 0;
   }
+  const pendingText = insertResult !== null ? insertResult.text : (replaceResult as { text: string }).text;
+  const pendingMode: 'insert-list' | 'new-insert' | 'replace' = insertResult !== null ? insertResult.mode : 'replace';
+  const pendingLines = insertResult !== null ? insertResult.insertedLines : (replaceResult as { replacedLines: number }).replacedLines;
 
   // 确认门：TTY 问答式确认（3.5c：y/n）；非交互（agent 场景）必须显式 --yes（表示用户已走卡片确认）
   if (!yes) {
@@ -685,7 +768,7 @@ async function cmdRegister(args: string[]): Promise<number> {
     }
     console.log('');
     console.log(`即将写入：${patchFile}`);
-    console.log(`写入方式：在 ${insertResult.mode === 'insert-list' ? '既有 insert: 列表尾部' : '文件首部新建 insert: 块'}追加 ${insertResult.insertedLines} 行（mcp-swarmops 条目）`);
+    console.log(`写入方式：${pendingMode === 'replace' ? `原地替换既有条目块为 ${pendingLines} 行（--force 更新版本注释）` : `在 ${pendingMode === 'insert-list' ? '既有 insert: 列表尾部' : '文件首部新建 insert: 块'}追加 ${pendingLines} 行（mcp-swarmops 条目）`}`);
     console.log(`自动备份：${patchFile}.bak-<时间戳>-swarmops-register`);
     const confirmed = await confirmViaTTY('检测到 DSH 配置（cordis.patch.yml），写入 SwarmOps 条目？(y/n)：');
     if (!confirmed) {
@@ -705,7 +788,7 @@ async function cmdRegister(args: string[]): Promise<number> {
   }
 
   // UTF-8 无 BOM 写入（Node utf8 编码默认无 BOM）
-  const newText = insertResult.text;
+  const newText = pendingText;
   try {
     writeFileSync(patchFile, newText, { encoding: 'utf8' });
   } catch (err) {
@@ -714,9 +797,10 @@ async function cmdRegister(args: string[]): Promise<number> {
     return 1;
   }
 
-  // 写后回读验证（中文锚点/BOM/条目在位）；失败自动还原
+  // 写后回读验证（中文锚点/BOM/条目在位）；失败自动还原。
+  // replace 模式不要求字节增长（条目行数可减）；insert 模式保持严格增长检查。
   const anchors = extractChineseAnchors(originalText);
-  const failure = verifyWrittenFile(patchFile, originalBytes.length, anchors);
+  const failure = verifyWrittenFile(patchFile, originalBytes.length, anchors, pendingMode !== 'replace');
   if (failure !== null) {
     try {
       writeFileSync(patchFile, originalBytes);
@@ -730,8 +814,12 @@ async function cmdRegister(args: string[]): Promise<number> {
   console.log('');
   console.log(`写入完成：${patchFile}`);
   console.log(`  备份：${backupFile}`);
-  console.log('  验证：UTF-8 无 BOM ✓ 中文锚点完好 ✓ mcp-swarmops 条目在位 ✓');
-  console.log('  生效：重启 DSH 后 patch 层重新加载，会话内工具前缀 mcp__swarmops__*。');
+  console.log(`  验证：UTF-8 无 BOM ✓ 中文锚点完好 ✓ mcp-swarmops 条目在位 ✓（v${SWARMOPS_VERSION}）`);
+  if (pendingMode === 'replace') {
+    console.log('  生效：宿主配置已更新并备份；已实测现有 MCP server 不会自动重拉，需重启 DSH 加载新版。');
+  } else {
+    console.log('  生效：重启 DSH 后 patch 层重新加载，会话内工具前缀 mcp__swarmops__*。');
+  }
   return 0;
 }
 
@@ -744,8 +832,26 @@ interface StatusRow {
   running: boolean;
   blank: boolean;
   permission: string;
+  /** 模型路由摘要（S4/D30：next 优先、lastUsed 兜底，形态 provider/model(effort)；缺失 '-'） */
+  model: string;
   cwd: string | null;
   updatedAt: string;
+}
+
+/**
+ * 从 modelSelection 投影取模型路由摘要（S4/D30）。
+ * next=下一轮将用（selectModel 写入处，"当前会话模型"的调度语义）；无 next 用 lastUsed。
+ * 形态紧凑串 provider/model(effort)；字段缺失逐级降级为 '?'/'-'，不抛错（展示层宽容）。
+ */
+function modelBriefOf(session: SessionInfo): string {
+  const sel = session.projections?.values?.modelSelection;
+  if (sel === undefined || sel === null) return '-';
+  const pick = sel.next ?? sel.lastUsed;
+  if (pick === undefined || pick === null) return '-';
+  const provider = typeof pick.provider === 'string' ? pick.provider : '?';
+  const model = typeof pick.model === 'string' ? pick.model : '?';
+  const effort = typeof pick.reasoningEffort === 'string' ? pick.reasoningEffort : '-';
+  return `${provider}/${model}(${effort})`;
 }
 
 /** cmdStatus：列工作区会话状态（复用 DshSessions.sessionList，cwd 过滤） */
@@ -785,6 +891,7 @@ async function cmdStatus(args: string[]): Promise<number> {
       running: session.running === true,
       blank: session.blank === true,
       permission: typeof permission === 'string' ? permission : '-',
+      model: modelBriefOf(session),
       cwd,
       updatedAt: typeof session.updatedAt === 'string' ? session.updatedAt : '',
     });
@@ -799,11 +906,11 @@ async function cmdStatus(args: string[]): Promise<number> {
     console.log('未发现以该目录为工作目录的会话；可用 --cwd 指定其他目录。');
     return 0;
   }
-  console.log(`${'SESSION-ID'.padEnd(idWidth)}  RUNNING  PERMISSION            TITLE`);
+  console.log(`${'SESSION-ID'.padEnd(idWidth)}  RUNNING  PERMISSION            MODEL                          TITLE`);
   for (const row of rows) {
     const flags = [row.running ? 'yes' : 'no', row.blank ? '(blank)' : ''].filter(Boolean).join(',');
     console.log(
-      `${row.sessionId.padEnd(idWidth)}  ${flags.padEnd(8)}  ${row.permission.padEnd(20)}  ${row.title}`,
+      `${row.sessionId.padEnd(idWidth)}  ${flags.padEnd(8)}  ${row.permission.padEnd(20)}  ${row.model.padEnd(29)}  ${row.title}`,
     );
   }
   return 0;
@@ -811,7 +918,175 @@ async function cmdStatus(args: string[]): Promise<number> {
 
 /** ============ swarmops watch ============ */
 
-/** cmdWatch：看守（参数与输出合同对齐 watch_session.py；RESULT 决定退出码） */
+/**
+ * 单个看守子代理内自动接力（S3）：每棒最多 5 分钟，RUNNING/WAITING_START 到棒界后
+ * 自动重跑同一冻结 afterSeq；总墙钟默认最多 40 分钟。completed/aborted/error 为本轮终态，
+ * 不跨用户轮次续看；多轮任务由同一专属看守子代理按新冻结游标逐轮再调用本命令。
+ * 自监自证禁令不变：本函数只在独立看守子代理里运行；总调度不代替看守。
+ */
+interface RelayHopProcessResult {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+}
+
+/** 在独立 Node 子进程运行一棒；父进程计时并可强制结束阻塞的同步读盘/解压。 */
+function runRelayHopProcess(childArgs: string[], timeoutMs: number): Promise<RelayHopProcessResult> {
+  return new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...childArgs], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      // 看守子进程无业务副作用，棒界直接强杀，确保同步读盘/解压不能拖住父 relay。
+      child.kill('SIGKILL');
+    }, timeoutMs);
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => { stdout += chunk; });
+    child.stderr?.on('data', (chunk: string) => { stderr += chunk; });
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveRun({ code: null, signal: null, timedOut, stdout, stderr: `${stderr}${err.message}` });
+    });
+    child.once('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveRun({ code, signal, timedOut, stdout, stderr });
+    });
+  });
+}
+
+/** relay 子进程单棒入口：六态巡检后附加安全 turn/end 元数据。 */
+async function cmdWatchRelayHop(args: WatchArgs): Promise<number> {
+  const result = await watchSession({ ...args, relay: false, relayHop: false, once: false });
+  console.log(result);
+  if (/^RESULT:.*\bREAD_ERROR:/.test(result)) {
+    console.log('RELAY_HOP_META ' + JSON.stringify({ result, readError: true }));
+    return 1;
+  }
+  try {
+    const turnEnds = await readTurnEnds(args.sessionDir, args.sessionId, args.cwd, args.afterSeq);
+    console.log('RELAY_HOP_META ' + JSON.stringify({ result, turnEnds }));
+    return 0;
+  } catch (err: unknown) {
+    const errorName = err instanceof Error ? err.name : String(err);
+    console.log('RELAY_HOP_META ' + JSON.stringify({ result, boundaryReadError: errorName }));
+    return 1;
+  }
+}
+
+async function cmdWatchRelay(args: WatchArgs): Promise<number> {
+  const started = performance.now();
+  let hop = 0;
+  const frozenAfterSeq = args.afterSeq;
+  console.log(
+    'RELAY_BEGIN ' +
+      JSON.stringify({ session_id: args.sessionId, after_seq: frozenAfterSeq, slice_seconds: args.relaySlice, total_seconds: args.relayTotal }),
+  );
+
+  for (;;) {
+    const elapsed = (performance.now() - started) / 1000;
+    const remaining = args.relayTotal - elapsed;
+    if (remaining <= 0 || (hop > 0 && remaining <= 1)) {
+      console.log('RELAY_STOP ' + JSON.stringify({ reason: 'wall_clock_limit', hops: hop, after_seq: frozenAfterSeq }));
+      return 3;
+    }
+
+    hop += 1;
+    const hopBudget = Math.min(args.relaySlice, remaining);
+    const reserve = Math.min(1, hopBudget / 3);
+    const childDeadline = Math.max(0.001, hopBudget - reserve);
+    const childIdleStall = args.idleStall > 0 ? Math.min(args.idleStall, Math.max(0, childDeadline - 0.001)) : 0;
+    const childArgs = [
+      'watch', '--session-dir', args.sessionDir, '--session-id', args.sessionId, '--cwd', args.cwd,
+      '--after-seq', String(frozenAfterSeq), '--deadline', String(childDeadline),
+      '--interval', String(args.interval), '--idle-stall', String(childIdleStall), '--relay-hop',
+    ];
+    const child = await runRelayHopProcess(childArgs, Math.max(1, Math.ceil(hopBudget * 1000)));
+    if (child.stdout !== '') process.stdout.write(child.stdout);
+    if (child.stderr !== '') process.stderr.write(child.stderr);
+    const hopReady = child.stdout.includes('MONITOR_READY ');
+
+    const metaLine = child.stdout.split(/\r?\n/).find((line) => line.startsWith('RELAY_HOP_META '));
+    let meta: {
+      result?: string;
+      readError?: boolean;
+      boundaryReadError?: string;
+      turnEnds?: Array<{ seq: number; kind: 'completed' | 'aborted' | 'error' }>;
+    } | undefined;
+    if (metaLine !== undefined) {
+      try {
+        meta = JSON.parse(metaLine.slice('RELAY_HOP_META '.length)) as typeof meta;
+      } catch {
+        console.log('RELAY_STOP ' + JSON.stringify({ reason: 'invalid_hop_metadata', hops: hop, after_seq: frozenAfterSeq }));
+        return 1;
+      }
+    }
+
+    const elapsedAfterHop = (performance.now() - started) / 1000;
+    const childReadError = meta?.readError === true || meta?.boundaryReadError !== undefined || /^RESULT:.*\bREAD_ERROR:/m.test(child.stdout);
+    if (childReadError || (child.code !== 0 && !child.timedOut)) {
+      console.log(
+        'RELAY_STOP ' +
+          JSON.stringify({ reason: meta?.boundaryReadError ? 'boundary_read_error' : 'read_error', error: meta?.boundaryReadError ?? child.stderr.slice(0, 200), wall_clock_exceeded: elapsedAfterHop >= args.relayTotal, hops: hop, after_seq: frozenAfterSeq }),
+      );
+      return 1;
+    }
+    const turnEnds = meta?.turnEnds ?? [];
+    const firstEnd = turnEnds[0];
+    const resultEnd = /RESULT:.*TURN_END kind=(completed|aborted|error).*?\bseq=(\d+)/m.exec(child.stdout);
+    const observedEnd = firstEnd ?? (resultEnd === null ? undefined : { seq: Number(resultEnd[2]), kind: resultEnd[1] as 'completed' | 'aborted' | 'error' });
+    if (observedEnd?.kind === 'error') {
+      console.log('RELAY_STOP ' + JSON.stringify({ reason: 'turn_end_error', turn_end_seq: observedEnd.seq, wall_clock_exceeded: elapsedAfterHop >= args.relayTotal, hops: hop, after_seq: frozenAfterSeq }));
+      return 1;
+    }
+    // RESULT 已观察到 completed/aborted 时，它比棒界打断 META 写出更权威；error 已在上面优先拦截。
+    if (observedEnd !== undefined) {
+      console.log(`RELAY_${observedEnd.kind === 'completed' ? 'END' : 'STOP'} ` + JSON.stringify({ reason: `turn_end_${observedEnd.kind}`, hops: hop, after_seq: frozenAfterSeq, turn_end_seq: observedEnd.seq, turn_ends_seen: turnEnds.length }));
+      return 0;
+    }
+    const hasResultLine = /^RESULT:/m.test(child.stdout);
+    if (!hopReady || !hasResultLine || !meta) {
+      console.log(
+        'RELAY_STOP ' +
+          JSON.stringify({ reason: child.timedOut ? 'hop_timeout_without_verified_state' : 'missing_hop_metadata', child_code: child.code, hops: hop, after_seq: frozenAfterSeq }),
+      );
+      return 1;
+    }
+    if (elapsedAfterHop >= args.relayTotal) {
+      console.log('RELAY_STOP ' + JSON.stringify({ reason: 'wall_clock_limit', hops: hop, after_seq: frozenAfterSeq }));
+      return 3;
+    }
+    if (meta?.result?.includes('IDLE_STALL') || child.stdout.includes('IDLE_STALL')) {
+      console.log('RELAY_STOP ' + JSON.stringify({ reason: 'idle_stall', hops: hop, after_seq: frozenAfterSeq }));
+      return 3;
+    }
+    if (meta?.result !== undefined && !meta.result.includes(' RUNNING ') && !meta.result.includes(' WAITING_START ')) {
+      console.log('RELAY_STOP ' + JSON.stringify({ reason: 'unexpected_watch_result', hops: hop, after_seq: frozenAfterSeq }));
+      return 1;
+    }
+    if (args.relayTotal - elapsedAfterHop <= 1) {
+      console.log('RELAY_STOP ' + JSON.stringify({ reason: 'wall_clock_limit', hops: hop, after_seq: frozenAfterSeq }));
+      return 3;
+    }
+
+    console.log('RELAY_HANDOFF ' + JSON.stringify({ hop, next_hop: hop + 1, after_seq: frozenAfterSeq, child_timeout: child.timedOut, remaining_seconds: Math.floor(args.relayTotal - elapsedAfterHop) }));
+  }
+}
+
+/** cmdWatch：看守（参数与输出合同对齐 watch_session.py；RESULT 决定退出码）。
+ * S1：--seq-from/--seq-to 触发正文回查；S3：--relay 在独立看守子代理内循环接力。 */
 async function cmdWatch(args: string[]): Promise<number> {
   const parsed = parseWatchArgs(args);
   if (!parsed.ok) {
@@ -819,11 +1094,44 @@ async function cmdWatch(args: string[]): Promise<number> {
     console.error('用法：swarmops watch --session-dir <目录> --session-id <uuid> --cwd <目录> [--after-seq n] [--once] ...');
     return 2;
   }
+  const a = parsed.args;
+  if (a.relayHop) return await cmdWatchRelayHop(a);
+  if (a.relay) return await cmdWatchRelay(a);
+  if (a.seqFrom !== undefined && a.seqTo !== undefined) {
+    // 正文回查模式：BODY_DUMP 行（一次性快照）→ RESULT 行（独立 readState 快照）
+    const started = performance.now();
+    try {
+      const bodies = await readBodies(a.sessionDir, a.sessionId, a.cwd, a.seqFrom, a.seqTo);
+      const dumpWaited = ((performance.now() - started) / 1000).toFixed(3);
+      console.log(
+        `BODY_DUMP ` +
+          JSON.stringify({
+            session_id: a.sessionId,
+            cwd: a.cwd,
+            seq_from: a.seqFrom,
+            seq_to: a.seqTo,
+            count: bodies.length,
+            waited: dumpWaited,
+            bodies,
+          }),
+      );
+      const state = await readState(a.sessionDir, a.sessionId, a.cwd, a.afterSeq, null);
+      const waitedMs = performance.now() - started;
+      console.log(formatOnceResultLine(waitedMs, state));
+      return 0;
+    } catch (err: unknown) {
+      const waited = ((performance.now() - started) / 1000).toFixed(3);
+      const errName = err instanceof Error ? err.name : String(err);
+      const detail = err instanceof Error && err.name === 'WatchReadError' ? err.message : '日志读取失败，未回显正文';
+      console.log(`RESULT: waited=${waited}s READ_ERROR: ${errName}: ${detail}`);
+      return 1;
+    }
+  }
   // watchSession 自行输出 watching / MONITOR_READY 合同行（与 Python 逐字对齐），
   // RESULT 行作为返回值在此打印
   const result = await watchSession(parsed.args);
   console.log(result);
-  return result.includes('READ_ERROR') ? 1 : 0;
+  return /^RESULT:.*\bREAD_ERROR:/.test(result) ? 1 : 0;
 }
 
 /** ============ 命令分发 ============ */

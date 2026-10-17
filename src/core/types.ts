@@ -109,10 +109,59 @@ export interface SessionPermissionsProjection {
 }
 
 /**
+ * 会话模型选择投影（projections.values.modelSelection）。
+ * 字段依据（2026-10-18 一手实测，809 条 session/list 全量核验）：
+ *   values.modelSelection = { lastUsed: {provider, model, reasoningEffort}, next: {同构} }
+ * - lastUsed：上一轮实际使用的模型路由；
+ * - next：下一轮将使用的模型路由（session/selectModel 写入后即出现在 next）；
+ * - 实测样例：{"lastUsed":{"provider":"modelreply","model":"glm-5.3-flash",
+ *   "reasoningEffort":"max"},"next":{同值}}；个别条目可能缺字段，全部可选。
+ */
+export interface SessionModelRoute {
+  provider?: string;
+  model?: string;
+  reasoningEffort?: string;
+  [key: string]: unknown;
+}
+
+export interface SessionModelSelection {
+  lastUsed?: SessionModelRoute | null;
+  next?: SessionModelRoute | null;
+  [key: string]: unknown;
+}
+
+/**
+ * 会话 token 用量投影（projections.values.tokenUsage）。
+ * 字段依据（2026-10-18 一手实测，812 条 session/list 全量核验，0 缺失）：
+ *   { uncachedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens }
+ * 调度语义：uncachedInputTokens 是"5 万收口、10 万必切"协议的观察口径。
+ */
+export interface SessionTokenUsage {
+  uncachedInputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  [key: string]: unknown;
+}
+
+/**
+ * 会话上下文压力投影（projections.values.contextPressure）。
+ * 字段依据（同上实测）：{ pressureTokens, projectedTokens, contextWindow }。
+ * 调度语义：pressureTokens/contextWindow 即当前上下文水位，projectedTokens 为投影水位。
+ */
+export interface SessionContextPressure {
+  pressureTokens?: number;
+  projectedTokens?: number;
+  contextWindow?: number;
+  [key: string]: unknown;
+}
+
+/**
  * session/list 条目的 projections.values 投影对象。
  * 字段依据（EN04 一手实测）：
  * - title/cwd/turnOutline/todos：tmp/api_swarmops_probe_20261017.py 逐字段读取；
  * - permissions.currentValue：tmp/api_create_en04_20261017.py 权限回读；
+ * - modelSelection：模型选择投影（2026-10-18 实测，S4/D30——补"查会话当前模型"能力缺口）；
  * - turnOutline 在原型中按字符串截取（str），todos 为 JSON 对象（json.dumps 后做关键词匹配）。
  * API 新建、尚未发过消息的会话（blank）投影字段可能缺失，全部可选。
  */
@@ -126,6 +175,12 @@ export interface SessionProjection {
   /** todo 面板内容（JSON 对象，结构未逐字段确认，按 unknown 透传；关键词匹配时 stringify） */
   todos?: unknown;
   permissions?: SessionPermissionsProjection;
+  /** 模型选择投影（lastUsed=上轮实跑路由；next=下轮将用路由，selectModel 写入处） */
+  modelSelection?: SessionModelSelection;
+  /** token 用量投影（D31：uncachedInputTokens 为"5 万收口"协议观察口径） */
+  tokenUsage?: SessionTokenUsage;
+  /** 上下文压力投影（D31：pressureTokens/contextWindow 水位、projectedTokens 投影水位） */
+  contextPressure?: SessionContextPressure;
   /** 其余未实测投影字段透传（阶段 2 watch / 阶段 3 护栏按需收紧） */
   [key: string]: unknown;
 }

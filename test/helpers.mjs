@@ -53,7 +53,20 @@ export class MockDshServer {
         running: true,
         blank: false,
         cwd: cwdA,
-        projections: { values: { title: '窗口A', permissions: { currentValue: 'danger-full-access' } } },
+        projections: {
+          values: {
+            title: '窗口A',
+            permissions: { currentValue: 'danger-full-access' },
+            // S4/D30：模型选择投影实测形态（2026-10-18 809 条全量核验）
+            modelSelection: {
+              lastUsed: { provider: 'modelreply', model: 'glm-5.3-flash', reasoningEffort: 'max' },
+              next: { provider: 'modelreply', model: 'glm-5.3-flash', reasoningEffort: 'max' },
+            },
+            // D31：token 用量与上下文水位实测形态（2026-10-18 812 条全量核验）
+            tokenUsage: { uncachedInputTokens: 240068, outputTokens: 50074, cacheReadTokens: 4615872, cacheWriteTokens: 0 },
+            contextPressure: { pressureTokens: 153903, projectedTokens: 153958, contextWindow: 1048576 },
+          },
+        },
       },
       {
         sessionId: 'session-22222222-aaaa-4bbb-8ccc-000000000002',

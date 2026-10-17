@@ -32,7 +32,7 @@
  * 前后比对 + 有界重读闭环；.venv 无 zstandard 的环境问题在 Node 侧不存在（依赖随包分发）。
  */
 
-import { readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, join, normalize, sep } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { TextDecoder } from 'node:util';
@@ -116,6 +116,18 @@ export interface WatchArgs {
   idleStall: number;
   /** 单次巡检形态（立时返回当前状态） */
   once: boolean;
+  /** 正文回查闭区间起点（S1 反哺；undefined=不启用；仅 --once 形态合法，watchSession 不消费） */
+  seqFrom?: number;
+  /** 正文回查闭区间终点（S1 反哺；须 ≥ seqFrom；仅 --once 形态合法，watchSession 不消费） */
+  seqTo?: number;
+  /** 自动接力模式（CLI-only）：每 relaySlice 秒一棒，最长 relayTotal 秒；watchSession 不消费 */
+  relay: boolean;
+  /** relay 父进程的内部单棒子进程标记（不公开在 usage）；watchSession 不消费 */
+  relayHop: boolean;
+  /** 接力单棒秒数（默认 300=5分钟；最大 300） */
+  relaySlice: number;
+  /** 总墙钟上限秒（默认 2400=40分钟；最大 2400） */
+  relayTotal: number;
 }
 
 /** parseWatchArgs 结果：解析失败时 error 为对齐 argparse 校验语序的文案 */
@@ -259,6 +271,220 @@ export async function readEvents(
 }
 
 /**
+ * 反哺批次 S1（2026-10-18，EN06 纯净验收暴露的缺口）：轮次正文回查（body dump）。
+ *
+ * 背景：看守协议（D8/D14）的六态+边界输出不含正文（L29-30 安全缓存合同），
+ * 总调度按 seq 回查执行窗复述时只能各写临时解压脚本——两层重复造轮子。
+ * 定案：正文回查成为包内一等能力（readBodies），zstd/v4 解析封死在包内，
+ * 调用方（主对话 MCP sessionWatch / 看守子代理 CLI）只传 seq 区间。
+ *
+ * 与"边界不持正文"合同的关系：该合同约束的是【持续看守的缓存与六态输出】
+ * （监控证词不持正文，防自监自证）；body 回查是【显式拉取通道】——调用方主动
+ * 指定 seq 区间索要正文，属调度者核验职能（D9），不进看守证词流。二者并存。
+ *
+ * 提取口径：assistant/message 事件的 data.message.content[] 中 type='text' 的
+ * text 拼接（执行窗的"发言"；user/message 是总调度投递的指令流，不属复述）。
+ * 结构漂移防御：message/content 形态不符时 text=''（best-effort，不炸），
+ * chars=0 即结构异常信号；工具调用序列不在 body 通道（第一版聚焦复述核验）。
+ *
+ * 竞态注记：body 回查与状态巡检是两次独立读取（readBodies 与 readState 各自
+ * readEvents），两次读取之间日志可能追加——回查是读取快照而非强一致事务，
+ * 状态以 RESULT 行的 readState 快照为准。
+ */
+
+/** 单条轮次正文（assistant/message 提取物；seq 为事件显式游标） */
+export interface LogBody {
+  seq: number;
+  /** 所属轮次（data.turn；缺失为 null） */
+  turn: number | null;
+  /** 所属步骤（data.step；缺失为 null） */
+  step: number | null;
+  /** 提取正文长度（chars=0 通常意味着结构漂移或空文本轮） */
+  chars: number;
+  /** 正文全文（content[] 内 type='text' 块按序拼接；不截断） */
+  text: string;
+}
+
+/**
+ * 按 seq 区间回查轮次正文（闭区间 [seqFrom, seqTo]）。
+ * 内部走 readEvents + eventCursors（与生产同一代码路径），游标对齐规则
+ * 与 classify 一致：events[i] 的显式 seq = cursors[i-1]（头不占游标）。
+ *
+ * 平台边界（D26，2026-10-18 用户提醒后的显式化）：
+ * - 本函数属【DSH 适配器】：assistant/message / content[].type=text 是 DSH v4
+ *   实探得来的专属语义，不进 core；未来 claude-code / zcode 适配器按各自日志
+ *   形态实现同签名 readBodies（core 只定义"区间过滤→正文数组"合同骨架）。
+ * - 提取按事件 type 索引，不按位置/序号——DSH v5 若改形态，text='' 防御兜底
+ *   （chars=0 即异常信号），不炸不误报。
+ * - 行尾：JSONL 主形态 '\n'；若平台写 '\r\n'，JSON.parse 按 ECMA 空白集容忍
+ *   尾部 \r，不炸（split('\n') 残留的 \r 由解析层消化）。
+ * - 路径：参数由调用方传入本机路径；samePath 是 Windows 语义（大小写不敏感+
+ *   本平台 sep）——v1 仅本机看守成立；跨平台远程看守是 D5 后续适配器课题。
+ * - zstd 依赖 @mongodb-js/zstd 是 N-API 平台分发二进制（win/linux/mac 各自
+ *   安装），非纯 JS；平台覆盖面=依赖包的平台矩阵，非本包控制。
+ */
+export async function readBodies(
+  directory: string,
+  sessionId: string,
+  cwd: string,
+  seqFrom: number,
+  seqTo: number,
+): Promise<LogBody[]> {
+  for (const value of [seqFrom, seqTo]) {
+    if (!Number.isInteger(value) || value < 0) {
+      throw new WatchReadError('正文回查的seq区间必须为非负整数');
+    }
+  }
+  if (seqTo < seqFrom) {
+    throw new WatchReadError('正文回查的seqTo必须大于等于seqFrom');
+  }
+  const { events } = await readEvents(directory, sessionId, cwd);
+  const { cursors } = eventCursors(events);
+  const bodies: LogBody[] = [];
+  for (let i = 1; i < events.length; i++) {
+    const seq = cursors[i - 1];
+    if (seq < seqFrom || seq > seqTo) continue;
+    const event = events[i];
+    if (event['type'] !== 'assistant/message') continue;
+    const data = typeof event['data'] === 'object' && event['data'] !== null ? (event['data'] as RawEvent) : undefined;
+    const message = typeof data?.['message'] === 'object' && data['message'] !== null ? (data['message'] as RawEvent) : undefined;
+    const content = Array.isArray(message?.['content']) ? (message?.['content'] as unknown[]) : undefined;
+    let text = '';
+    if (content !== undefined) {
+      const parts: string[] = [];
+      for (const block of content) {
+        if (typeof block === 'object' && block !== null && (block as RawEvent)['type'] === 'text') {
+          const value = (block as RawEvent)['text'];
+          if (typeof value === 'string') parts.push(value);
+        }
+      }
+      text = parts.join('\n');
+    }
+    const turn = typeof data?.['turn'] === 'number' ? data['turn'] : null;
+    const step = typeof data?.['step'] === 'number' ? data['step'] : null;
+    bodies.push({ seq, turn, step, chars: text.length, text });
+  }
+  return bodies;
+}
+
+/**
+ * S5（2026-10-18，EN06/EN07 调度实战的第二缺口）：最后一轮正文一键回取。
+ *
+ * 背景：总调度核 worker 证词时只能手工拼 sessionDir + 猜 seq 区间调 readBodies——
+ * 每轮复核都是两层手工定位。本函数把"最后一轮"作为一等查询：定位最后一个
+ * turn/start 到末事件的区间，复用 readBodies 同一提取路径，并顺带给出该区间内
+ * 最后一个 turn/end 的完整 reason（kind=error 时含上游错误详情，如 PI_AI_ERROR
+ * 形态的 code/message——调度者不再需要截图补盲）。
+ *
+ * 提取口径与 readBodies 完全一致（assistant/message 的 text 块拼接、结构漂移
+ * text='' 防御）； RUNNING 中的会话 lastTurnEnd=null（本轮尚无终态），正文照常
+ * 回取（进度中轮次的阶段性发言同样可核）。竞态语义同 readBodies docstring：
+ * 读取快照，状态以 RESULT 行 readState 为准。
+ */
+export interface LastTurnEnd {
+  seq: number;
+  kind: string;
+  /** turn/end 的完整 data.reason（调度者按需取 error.code/message 等详情） */
+  reason: unknown;
+}
+
+export interface LastTurnResult {
+  /** 日志头 cwd（与传入 cwd 已按 samePath 校验一致） */
+  cwd: string;
+  /** 最后一轮起点游标（最后一个 turn/start 的显式 seq） */
+  seqFrom: number;
+  /** 末事件游标（与 lastSeq 同值，冗余给出便于与 sessionWatch 对账） */
+  seqTo: number;
+  lastSeq: number;
+  /** 最后一轮 assistant 正文（readBodies 同一提取路径） */
+  bodies: LogBody[];
+  /** 最后一轮区间内的 turn/end（RUNNING 中为 null） */
+  lastTurnEnd: LastTurnEnd | null;
+}
+
+export async function readLastTurn(
+  directory: string,
+  sessionId: string,
+  cwd: string,
+): Promise<LastTurnResult> {
+  // sessionId 双形态容错（S5，EN04 实战坑入包）：日志头 id 可能是 session-<uuid>（主会话）
+  // 或裸 <uuid>（子代理），调用方传任一形态——首读按原样，UUID 不符时自动用变体重试一次，
+  // 仍失败原样抛（不吞真错误）。与 locateSessionDir 的双形态目录定位配套。
+  // 注意：后续 readBodies 内部会再次 readEvents，必须用「实际命中的 id」，否则裸 uuid 二次炸。
+  let usedId = sessionId;
+  let events: RawEvent[];
+  try {
+    events = (await readEvents(directory, sessionId, cwd)).events;
+  } catch (err) {
+    const alt = sessionId.startsWith('session-') ? sessionId.slice('session-'.length) : `session-${sessionId}`;
+    if (err instanceof WatchReadError && err.message.includes('UUID 与锁定目标不符') && alt !== sessionId) {
+      usedId = alt;
+      events = (await readEvents(directory, alt, cwd)).events;
+    } else {
+      throw err;
+    }
+  }
+  const { cursors } = eventCursors(events);
+  let seqFrom: number | null = null;
+  let lastTurnEnd: LastTurnEnd | null = null;
+  for (let i = 1; i < events.length; i++) {
+    const seq = cursors[i - 1];
+    if (events[i]['type'] === 'turn/start') seqFrom = seq;
+    if (events[i]['type'] === 'turn/end' && seqFrom !== null && seq >= seqFrom) {
+      const data = typeof events[i]['data'] === 'object' && events[i]['data'] !== null ? (events[i]['data'] as RawEvent) : undefined;
+      const reason = data?.['reason'] ?? null;
+      const kind = typeof reason === 'object' && reason !== null && typeof (reason as RawEvent)['kind'] === 'string'
+        ? (reason as RawEvent)['kind'] as string
+        : 'unknown';
+      lastTurnEnd = { seq, kind, reason };
+    }
+  }
+  if (seqFrom === null) {
+    throw new WatchReadError('日志中尚无 turn/start 轮次，无可回取正文');
+  }
+  const lastSeq = cursors[cursors.length - 1] ?? seqFrom;
+  const bodies = await readBodies(directory, usedId, cwd, seqFrom, lastSeq);
+  const headerCwd = events[0]['cwd'];
+  return {
+    cwd: typeof headerCwd === 'string' ? headerCwd : String(headerCwd ?? ''),
+    seqFrom,
+    seqTo: lastSeq,
+    lastSeq,
+    bodies,
+    lastTurnEnd,
+  };
+}
+
+/**
+ * S5 配套：按 sessionId 在 sessions 根下自动定位日志目录（免调用方手工拼
+ * `<DSH_HOME>\sessions\--<cwd化名>--\session-<id>\` 路径）。
+ *
+ * 定位策略：遍历根下工作区目录（--<cwd化名>--），对每个检查 session-<id>（主会话
+ * 全形态）与裸 <id>（子代理形态）两种子目录名——uuid 全局唯一，命中即唯一。
+ * 不做 cwd→化名规则推导（未实测映射规则，不猜）；cwd 一致性仍由 readEvents
+ * 日志头校验兜底（传错 cwd 会显式报错而非静默错配）。
+ */
+export function locateSessionDir(sessionsRoot: string, sessionId: string): string {
+  let workspaces: string[];
+  try {
+    workspaces = readdirSync(sessionsRoot);
+  } catch {
+    throw new WatchReadError(`sessions 根目录不可读：${sessionsRoot}`);
+  }
+  const bare = sessionId.startsWith('session-') ? sessionId.slice('session-'.length) : sessionId;
+  const names = [...new Set([sessionId, `session-${sessionId}`, bare, `session-${bare}`])];
+  for (const workspace of workspaces) {
+    for (const name of names) {
+      const dir = join(sessionsRoot, workspace, name);
+      if (existsSync(dir)) return dir;
+    }
+  }
+  throw new WatchReadError(
+    `sessions 根下未找到会话日志目录（sessionId=${sessionId}；已扫描 ${workspaces.length} 个工作区目录）`,
+  );
+}
+
+/**
  * UTF-8 解码（Python L49-60 语义）：
  * - 全文可解码：allowPartialJsonTail = 原始字节不以 \n 结尾（正在追加的最后半行可容忍 JSON 不完整）；
  * - 全文失败：仅当"最后一个未换行记录被截在 UTF-8 字符中间"（CPython unexpected end of data）
@@ -367,6 +593,78 @@ export function eventCursors(events: readonly RawEvent[]): { kind: WatchCursorKi
     cursors.push(seq);
   }
   return { kind, cursors };
+}
+
+/** 单条 turn/end 安全边界（不含错误正文），供 relay 准确识别轮次结束 */
+export interface WatchTurnEnd {
+  seq: number;
+  kind: 'completed' | 'aborted' | 'error';
+}
+
+/**
+ * 读取冻结游标之后的全部 turn/end 边界，而不是仅返回最新边界。
+ * relay 用它防止一次采样跨过「旧轮 turn/end + 新轮 turn/start」时误把新轮当成本轮继续监控。
+ * 返回只含 seq/kind 元数据，不含 reason/error 正文。
+ */
+export async function readTurnEnds(
+  directory: string,
+  sessionId: string,
+  cwd: string,
+  afterSeq: number,
+): Promise<WatchTurnEnd[]> {
+  if (!Number.isInteger(afterSeq) || afterSeq < -1) {
+    throw new WatchReadError('turn/end 回查的 afterSeq 必须为大于等于 -1 的整数');
+  }
+  // 对齐 readState 的指纹护栏：日志追加/换代时最多一次有界重读，避免把写入竞态误报为损坏。
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const target = selectLog(directory);
+    const before = fingerprint(target);
+    let events: RawEvent[];
+    let cursors: number[];
+    try {
+      const loaded = await readEvents(directory, sessionId, cwd);
+      if (loaded.target !== target) throw new WatchReadError('日志代在 turn/end 回查期间变化');
+      events = loaded.events;
+      cursors = eventCursors(events).cursors;
+    } catch (err: unknown) {
+      let changed: boolean;
+      try {
+        changed = selectLog(directory) !== target || !fingerprintEquals(fingerprint(target), before);
+      } catch {
+        changed = true;
+      }
+      if (changed && attempt === 0) continue;
+      if (changed) throw new WatchReadError('turn/end 回查期间日志持续变化，须重新核实');
+      throw err;
+    }
+
+    let stable: boolean;
+    try {
+      stable = selectLog(directory) === target && fingerprintEquals(fingerprint(target), before);
+    } catch {
+      stable = false;
+    }
+    if (!stable) {
+      if (attempt === 0) continue;
+      throw new WatchReadError('turn/end 回查期间日志持续变化，须重新核实');
+    }
+
+    const ends: WatchTurnEnd[] = [];
+    for (let i = 1; i < events.length; i++) {
+      const event = events[i];
+      const seq = cursors[i - 1];
+      if (seq <= afterSeq || event['type'] !== 'turn/end') continue;
+      const data = event['data'];
+      const reason = typeof data === 'object' && data !== null ? (data as RawEvent)['reason'] : undefined;
+      const kind = typeof reason === 'object' && reason !== null ? (reason as RawEvent)['kind'] : undefined;
+      if (kind !== 'completed' && kind !== 'aborted' && kind !== 'error') {
+        throw new WatchReadError('未知 turn/end reason.kind');
+      }
+      ends.push({ seq, kind });
+    }
+    return ends;
+  }
+  throw new WatchReadError('无法取得稳定的 turn/end 回查快照');
 }
 
 /** ============ 六态判定（Python L128-149 classify） ============ */
@@ -605,6 +903,22 @@ export async function watchSession(args: WatchArgs): Promise<string> {
   }
 }
 
+/** ============ --once 结果行格式化（MCP sessionWatch 与 CLI 共用，S1 从 server.ts 上收消重） ============ */
+
+/** 等价 Python f'{value}' 的标量格式化：None→'None'，数字整值→无小数点 */
+export function fmtScalarPublic(value: unknown): string {
+  return fmtScalar(value);
+}
+
+/** 与 CLI `swarmops watch --once` 的 RESULT 行逐字同构（waitedMs 为本次 readState 实际耗时） */
+export function formatOnceResultLine(waitedMs: number, state: WatchState): string {
+  const waited = (waitedMs / 1000).toFixed(3);
+  if (state.status.startsWith('TURN_END')) {
+    return `RESULT: waited=${waited}s ${state.status} at=${fmtScalar(state.boundary?.time ?? null)} seq=${state.boundary?.seq ?? 'None'}`;
+  }
+  return `RESULT: waited=${waited}s ${state.status} last=${fmtScalar(state.lastType)} at=${fmtScalar(state.lastTime)} seq=${state.lastSeq}`;
+}
+
 /** ============ 参数解析（Python L249-270 main） ============ */
 
 /**
@@ -622,6 +936,16 @@ export function parseWatchArgs(argv: readonly string[]): ParsedWatchArgs {
   let interval = 20;
   let idleStall = 240;
   let once = false;
+  let relayHop = false;
+  let seqFrom: number | undefined;
+  let seqTo: number | undefined;
+  let relay = false;
+  let relaySlice = 300;
+  let relayTotal = 2400;
+  let deadlineProvided = false;
+  let idleStallProvided = false;
+  let relaySliceProvided = false;
+  let relayTotalProvided = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -655,6 +979,7 @@ export function parseWatchArgs(argv: readonly string[]): ParsedWatchArgs {
           const n = Number(value());
           if (!Number.isFinite(n)) throw new Error(`argument --deadline: invalid float value`);
           deadline = n;
+          deadlineProvided = true;
           break;
         }
         case '--interval': {
@@ -667,11 +992,46 @@ export function parseWatchArgs(argv: readonly string[]): ParsedWatchArgs {
           const n = Number(value());
           if (!Number.isFinite(n)) throw new Error(`argument --idle-stall: invalid float value`);
           idleStall = n;
+          idleStallProvided = true;
           break;
         }
         case '--once':
           once = true;
           break;
+        case '--seq-from': {
+          const raw = value();
+          const n = raw === '' ? NaN : Number(raw);
+          if (!Number.isInteger(n) || n < 0) throw new Error(`argument --seq-from: 非负整数要求`);
+          seqFrom = n;
+          break;
+        }
+        case '--seq-to': {
+          const raw = value();
+          const n = raw === '' ? NaN : Number(raw);
+          if (!Number.isInteger(n) || n < 0) throw new Error(`argument --seq-to: 非负整数要求`);
+          seqTo = n;
+          break;
+        }
+        case '--relay':
+          relay = true;
+          break;
+        case '--relay-hop':
+          relayHop = true;
+          break;
+        case '--relay-slice': {
+          const n = Number(value());
+          if (!Number.isFinite(n)) throw new Error('argument --relay-slice: invalid number');
+          relaySlice = n;
+          relaySliceProvided = true;
+          break;
+        }
+        case '--relay-total': {
+          const n = Number(value());
+          if (!Number.isFinite(n)) throw new Error('argument --relay-total: invalid number');
+          relayTotal = n;
+          relayTotalProvided = true;
+          break;
+        }
         default:
           throw new Error(`unrecognized argument: ${arg}`);
       }
@@ -680,13 +1040,43 @@ export function parseWatchArgs(argv: readonly string[]): ParsedWatchArgs {
     }
   }
 
-  // 3.5b 分级域校验（语序对齐：deadline → interval → idle-stall 合并为一条文案）：
-  // deadline (0,900]；interval (0,20]；idle-stall 0=关闭，否则 (0,870] 且须早于 deadline 收敛
-  if (!(0 < deadline && deadline <= 900) || !(0 < interval && interval <= 20)) {
-    return { ok: false, error: 'deadline须在(0,900]、interval须在(0,20]' };
+  if (relayHop && (relay || once || seqFrom !== undefined || seqTo !== undefined)) {
+    return { ok: false, error: '--relay-hop 是内部单棒模式，不与 --relay/--once/正文回查组合' };
   }
-  if (idleStall < 0 || idleStall > 870 || (idleStall > 0 && idleStall >= deadline)) {
-    return { ok: false, error: 'idle-stall须为0（关闭）或(0,870]内且小于deadline' };
+  // Relay 以 5 分钟棒界为接力条件；默认关闭较短的 idle-stall，避免静默但仍运行的长任务在第4分钟被提前截断。
+  // 如需提前标记停滞，可显式传 --idle-stall <秒>（须小于单棒时长）。
+  if (relay && !idleStallProvided) idleStall = 0;
+
+  // D14 / S3：普通看守 deadline∈(0,900]；relay 持续接力由 5 分钟单棒×最多 40 分钟总墙钟控制。
+  if (!(0 < interval && interval <= 20)) {
+    return { ok: false, error: 'interval须在(0,20]' };
+  }
+  if (relay) {
+    if (once) return { ok: false, error: '--relay 与 --once 不兼容（relay 是持续看守模式）' };
+    if (deadlineProvided) return { ok: false, error: '--relay 使用 --relay-slice/--relay-total，不可同时指定 --deadline' };
+    if (relaySliceProvided && (!Number.isInteger(relaySlice) || relaySlice < 1 || relaySlice > 300)) {
+      return { ok: false, error: 'relay-slice须为(0,300]内整数秒（单棒最多5分钟）' };
+    }
+    if (relayTotalProvided && (!Number.isInteger(relayTotal) || relayTotal < 1 || relayTotal > 2400)) {
+      return { ok: false, error: 'relay-total须为(0,2400]内整数秒（总墙钟最多40分钟）' };
+    }
+    if (relayTotal < relaySlice) {
+      return { ok: false, error: 'relay-total须大于等于relay-slice' };
+    }
+    if (idleStall < 0 || idleStall > 870 || (idleStall > 0 && idleStall >= relaySlice)) {
+      return { ok: false, error: 'relay 模式 idle-stall 须为0（关闭）或小于 relay-slice' };
+    }
+  } else {
+    if (relaySliceProvided || relayTotalProvided) {
+      return { ok: false, error: '--relay-slice/--relay-total 只能与 --relay 一起使用' };
+    }
+    // 3.5b：deadline (0,900]；idle-stall 0=关闭，否则 (0,870] 且须早于 deadline
+    if (!(0 < deadline && deadline <= 900)) {
+      return { ok: false, error: 'deadline须在(0,900]' };
+    }
+    if (idleStall < 0 || idleStall > 870 || (idleStall > 0 && idleStall >= deadline)) {
+      return { ok: false, error: 'idle-stall须为0（关闭）或(0,870]内且小于deadline' };
+    }
   }
   // Python L262-267：after-seq 缺省逻辑（持续监控必须显式冻结）
   if (afterSeq === undefined) {
@@ -698,11 +1088,38 @@ export function parseWatchArgs(argv: readonly string[]): ParsedWatchArgs {
   if (afterSeq < -1) {
     return { ok: false, error: 'after-seq必须大于等于-1' };
   }
+  // S1 正文回查参数校验：成对语义（给一端即须给另一端）、to>=from、仅 --once 形态
+  if (seqFrom !== undefined || seqTo !== undefined) {
+    if (seqFrom === undefined || seqTo === undefined) {
+      return { ok: false, error: '正文回查须同时提供 --seq-from 与 --seq-to（闭区间）' };
+    }
+    if (seqTo < seqFrom) {
+      return { ok: false, error: '正文回查的 --seq-to 必须大于等于 --seq-from' };
+    }
+    if (!once) {
+      return { ok: false, error: '正文回查仅在 --once 巡检形态可用（持续看守的证词流不含正文）' };
+    }
+  }
   if (sessionDir === undefined || sessionId === undefined || cwd === undefined) {
     return { ok: false, error: 'the following arguments are required: --session-dir, --session-id, --cwd' };
   }
   return {
     ok: true,
-    args: { sessionDir, sessionId, cwd, afterSeq, deadline, interval, idleStall, once },
+    args: {
+      sessionDir,
+      sessionId,
+      cwd,
+      afterSeq,
+      deadline,
+      interval,
+      idleStall,
+      once,
+      seqFrom,
+      seqTo,
+      relay,
+      relayHop,
+      relaySlice,
+      relayTotal,
+    },
   };
 }

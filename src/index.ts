@@ -51,15 +51,19 @@ export {
   classify,
   eventCursors,
   fingerprint,
+  formatOnceResultLine,
   parseWatchArgs,
+  readBodies,
   readEvents,
   readState,
+  readTurnEnds,
   samePath,
   selectLog,
   validateMetadata,
   watchSession,
 } from './adapters/dsh/watch.js';
 export type {
+  LogBody,
   ParsedWatchArgs,
   WatchArgs,
   WatchBoundaryMeta,
@@ -67,4 +71,5 @@ export type {
   WatchFingerprint,
   WatchState,
   WatchStatus,
+  WatchTurnEnd,
 } from './adapters/dsh/watch.js';

@@ -51,8 +51,8 @@ import {
 import { DshAuth } from '../adapters/dsh/auth.js';
 import { DshRpc } from '../adapters/dsh/rpc.js';
 import { DshSessions } from '../adapters/dsh/sessions.js';
-import { readState } from '../adapters/dsh/watch.js';
-import type { WatchState } from '../adapters/dsh/watch.js';
+import { formatOnceResultLine, locateSessionDir, readBodies, readLastTurn, readState } from '../adapters/dsh/watch.js';
+import type { LogBody, WatchState } from '../adapters/dsh/watch.js';
 import type { PermissionPreset, SessionInfo } from '../core/types.js';
 
 /** 包版本（单一来源=package.json，createRequire 读取，避免双维护漂移） */
@@ -118,6 +118,8 @@ interface ToolOutcome {
 interface ToolContext {
   sessions: DshSessions;
   server: Server;
+  /** sessions 根目录（sessionLastReply 自动定位用；SWARMOPS_SESSIONS_ROOT 覆盖 > APPDATA 推导） */
+  sessionsRoot: string;
 }
 
 /** ============ 参数收窄与脱敏 ============ */
@@ -215,6 +217,14 @@ function resolveAuditRoot(): string {
   return join(appData, 'swarmops', 'audit');
 }
 
+/** sessions 根目录解析（S5：SWARMOPS_SESSIONS_ROOT 覆盖 > %APPDATA%\dsh-desktop\harness\sessions） */
+function resolveSessionsRoot(): string {
+  const override = process.env['SWARMOPS_SESSIONS_ROOT'];
+  if (override !== undefined && override !== '') return override;
+  const appData = process.env['APPDATA'] ?? join(homedir(), 'AppData', 'Roaming');
+  return join(appData, 'dsh-desktop', 'harness', 'sessions');
+}
+
 /** 组装一条审计条目（字段合同见文件头护栏③） */
 function buildAuditEntry(fields: {
   tool: string;
@@ -300,6 +310,11 @@ function describeTarget(info: SessionInfo | undefined): Record<string, unknown> 
     running: info.running === true,
     blank: info.blank === true,
     permission: typeof permission === 'string' ? permission : null,
+    /** 模型选择现状（S4/D30）：selectModel 前拍板看这里，缺失为 null */
+    modelSelection: values?.modelSelection ?? null,
+    /** token 用量与上下文水位（D31）：dry_run 拍板时一并可见 */
+    tokenUsage: values?.tokenUsage ?? null,
+    contextPressure: values?.contextPressure ?? null,
   };
 }
 
@@ -484,15 +499,39 @@ const TOOLS: readonly Tool[] = [
   {
     name: 'sessionList',
     description:
-      '列出全部 DSH 会话（含 API 建窗未发消息的 blank 会话）。只读，无确认门。条目含 sessionId/title/cwd/running/权限投影。',
+      '列出全部 DSH 会话（含 API 建窗未发消息的 blank 会话）。只读，无确认门。条目含 sessionId/title/cwd/running/权限投影/'
+      + 'modelSelection（模型选择：lastUsed=上轮实跑路由，next=下轮将用路由，sessionSelectModel 写入处）/'
+      + 'tokenUsage（token 用量，uncachedInputTokens 为换窗观察口径）/contextPressure（上下文水位）。',
     inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'sessionLastReply',
+    description:
+      '一键回取会话最后一轮 assistant 正文与终态详情（S5）：自动定位日志目录，免手工拼 sessionDir/猜 seq 区间。'
+      + '返回 lastTurn 区间、bodies（正文，readBodies 同口径）、lastTurnEnd（turn/end 的 kind 与完整 reason——'
+      + 'kind=error 时含上游错误详情如 PI_AI_ERROR 的 code/message）。只读，无确认门。'
+      + 'sessionDir 可省略（按 sessionsRoot 自动定位）；cwd 必传（日志头一致性校验）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: '会话 UUID（主会话 session-<uuid> 或子代理裸 uuid 均可）' },
+        cwd: { type: 'string', description: '工作区 cwd（与日志头一致性校验）' },
+        sessionDir: {
+          type: 'string',
+          description: '显式指定日志目录（…\\sessions\\--<cwd化名>--\\session-<id>\\）；省略时按 sessionsRoot 自动定位',
+        },
+      },
+      required: ['sessionId', 'cwd'],
+    },
   },
   {
     name: 'sessionWatch',
     description:
       '对会话日志做 --once 立时巡检（读一次日志返回当前六态：RUNNING/WAITING_START/TURN_END kind=completed|aborted|error）。'
       + '仅巡检形态；持续看守走独立子代理（D8），不进 MCP。'
-      + '持续看守 deadline 分级口径（3.5b）：≤280 短查 / ≤600 常规批次 / ≤900 长任务（秒），idle-stall 须 < deadline。',
+      + '持续看守 deadline 分级口径（3.5b）：≤280 短查 / ≤600 常规批次 / ≤900 长任务（秒），idle-stall 须 < deadline。'
+      + 'S1 反哺：可选 seqFrom/seqTo（成对，闭区间）触发轮次正文回查——返回区间内 assistant 轮次正文（bodies 字段），'
+      + '供调度者按 seq 核验执行窗复述；区间过大时输出体积大，建议按单轮次区间调用。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -506,6 +545,14 @@ const TOOLS: readonly Tool[] = [
           type: 'number',
           description: '轮次起点游标（--once 巡检默认 -1，即全量日志取最新边界）',
         },
+        seqFrom: {
+          type: 'number',
+          description: '正文回查闭区间起点（非负整数；与 seqTo 成对提供才生效）',
+        },
+        seqTo: {
+          type: 'number',
+          description: '正文回查闭区间终点（非负整数且 ≥ seqFrom；与 seqFrom 成对提供才生效）',
+        },
       },
       required: ['sessionDir', 'sessionId', 'cwd'],
     },
@@ -514,22 +561,49 @@ const TOOLS: readonly Tool[] = [
 
 /** ============ 工具分发 ============ */
 
-/** 等价 Python f'{value}' 的标量格式化（resultLine 与 CLI --once 输出逐字同构） */
-function fmtScalar(value: unknown): string {
-  if (value === null || value === undefined) return 'None';
-  return String(value);
-}
-
-/** 与 CLI `swarmops watch --once` 的 RESULT 行逐字同构（waited 为本次 readState 实际耗时） */
+/** 与 CLI `swarmops watch --once` 的 RESULT 行逐字同构（waited 为本次 readState 实际耗时）；
+ * 实现上收至 watch.ts 的 formatOnceResultLine（S1 消重，CLI 与 MCP 共用同一出口） */
 function buildOnceResultLine(waitedMs: number, state: WatchState): string {
-  const waited = (waitedMs / 1000).toFixed(3);
-  if (state.status.startsWith('TURN_END')) {
-    return `RESULT: waited=${waited}s ${state.status} at=${fmtScalar(state.boundary?.time ?? null)} seq=${state.boundary?.seq ?? 'None'}`;
-  }
-  return `RESULT: waited=${waited}s ${state.status} last=${fmtScalar(state.lastType)} at=${fmtScalar(state.lastTime)} seq=${state.lastSeq}`;
+  return formatOnceResultLine(waitedMs, state);
 }
 
-/** sessionWatch（--once 巡检形态）：readState 一次（不进长挂循环，D8） */
+/** sessionLastReply（S5）：sessionId/cwd 必传，sessionDir 可选（省略时自动定位）。
+ * 正文与终态详情一次返回；定位失败/日志异常按 error 出口原样浮出（不静默降级）。 */
+async function toolSessionLastReply(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
+  const sessionId = reqString(args, 'sessionId');
+  const cwd = reqString(args, 'cwd');
+  const sessionDirArg = reqString(args, 'sessionDir');
+  if (sessionId === undefined || cwd === undefined) {
+    return invalidOutcome('sessionLastReply 需要必传参数 sessionId 与 cwd（均 string）');
+  }
+  let sessionDir: string;
+  try {
+    sessionDir = sessionDirArg ?? locateSessionDir(ctx.sessionsRoot, sessionId);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, isError: true, outcome: 'error', text: JSON.stringify({ error: message }, null, 2), groupKey: sanitizeGroupKey(cwd), targetCwd: cwd, errorMessage: message };
+  }
+  const result = await readLastTurn(sessionDir, sessionId, cwd);
+  const text = JSON.stringify(
+    {
+      sessionId,
+      sessionDir,
+      cwd: result.cwd,
+      lastSeq: result.lastSeq,
+      lastTurn: { seqFrom: result.seqFrom, seqTo: result.seqTo },
+      lastTurnEnd: result.lastTurnEnd,
+      bodies: { count: result.bodies.length, items: result.bodies },
+    },
+    null,
+    2,
+  );
+  return { ok: true, isError: false, outcome: 'executed', text, groupKey: sanitizeGroupKey(cwd), targetCwd: cwd };
+}
+
+/** sessionWatch（--once 巡检形态）：readState 一次（不进长挂循环，D8）。
+ * S1 反哺：可选 seqFrom/seqTo（闭区间）触发轮次正文回查（readBodies），
+ * 结果 JSON 追加 bodies 字段；不传时输出与旧版逐字段一致（D7 只增不改名）。
+ * 正文回查属调度者核验职能（D9），看守证词流仍以六态+边界为准（watch.ts 文件头注）。 */
 async function toolSessionWatch(
   args: Record<string, unknown>,
   ctx: ToolContext,
@@ -549,10 +623,30 @@ async function toolSessionWatch(
     }
     afterSeq = afterSeqRaw;
   }
+  // S1：可选 seqFrom/seqTo（均非负整数且 to>=from；提供任一端则须成对）
+  const seqFromRaw = args['seqFrom'];
+  const seqToRaw = args['seqTo'];
+  let seqFrom: number | undefined;
+  let seqTo: number | undefined;
+  if (seqFromRaw !== undefined || seqToRaw !== undefined) {
+    const badRange = invalidOutcome('sessionWatch 的 seqFrom/seqTo 必须成对提供（非负整数，seqTo>=seqFrom；闭区间正文回查）');
+    const fromOk = typeof seqFromRaw === 'number' && Number.isInteger(seqFromRaw) && seqFromRaw >= 0;
+    const toOk = typeof seqToRaw === 'number' && Number.isInteger(seqToRaw) && seqToRaw >= 0;
+    if (!fromOk || !toOk) return badRange;
+    seqFrom = seqFromRaw as number;
+    seqTo = seqToRaw as number;
+    if (seqTo < seqFrom) return badRange;
+  }
 
   const started = performance.now();
   const state = await readState(sessionDir, sessionId, cwd, afterSeq, null);
   const waitedMs = performance.now() - started;
+  // 正文回查与状态巡检是两次独立读取（竞态注记见 readBodies docstring）；
+  // 回查失败不吞——显式索要正文拿不到必须浮出，不能静默降级成纯巡检
+  let bodies: LogBody[] | null = null;
+  if (seqFrom !== undefined && seqTo !== undefined) {
+    bodies = await readBodies(sessionDir, sessionId, cwd, seqFrom, seqTo);
+  }
   const text = JSON.stringify(
     {
       once: true,
@@ -568,6 +662,7 @@ async function toolSessionWatch(
       lastTime: state.lastTime ?? null,
       waitedMs: Math.round(waitedMs * 1000) / 1000,
       resultLine: buildOnceResultLine(waitedMs, state),
+      ...(bodies !== null ? { bodies: { seqFrom, seqTo, count: bodies.length, items: bodies } } : {}),
     },
     null,
     2,
@@ -731,6 +826,11 @@ async function toolSessionList(ctx: ToolContext): Promise<ToolOutcome> {
       running: session.running === true,
       blank: session.blank === true,
       permission: typeof permission === 'string' ? permission : null,
+      /** 模型选择投影（S4/D30：lastUsed=上轮实跑；next=下轮将用；缺失为 null） */
+      modelSelection: values?.modelSelection ?? null,
+      /** token 用量与上下文水位（D31：812 条实测 0 缺失；调度换窗决策的实时指标） */
+      tokenUsage: values?.tokenUsage ?? null,
+      contextPressure: values?.contextPressure ?? null,
       updatedAt: session.updatedAt ?? null,
     };
   });
@@ -760,6 +860,8 @@ async function handleToolCall(
   let outcome: ToolOutcome;
   if (toolName === 'sessionList') {
     outcome = await toolSessionList(ctx);
+  } else if (toolName === 'sessionLastReply') {
+    outcome = await toolSessionLastReply(args, ctx);
   } else if (toolName === 'sessionWatch') {
     outcome = await toolSessionWatch(args, ctx);
   } else if (toolName === 'sessionCreate') {
@@ -807,12 +909,13 @@ export async function main(): Promise<void> {
   const rpc = new DshRpc(auth);
   const sessions = new DshSessions(rpc);
   const audit = new AuditLogger(resolveAuditRoot());
+  const sessionsRoot = resolveSessionsRoot();
 
   const server = new Server(
     { name: 'swarmops', version: SERVER_VERSION },
     { capabilities: { tools: {} } },
   );
-  const ctx: ToolContext = { sessions, server };
+  const ctx: ToolContext = { sessions, server, sessionsRoot };
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...TOOLS] }));
   server.setRequestHandler(CallToolRequestSchema, async (request) =>

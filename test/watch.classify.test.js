@@ -129,3 +129,24 @@ test('parseWatchArgs: interval 域不变 (0,20]、after-seq/必填语义不变�
   // --once 缺省 afterSeq=-1
   assert.equal(parseWatchArgs(base).args.afterSeq, -1);
 });
+
+test('parseWatchArgs: relay 默认单棒300秒/总墙钟2400秒；游标必传、边界不可越', () => {
+  const base = ['--session-dir', 'D', '--session-id', 'session-u1', '--cwd', 'C', '--after-seq', '10', '--relay'];
+  const parsed = parseWatchArgs(base);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.args.relaySlice, 300);
+    assert.equal(parsed.args.relayTotal, 2400);
+    assert.equal(parsed.args.idleStall, 0, 'relay 默认关闭短于5分钟棒界的 idle-stall');
+    assert.equal(parsed.args.afterSeq, 10);
+  }
+  assert.equal(parseWatchArgs(['--session-dir', 'D', '--session-id', 'S', '--cwd', 'C', '--relay']).ok, false, '持续 relay 必须显式冻结游标');
+  assert.equal(parseWatchArgs([...base, '--once']).ok, false, '--relay 与 --once 不兼容');
+  assert.equal(parseWatchArgs([...base, '--deadline', '300']).ok, false, '--relay 与 --deadline 不混用');
+  assert.equal(parseWatchArgs([...base, '--relay-slice', '301']).ok, false, '单棒上限300秒');
+  assert.equal(parseWatchArgs([...base, '--relay-slice', '0']).ok, false);
+  assert.equal(parseWatchArgs([...base, '--relay-total', '2401']).ok, false, '总墙钟上限2400秒');
+  assert.equal(parseWatchArgs([...base, '--relay-slice', '120', '--relay-total', '60']).ok, false, '总墙钟不得短于单棒');
+  assert.equal(parseWatchArgs([...base, '--relay-slice', '1', '--relay-total', '3', '--idle-stall', '0']).ok, true, '测试档短时配置应放行');
+  assert.equal(parseWatchArgs(['--session-dir', 'D', '--session-id', 'S', '--cwd', 'C', '--after-seq', '0', '--relay-slice', '1']).ok, false, 'relay 子参数须配 --relay');
+});

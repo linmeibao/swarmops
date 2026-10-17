@@ -8,7 +8,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
-import { writeFileSync } from 'node:fs';
 
 import { SERVER_JS, MockDshServer, writeSyntheticV4Log, makeScratch } from './helpers.mjs';
 
@@ -111,7 +110,7 @@ test('stdio 探针四连：initialize → tools/list(七工具) → sessionList(
     const names = tools.result.tools.map((t) => t.name);
     assert.deepEqual(
       [...names].sort(),
-      ['sessionCreate', 'sessionList', 'sessionPrompt', 'sessionRename', 'sessionSelectModel', 'sessionSetPermission', 'sessionWatch'].sort(),
+      ['sessionCreate', 'sessionLastReply', 'sessionList', 'sessionPrompt', 'sessionRename', 'sessionSelectModel', 'sessionSetPermission', 'sessionWatch'].sort(),
     );
 
     // ③ sessionList：走 mock HTTP（auth 建会话+RPC 信封），两条 mock 会话
@@ -120,6 +119,44 @@ test('stdio 探针四连：initialize → tools/list(七工具) → sessionList(
     const listPayload = JSON.parse(list.result.content[0].text);
     assert.equal(listPayload.count, 2);
     assert.equal(listPayload.sessions[0].title, '窗口A');
+    // S4/D30：模型选择投影透传——窗口A 有值（lastUsed/next），窗口B(blank) 缺失为 null
+    assert.equal(listPayload.sessions[0].modelSelection?.lastUsed?.model, 'glm-5.3-flash');
+    assert.equal(listPayload.sessions[0].modelSelection?.next?.provider, 'modelreply');
+    assert.equal(listPayload.sessions[1].modelSelection, null);
+    // D31：tokenUsage / contextPressure 透传——窗口A 有值，窗口B 缺失为 null
+    assert.equal(listPayload.sessions[0].tokenUsage?.uncachedInputTokens, 240068);
+    assert.equal(listPayload.sessions[0].contextPressure?.contextWindow, 1048576);
+    assert.equal(listPayload.sessions[1].tokenUsage, null);
+    assert.equal(listPayload.sessions[1].contextPressure, null);
+
+    // ③' sessionLastReply（S5）：假 APPDATA 的 sessions 结构 + 两轮 fixture 日志，
+    //    自动定位（不传 sessionDir）→ 回最后一轮正文 + error 终态详情
+    const s5uuid = '44444444-cccc-4ddd-8eee-000000000004';
+    const s5dir = join(appData, 'dsh-desktop', 'harness', 'sessions', '--ws--', `session-${s5uuid}`);
+    await writeSyntheticV4Log(s5dir, {
+      uuid: s5uuid,
+      cwd: cwdA,
+      events: [
+        { type: 'turn/start', data: {} },
+        { type: 'assistant/message', data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: '第一轮回复' }] } } },
+        { type: 'turn/end', data: { reason: { kind: 'completed', reason: 'stop' } } },
+        { type: 'turn/start', data: {} },
+        { type: 'assistant/message', data: { turn: 2, step: 2, message: { content: [{ type: 'text', text: '第二轮收口发言' }] } } },
+        { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'boom' } } } },
+      ],
+    });
+    const lastReply = await probe.request('tools/call', {
+      name: 'sessionLastReply',
+      arguments: { sessionId: s5uuid, cwd: cwdA }, // 不传 sessionDir：走 locateSessionDir 自动定位
+    });
+    assert.ok(!lastReply.result.isError, `sessionLastReply 不应报错：${lastReply.result.content?.[0]?.text?.slice(0, 200)}`);
+    const s5 = JSON.parse(lastReply.result.content[0].text);
+    assert.equal(s5.bodies.count, 1);
+    assert.equal(s5.bodies.items[0].turn, 2);
+    assert.equal(s5.bodies.items[0].text, '第二轮收口发言');
+    assert.equal(s5.lastTurnEnd.kind, 'error');
+    assert.equal(s5.lastTurnEnd.reason.error.code, 'PI_AI_ERROR');
+    assert.ok(s5.sessionDir.includes('session-44444444-cccc-4ddd-8eee-000000000004'));
 
     // ④ sessionWatch：--once 巡检形态，读合成日志返回六态
     const watch = await probe.request('tools/call', {

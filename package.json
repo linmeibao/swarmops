@@ -1,6 +1,6 @@
 {
   "name": "swarmops",
-  "version": "0.1.0",
+  "version": "0.1.5",
   "description": "Operations & governance for your agent sessions — schedule, watch, verify, gatekeep multi-session agent pipelines.",
   "type": "module",
   "bin": {
