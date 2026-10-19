@@ -231,6 +231,9 @@ export class DshAuth {
           const pair = splitCookiePair(setCookie);
           if (pair !== null) cookies.set(pair[0], pair[1]);
         }
+        // 消费 body 释放连接：redirect:'manual' 下 3xx 响应体同样必须读掉，
+        // 否则 undici 连接不回收——长驻进程（MCP server）反复建会话会累积泄漏连接。
+        await response.arrayBuffer().catch(() => undefined);
         if (response.status >= 300 && response.status < 400) {
           const location = response.headers.get('location');
           if (location === null) break; // 3xx 但无 Location：异常形态，按失败处理

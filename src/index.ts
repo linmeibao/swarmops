@@ -6,7 +6,7 @@
  * - adapters/dsh：DshAuth（token 自愈+cookie 会话）、DshRpc（统一信封+401 重试）、
  *   DshSessions（六工具：list/create/selectModel/rename/permission/prompt + 本会话识别）。
  *
- * 阶段 2 范畴（watch.ts 的 sessionWatch/六态）与阶段 3 范畴（MCP server / CLI）暂不导出，
+ * 阶段 2 范畴（watch.ts 的 sessionWatch/七态）与阶段 3 范畴（MCP server / CLI）暂不导出，
  * 待实现后按 D7"只加不删"在此追加。
  *
  * 用法（嵌入方）：

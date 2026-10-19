@@ -38,6 +38,10 @@ export class MockDshServer {
     this.items = [];
     /** 收到的请求行（断言用） */
     this.requests = [];
+    /** 是否对写类 RPC 回成功信封（默认 false：既有用例依赖 404 → 异常路径） */
+    this.rpcOk = false;
+    /** 是否对 /api/session/list 回失败信封（默认 false；bridge-unavailable 用例用） */
+    this.listFails = false;
   }
 
   /**
@@ -112,13 +116,53 @@ export class MockDshServer {
         res.end('unauthorized');
         return;
       }
+      if (this.listFails) {
+        // 桥接数据源不可用：回 ok=false 信封（上层按"两路皆空"走显式报错）
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ type: 'server-response', result: { ok: false, error: { code: 'BRIDGE_UNAVAILABLE', message: 'session/list 不可用' } } }));
+        return;
+      }
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ type: 'server-response', result: { ok: true, value: { items: this.items } } }));
+      return;
+    }
+    if (req.method === 'POST' && url.startsWith('/api/') && this.rpcOk) {
+      const cookie = req.headers['cookie'] ?? '';
+      if (!cookie.includes('dsh-auth-test=abcdef123456')) {
+        res.writeHead(401);
+        res.end('unauthorized');
+        return;
+      }
+      // 通用写类成功信封（默认关闭，见 this.rpcOk 注释）：
+      // session/create 回 { sessionId }（适配器按 value.sessionId 取值），其余方法回空对象
+      let raw = '';
+      req.on('data', (chunk) => { raw += chunk; });
+      req.on('end', () => {
+        const value = url === '/api/session/create'
+          ? { sessionId: 'session-99999999-aaaa-4bbb-8ccc-000000000009' }
+          : {};
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ type: 'server-response', result: { ok: true, value } }));
+      });
       return;
     }
     res.writeHead(404);
     res.end('not found');
   }
+}
+
+/**
+ * 写假 desktop-storage.json（GUI 排序表桥接源，workspace.ts readStorageBridge 的输入）。
+ * @param {string} profileDir profiles/web 目录（自动创建）
+ * @param {Record<string, string[]>} sessionOrderByAccount { workspaceId: [sessionId…] }
+ */
+export function writeDesktopStorage(profileDir, sessionOrderByAccount) {
+  mkdirSync(profileDir, { recursive: true });
+  writeFileSync(
+    join(profileDir, 'desktop-storage.json'),
+    JSON.stringify({ 'dsh.workspace.view.v5': JSON.stringify({ sessionOrderByAccount }) }),
+    'utf8',
+  );
 }
 
 /**

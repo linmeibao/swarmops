@@ -23,7 +23,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
@@ -967,7 +967,7 @@ function runRelayHopProcess(childArgs: string[], timeoutMs: number): Promise<Rel
   });
 }
 
-/** relay 子进程单棒入口：六态巡检后附加安全 turn/end 元数据。 */
+/** relay 子进程单棒入口：七态巡检后附加安全 turn/end 元数据。 */
 async function cmdWatchRelayHop(args: WatchArgs): Promise<number> {
   const result = await watchSession({ ...args, relay: false, relayHop: false, once: false });
   console.log(result);
@@ -986,9 +986,25 @@ async function cmdWatchRelayHop(args: WatchArgs): Promise<number> {
   }
 }
 
+/** relay 父进程启动时的代码指纹（D38）：热部署后磁盘代码会变（npm run build 重写 dist/cli.js），
+ * 运行中的父进程不热加载——父子版本混跑会让旧父把新子的新能力当异常（B4 实战：旧父把新子的
+ * WAITING_INPUT 判 unexpected_watch_result 自杀，看守断链）。父进程记下启动时指纹，每棒前
+ * 重算比对，检测到热部署就主动明确退出（RELAY_STOP code_changed_during_watch），
+ * 让总调度用新代码重建看守——不猜、不混跑。 */
+function codeFingerprint(): string {
+  try {
+    const self = fileURLToPath(import.meta.url);
+    const stat = statSync(self, { bigint: true });
+    return `${stat.size}:${stat.mtimeNs}`;
+  } catch {
+    return 'unknown';
+  }
+}
+
 async function cmdWatchRelay(args: WatchArgs): Promise<number> {
   const started = performance.now();
   let hop = 0;
+  const codeFpAtStart = codeFingerprint(); // D38：版本一致性基线
   const frozenAfterSeq = args.afterSeq;
   console.log(
     'RELAY_BEGIN ' +
@@ -1000,6 +1016,14 @@ async function cmdWatchRelay(args: WatchArgs): Promise<number> {
     const remaining = args.relayTotal - elapsed;
     if (remaining <= 0 || (hop > 0 && remaining <= 1)) {
       console.log('RELAY_STOP ' + JSON.stringify({ reason: 'wall_clock_limit', hops: hop, after_seq: frozenAfterSeq }));
+      return 3;
+    }
+
+    // D38：每棒前校验磁盘代码未被热部署改写（父子版本一致性）。变了就主动明确退出——
+    // 总调度收到 code_changed_during_watch 后用新代码重建看守，好过旧父把新能力当异常自杀。
+    const codeFpNow = codeFingerprint();
+    if (codeFpNow !== codeFpAtStart) {
+      console.log('RELAY_STOP ' + JSON.stringify({ reason: 'code_changed_during_watch', hops: hop, after_seq: frozenAfterSeq, code_fp_at_start: codeFpAtStart, code_fp_now: codeFpNow }));
       return 3;
     }
 
@@ -1056,6 +1080,16 @@ async function cmdWatchRelay(args: WatchArgs): Promise<number> {
       console.log(`RELAY_${observedEnd.kind === 'completed' ? 'END' : 'STOP'} ` + JSON.stringify({ reason: `turn_end_${observedEnd.kind}`, hops: hop, after_seq: frozenAfterSeq, turn_end_seq: observedEnd.seq, turn_ends_seen: turnEnds.length }));
       return 0;
     }
+    // D39：挂起等外部输入（worker 弹卡片/等审批）→ 输出 RELAY_WAITING_INPUT 并**立即结束作业**（exit 0）。
+    // 这是"无论上岗时已挂起、还是看守中途挂起，watcher 都必然抓到"的充分条件：作业一结束，
+    // watcher 的 job_output 立即返回全量输出（含本行）——不存在"阻塞等待期间读不到中间态行"
+    // 的结构性盲区（D37 曾让 relay 报完继续续棒，导致 watcher 长阻塞 job_output 与中间态增量
+    // 读取不可兼得，B5 实战第三次翻车）。挂起后的后半场由总调度补派新 watcher 分段看守。
+    if (/^RESULT:.*\bWAITING_INPUT\b/m.test(child.stdout) || (meta?.result?.includes('WAITING_INPUT') ?? false)) {
+      const wiSeq = /RESULT:.*WAITING_INPUT.*?\bseq=(\d+)/m.exec(child.stdout);
+      console.log('RELAY_WAITING_INPUT ' + JSON.stringify({ hops: hop, after_seq: frozenAfterSeq, seq: wiSeq !== null ? Number(wiSeq[1]) : null }));
+      return 0;
+    }
     const hasResultLine = /^RESULT:/m.test(child.stdout);
     if (!hopReady || !hasResultLine || !meta) {
       console.log(
@@ -1072,9 +1106,12 @@ async function cmdWatchRelay(args: WatchArgs): Promise<number> {
       console.log('RELAY_STOP ' + JSON.stringify({ reason: 'idle_stall', hops: hop, after_seq: frozenAfterSeq }));
       return 3;
     }
-    if (meta?.result !== undefined && !meta.result.includes(' RUNNING ') && !meta.result.includes(' WAITING_START ')) {
-      console.log('RELAY_STOP ' + JSON.stringify({ reason: 'unexpected_watch_result', hops: hop, after_seq: frozenAfterSeq }));
-      return 1;
+    if (meta?.result !== undefined && !meta.result.includes(' RUNNING ') && !meta.result.includes(' WAITING_START ') && !meta.result.includes(' WAITING_INPUT ')) {
+      // D38：未知状态串不再自杀断链（B4 实战教训：旧代码把新代码的新能力判异常，看守猝死）。
+      // 降级为中间态回报行 + 继续接力——主对话看得见、看守不断；真异常（读失败/元数据坏）
+      // 已在上方 childReadError 分支优先拦截，到不了这里。
+      const unknownSeq = /RESULT:.*\bseq=(\d+)/m.exec(child.stdout);
+      console.log('RELAY_UNKNOWN_STATE ' + JSON.stringify({ hops: hop, after_seq: frozenAfterSeq, seq: unknownSeq !== null ? Number(unknownSeq[1]) : null, result: meta.result }));
     }
     if (args.relayTotal - elapsedAfterHop <= 1) {
       console.log('RELAY_STOP ' + JSON.stringify({ reason: 'wall_clock_limit', hops: hop, after_seq: frozenAfterSeq }));

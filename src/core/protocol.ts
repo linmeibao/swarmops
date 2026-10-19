@@ -2,7 +2,7 @@
  * SwarmOps · 平台无关协议层（骨架占位，无实现）
  *
  * 职责规划（随实现逐步充实；方法论出处=孵化项目 docs-dev/多会话流水线操作系统-概念与架构-V0.1.md）：
- * - 六态判定：completed(轮结束)/aborted(中断)/RUNNING/WAITING_START/IDLE_STALL/READ_ERROR
+ * - 七态判定：completed(轮结束)/aborted(中断)/RUNNING/WAITING_START/WAITING_INPUT(D37：弹卡片/等审批，中间态但看守必须立即回报)/IDLE_STALL/READ_ERROR
  *   固定句：completed=轮次结束而非批次验收；aborted=中断；
  *           RUNNING/WAITING_START/IDLE_STALL=预期兜底或待核查信号，不报脚本异常；READ_ERROR=脚本异常
  * - 收口双条件：turn/end + 本轮新交接，二者齐备才算收口；旧交接不算本轮收口

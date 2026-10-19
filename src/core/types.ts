@@ -4,7 +4,7 @@
  * 设计约束（DESIGN-DECISIONS.md）：
  * - D3：全 TypeScript，零第三方依赖，只用 Node>=20 内置能力；
  * - D5：core 平台无关——本文件不得 import 任何 adapter 模块（依赖方向：adapter → core）；
- * - D7：签名只加不删（阶段 2 的 watch/六态类型后续追加，不改动既有定义）；
+ * - D7：签名只加不删（阶段 2 的 watch/七态类型后续追加，不改动既有定义）；
  * - D10：参数命名贴 DSH 上游 API 原生字段（sessionId/title/mode/content/reasoningEffort），
  *   不发明自有词汇表，把"上游变不变"收缩为唯一漂移风险。
  *

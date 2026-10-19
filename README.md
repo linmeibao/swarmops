@@ -47,7 +47,7 @@ Why it is drawn this way: the watcher reports state and never decides (self-witn
 Requires Node.js >= 20.19 and a DSH host. Not on npm yet, so build from source.
 
 ```bash
-git clone <repository-url> && cd swarmops && npm install && npm run build && npm link
+git clone https://github.com/linmeibao/swarmops.git && cd swarmops && npm install && npm run build && npm link
 swarmops register --write        # MCP entry -> host config, then restart DSH
 cd <your-project> && swarmops init --guide-to-root   # .agents/ + AGENTS.md guide
 swarmops status --cwd <your-project>                 # sessions in this workspace
@@ -62,20 +62,20 @@ Then open a session in that project and say `Start the pipeline.` — the lifecy
 2. **Read and hold** — the worker reads its material and waits for the work order; `sessionSetPermission` pins its permissions.
 3. **Freeze the cursor** — the dispatcher runs `sessionWatch --once` *before* sending the work order, and keeps that `afterSeq` for the whole round.
 4. **Work order** — `sessionPrompt` injects the task; the execution session writes the code.
-5. **Watch** — an independent watcher subagent runs `swarmops watch --relay` (300 s per hop, 2400 s wall clock) and reports the six-state verdict.
+5. **Watch** — an independent watcher subagent runs `swarmops watch --relay` (300 s per hop, 2400 s wall clock) and reports the seven-state verdict.
 6. **Terminal testimony** — `TURN_END kind=completed | aborted | error`, plus `sessionLastReply` for the last round's bodies.
 7. **Review and close** — the dispatcher applies the completion twin gate: `turn/end` completed **and** a new handoff document after the frozen cursor.
 8. **Archive and repeat** — the handoff lands in `.agents/session/`, the batch is closed, the next batch opens.
 
 ## Features
 
-- **Eight MCP tools** — `sessionCreate`, `sessionSelectModel`, `sessionRename`, `sessionSetPermission`, `sessionPrompt`, `sessionList`, `sessionLastReply`, `sessionWatch`. Five write tools default to `dry_run: true` and only execute with `confirm: true`.
+- **Ten MCP tools by default** — `sessionOpen` (open a session ready to use, in one call), `sessionCreate`, `sessionSelectModel`, `sessionRename`, `sessionSetPermission`, `sessionPrompt`, `sessionAnswerQuestion` (programmatically answer a pending `ask_user_question` card, D40), `sessionList`, `sessionLastReply`, `sessionTurnRange`. Six write tools default to `dry_run: true` and only execute with `confirm: true`. `sessionWatch` ships but is **not exposed by default** — continuous watching belongs to the CLI; enable it with `SWARMOPS_MCP_EXTRA_TOOLS=sessionWatch`.
 - **Four CLI commands** — `init`, `status`, `watch`, `register`, with a `swarmops` binary.
 - **Six-state watch protocol** — `TURN_END kind=completed`, `TURN_END kind=aborted`, `TURN_END kind=error`, `RUNNING`, `WAITING_START`, `IDLE_STALL`, plus `READ_ERROR` for the watcher's own read failures. Watchers report state; they do not decide.
 - **Frozen-cursor evidence windows** — freeze the tail cursor with an `--once` check *before* sending a new work order, then keep that cursor for the whole round. Advancing it silently would rewrite the evidence window.
 - **Completion twin gate** — a round counts as closed only when `turn/end` is `completed` **and** a new handoff document landed after the frozen cursor. `completed` alone is not batch acceptance.
 - **Bounded watch with relay** — `swarmops watch --relay` loops inside an independent watcher subagent: 300 s per hop (max 300), 2400 s wall clock (max 2400), same `afterSeq` across hops.
-- **Deadline tiers** — ≤ 280 s for quick checks, ≤ 600 s for regular batches, ≤ 900 s for long tasks; `idle-stall` must stay below `deadline`.
+- **Watch parameter domain** — `--deadline` accepts (0, 900] seconds (default 280); `--idle-stall` is 0 (off) or (0, 870] and must stay below the segment length; relay mode uses `--relay-slice`/`--relay-total` and is mutually exclusive with `--deadline`.
 - **Scaffolding that ships with the tool** — `swarmops init` writes an `.agents/` skeleton (PLAN, PLAYBOOK, handoff template, audit dir) filled from the bundled templates, and `--guide-to-root` appends the agent guide to the project's root `AGENTS.md`.
 - **Host registration** — `swarmops register` prints the DSH MCP entry, or with `--write` inserts it into the host's `cordis.patch.yml` with a backup, BOM-free UTF-8, read-back verification, and automatic restore on failure.
 - **Audit trail** — every tool call (including `dry_run`, rejections, and argument errors) is appended as one JSONL record grouped by workspace: timestamp, caller, tool, redacted argument summary, target cwd, result, duration, version.
@@ -92,7 +92,7 @@ Then open a session in that project and say `Start the pipeline.` — the lifecy
 SwarmOps has not been published to npm yet. Build it from source:
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/linmeibao/swarmops.git
 cd swarmops
 npm install
 npm run build
@@ -123,7 +123,7 @@ swarmops register [--write] [--yes] [--force]
 | --- | --- |
 | `init` | Creates the `.agents/` skeleton in a project and fills the bundled templates. Idempotent — never overwrites. `--guide-to-root` also writes the agent guide into the project root `AGENTS.md` (create / append as a `## SwarmOps Agent Guide` section / skip if the section already exists). |
 | `status` | Lists sessions in the current workspace (`--cwd` filters by working directory) with running state, permission preset, model route, and title. |
-| `watch` | Reads a DSH session log and reports the six-state verdict. `--once` performs a single check; without it the command watches until `--deadline`. |
+| `watch` | Reads a DSH session log and reports the seven-state verdict. `--once` performs a single check; without it the command watches until `--deadline`. |
 | `register` | Emits the DSH MCP registration entry and paste instructions. `--write` writes it into the host's `cordis.patch.yml`; `--force` replaces an existing entry in place (a DSH restart is still required to load the new server). |
 
 Key `watch` options:
@@ -147,20 +147,24 @@ Exit codes: `0` success or `turn/end` `completed`/`aborted`; `1` runtime error o
 
 ### MCP tools
 
-The MCP server exposes eight tools over stdio:
+The MCP server exposes ten tools over stdio by default:
 
 | Tool | Purpose |
 | --- | --- |
-| `sessionCreate(workspaceId)` | Open a new session in a workspace. |
+| `sessionOpen(cwd, title, provider, model, reasoningEffort)` | Open a session **ready to use** in one call: create → read back → rename → select model → set permission (fixed to full control; the caller never passes a preset). Stops at the first failing step and reports `completedSteps` / `failedStep`; it never silently rolls back. |
+| `sessionCreate(cwd)` | Open a new session in a workspace (`workspaceId` is resolved locally by the server from `cwd`; the caller never passes a UUID). |
 | `sessionSelectModel(sessionId, provider, model, reasoningEffort)` | Select the model route for a session. |
 | `sessionRename(sessionId, title)` | Rename a session (semantic title contract: `<project>-<batch>-<topic>`). |
 | `sessionSetPermission(sessionId, preset)` | Set the permission preset (`read-only`, `workspace-write`, `danger-full-access`) and read it back. |
-| `sessionPrompt(sessionId, content, mode?)` | Deliver a message into a session (`mode` defaults to `queue`). |
-| `sessionList()` | List all sessions with permission, `modelSelection`, `tokenUsage`, and `contextPressure`. Read-only. |
-| `sessionLastReply(sessionId, cwd, sessionDir?)` | Return the last round's assistant bodies and the full `turn/end` reason — including upstream error detail when `kind=error`. Read-only. |
-| `sessionWatch(sessionDir, sessionId, cwd, afterSeq?, seqFrom?, seqTo?)` | One-shot log inspection returning the six-state verdict; optional closed range for body retrieval. |
+| `sessionPrompt(sessionId, content, mode?)` | Deliver a message into a session (`mode` defaults to `queue`). The reply carries `sessionDir`, so callers need no extra lookup. |
+| `sessionAnswerQuestion(sessionId, answers)` | Programmatically answer a session's **pending** `ask_user_question` card (D40): the resident remote event stream (`remote.mux` + `$events`) holds the pending `eventId`; this tool POSTs `$events/result`, the harness settles the `tool/result` and wakes the suspended worker turn. No confirmation gate — asking the user in the main window IS the gate (never answer before asking; never choose for the user). `answers` items are `{id, selected[]}` with labels matching the pending question verbatim. |
+| `sessionList(cwd?, sessionId?, running?, limit?)` | List sessions with permission, `modelSelection`, `tokenUsage`, and `contextPressure`. **Always filter in practice** — a full listing is hundreds of entries; `total` reports the unfiltered count. Read-only. |
+| `sessionLastReply(sessionId, cwd, sessionDir?)` | Return the **latest** round's assistant bodies and the full `turn/end` reason — including upstream error detail when `kind=error`. Read-only. |
+| `sessionTurnRange(sessionId, cwd, seqFrom, seqTo, sessionDir?)` | Return bodies and the last `turn/end` inside an explicit seq range — the tool for verifying the round a relay locked onto (which can diverge from the latest round). Read-only. |
 
-The five write tools (`sessionCreate`, `sessionSelectModel`, `sessionRename`, `sessionSetPermission`, `sessionPrompt`) default to `dry_run: true`, returning a summary of what would happen; only `confirm: true` performs the action. `workspaceId` is always passed in by the caller — the server hard-codes no project.
+`sessionWatch` (one-shot log inspection) is implemented but **not listed by default**: the dispatch pipeline never needs it, and leaving it visible invites calls in the wrong situation. Enable it with `SWARMOPS_MCP_EXTRA_TOOLS=sessionWatch`.
+
+The six write tools (`sessionOpen`, `sessionCreate`, `sessionSelectModel`, `sessionRename`, `sessionSetPermission`, `sessionPrompt`) default to `dry_run: true`, returning a summary of what would happen; only `confirm: true` performs the action. The workspace is always located by the caller's `cwd`; `workspaceId` is resolved locally by the server (cache → GUI ordering-table bridge) — the server hard-codes no project and never accepts a UUID from the caller. Window permission is likewise never passed in: the server fixes it to DSH full control (`danger-full-access`, the default constant).
 
 ## Configuration
 
@@ -169,7 +173,8 @@ SwarmOps is configured through environment variables and the host's own config f
 | Variable | Effect |
 | --- | --- |
 | `SWARMOPS_AUDIT_DIR` | Overrides where audit logs are written (default: under the platform app-data directory, grouped by workspace, rotated daily). |
-| `SWARMOPS_SESSIONS_ROOT` | Overrides the DSH sessions root used by `sessionLastReply` to locate a session log automatically. |
+| `SWARMOPS_SESSIONS_ROOT` | Overrides the DSH sessions root used by `sessionLastReply` / `sessionTurnRange` to locate a session log automatically. |
+| `SWARMOPS_MCP_EXTRA_TOOLS` | Exposes MCP tools that are hidden by default (comma-separated), e.g. `sessionWatch`. |
 | `SWARMOPS_TEMPLATES_DIR` | Overrides the template directory used by `init` (useful for tests or custom scaffolding). |
 | `SWARMOPS_HARNESS_LOG` | Overrides the harness log path used to discover the DSH web endpoint. |
 
@@ -177,7 +182,7 @@ The MCP registration entry itself lives in the DSH host's `cordis.patch.yml`; `s
 
 ## Docs
 
-- [`docs/PLAYBOOK.md`](docs/PLAYBOOK.md) — the methodology: roles, batch lifecycle, six-state protocol, cursor rules, completion twin gate, watch relay, authorization loop, handoff.
+- [`docs/PLAYBOOK.md`](docs/PLAYBOOK.md) — the methodology: roles, batch lifecycle, seven-state protocol, cursor rules, completion twin gate, watch relay, authorization loop, handoff.
 - [`docs/DESIGN-DECISIONS.md`](docs/DESIGN-DECISIONS.md) — the decision ledger (D1–D32): why the package is shaped the way it is, including rejected alternatives.
 - [`docs/DEVPLAN.md`](docs/DEVPLAN.md) — development plan and stage history.
 - `templates/` — the three templates `init` fills: `PLAN.md.tmpl`, `AGENT_GUIDE.md.tmpl`, `HANDOFF.md.tmpl`.

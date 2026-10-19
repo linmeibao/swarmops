@@ -1,6 +1,6 @@
 /**
- * 3.5b 测试②：watch classify 六态单测 + parseWatchArgs 分级域校验（node:test，零网络零文件）。
- * 覆盖：TURN_END kind=completed/aborted/error 三 kind、WAITING_START、RUNNING、
+ * 3.5b 测试②：watch classify 七态单测 + parseWatchArgs 分级域校验（node:test，零网络零文件）。
+ * 覆盖：TURN_END kind=completed/aborted/error 三 kind、WAITING_START、RUNNING、WAITING_INPUT（D37）、
  *       afterSeq 边界过滤、deadline (0,900] 分级域、idle-stall (0,870] 且 < deadline、默认值不变。
  */
 import test from 'node:test';
@@ -86,6 +86,63 @@ test('classify: 未知 turn/end reason.kind 抛 WatchReadError', () => {
     { type: 'turn/end', data: { reason: { kind: 'mystery' } } },
   ]);
   assert.throws(() => classify(events, -1), WatchReadError);
+});
+
+test('classify: WAITING_INPUT——turn/start 后等待类工具未闭环 tool/call（D37，复刻 B4 弹卡片挂起实锤形态）', () => {
+  // B4 日志 seq=55 实锤：第一阶段完成后 ask_user_question tool/call 无对应 tool/result，worker 停在此处
+  const events = makeEvents([
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'pwsh', arguments: '{}' } },
+    { type: 'tool/result', data: { turn: 1, step: 1, message: { role: 'tool', source: { kind: 'tool', callId: 'c1' }, toolCallId: 'c1', content: [] } } },
+    { type: 'step/end', data: { turn: 1, step: 1 } },
+    { type: 'tool/call', data: { turn: 1, step: 2, callId: 'c2', name: 'ask_user_question', arguments: '{"questions":[]}' } },
+  ]);
+  const { status, boundary } = classify(events, -1);
+  assert.equal(status, 'WAITING_INPUT');
+  assert.equal(boundary.type, 'turn/start');
+});
+
+test('classify: 白名单外工具未闭环不算挂起——pwsh 长命令执行中仍判 RUNNING（B4 5 分钟命令期间零事件）', () => {
+  const events = makeEvents([
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'pwsh', arguments: '{}' } },
+  ]);
+  assert.equal(classify(events, -1).status, 'RUNNING');
+});
+
+test('classify: ask_user_question 闭环后恢复 RUNNING；终态优先于挂起态；afterSeq 过滤旧挂起', () => {
+  // 闭环：tool/result 出现 → 不再挂起（用户答完卡片，worker 继续）
+  const closed = makeEvents([
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'ask_user_question', arguments: '{}' } },
+    { type: 'tool/result', data: { turn: 1, step: 1, message: { role: 'tool', source: { kind: 'tool', callId: 'c1' }, toolCallId: 'c1', content: [] } } },
+    { type: 'step/end', data: { turn: 1, step: 1 } },
+  ]);
+  assert.equal(classify(closed, -1).status, 'RUNNING');
+  // 终态优先：挂起未闭环但轮次已 turn/end → TURN_END（挂起态不得掩盖终态）
+  const ended = makeEvents([
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'ask_user_question', arguments: '{}' } },
+    { type: 'turn/end', data: { reason: { kind: 'completed', reason: 'stop' } } },
+  ]);
+  assert.equal(classify(ended, -1).status, 'TURN_END kind=completed');
+  // afterSeq 过滤：挂起的 tool/call（seq=1）被冻结值住、新轮 turn/start（seq=2）在冻结之后
+  //   → 边界取新轮 start，旧挂起不得跨冻结误判（模拟"上轮遗留挂起已冻结 + 新轮开始"）
+  const hanging = makeEvents([
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'ask_user_question', arguments: '{}' } },
+    { type: 'turn/start', data: { turn: 2 } },
+  ]);
+  assert.equal(classify(hanging, -1).status, 'WAITING_INPUT');
+  assert.equal(classify(hanging, 1).status, 'RUNNING', '挂起事件在冻结值之前不得误判');
+  // 多个等待调用：一个闭环一个未闭环 → 仍未闭环者算挂起
+  const mixed = makeEvents([
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'ask_user_question', arguments: '{}' } },
+    { type: 'tool/result', data: { turn: 1, step: 1, message: { role: 'tool', source: { kind: 'tool', callId: 'c1' }, toolCallId: 'c1', content: [] } } },
+    { type: 'tool/call', data: { turn: 1, step: 2, callId: 'c2', name: 'ask_user_question', arguments: '{}' } },
+  ]);
+  assert.equal(classify(mixed, -1).status, 'WAITING_INPUT');
 });
 
 test('parseWatchArgs: deadline 分级域——280 默认 / 900 上界过 / 900.01 拒 / 0 拒 / 负拒', () => {

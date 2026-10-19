@@ -46,7 +46,7 @@ kind=completed | aborted | error；单棒 300s，
 需要 Node.js >= 20.19 与一个 DSH 宿主；尚未发布 npm，从源码构建。
 
 ```bash
-git clone <仓库地址> && cd swarmops && npm install && npm run build && npm link
+git clone https://github.com/linmeibao/swarmops.git && cd swarmops && npm install && npm run build && npm link
 swarmops register --write        # 注册条目写入宿主配置，然后重启 DSH
 cd <你的项目> && swarmops init --guide-to-root   # 生成 .agents/ 与 AGENTS.md
 swarmops status --cwd <你的项目>                 # 看该工作区的会话
@@ -61,16 +61,16 @@ swarmops watch --once --session-dir <目录> --session-id <uuid> --cwd <你的�
 2. **读档待命**——执行窗读完材料等开工令；`sessionSetPermission` 锁死它的权限。
 3. **冻结尾游标**——总调度在发开工令**之前**跑 `sessionWatch --once`，本轮全程沿用该 `afterSeq`。
 4. **开工令**——`sessionPrompt` 注入任务，执行窗开始写代码。
-5. **看守**——独立看守子代理跑 `swarmops watch --relay`（单棒 300 s、总墙钟 2400 s）回报六态判定。
+5. **看守**——独立看守子代理跑 `swarmops watch --relay`（单棒 300 s、总墙钟 2400 s）回报七态判定。
 6. **终态证词**——`TURN_END kind=completed | aborted | error`，配 `sessionLastReply` 取末轮正文。
 7. **复核收口**——总调度按收口双条件核验：`turn/end` 为 `completed` **且**冻结游标之后落下新交接档。
 8. **归档再开**——交接档落 `.agents/session/`，本批收口，下一批开窗。
 
 ## 功能特性
 
-- **八个 MCP 工具**——`sessionCreate`、`sessionSelectModel`、`sessionRename`、`sessionSetPermission`、`sessionPrompt`、`sessionList`、`sessionLastReply`、`sessionWatch`。其中五个写类工具默认 `dry_run: true`，只有 `confirm: true` 才真正执行。
+- **十个 MCP 工具**——`sessionOpen`（一次把窗开到可用）、`sessionCreate`、`sessionSelectModel`、`sessionRename`、`sessionSetPermission`、`sessionPrompt`、`sessionAnswerQuestion`（程序化应答挂起的 `ask_user_question` 卡片，D40）、`sessionList`、`sessionLastReply`、`sessionTurnRange`。其中六个写类工具默认 `dry_run: true`，只有 `confirm: true` 才真正执行。
 - **四条 CLI 命令**——`init`、`status`、`watch`、`register`，二进制名 `swarmops`。
-- **六态看守协议**——`TURN_END kind=completed`、`TURN_END kind=aborted`、`TURN_END kind=error`、`RUNNING`、`WAITING_START`、`IDLE_STALL`，外加看守自身读取失败时的 `READ_ERROR`。看守只回报状态，不做判断。
+- **七态看守协议**——`TURN_END kind=completed`、`TURN_END kind=aborted`、`TURN_END kind=error`、`RUNNING`、`WAITING_START`、`WAITING_INPUT`（D37：子会话弹卡片/等审批，停下来等外部输入——中间态但看守必须立即回报）、`IDLE_STALL`，外加看守自身读取失败时的 `READ_ERROR`。看守只回报状态，不做判断。
 - **冻结游标证据窗**——发新一轮指令**之前**先用 `--once` 巡检冻结尾游标，本轮全程沿用该起点。悄悄前移游标等于篡改证据窗口。
 - **收口双条件**——只有 `turn/end` 为 `completed` **且**冻结游标之后落下了本轮新交接档，才算一轮收口。`completed` 本身不等于批次验收通过。
 - **有界看守与自动接力**——`swarmops watch --relay` 在独立看守子代理内循环：每棒 300 秒（上限 300），总墙钟 2400 秒（上限 2400），跨棒沿用同一 `afterSeq`。
@@ -91,7 +91,7 @@ swarmops watch --once --session-dir <目录> --session-id <uuid> --cwd <你的�
 SwarmOps 目前还没有发布到 npm，从源码构建：
 
 ```bash
-git clone <仓库地址>
+git clone https://github.com/linmeibao/swarmops.git
 cd swarmops
 npm install
 npm run build
@@ -122,7 +122,7 @@ swarmops register [--write] [--yes] [--force]
 | --- | --- |
 | `init` | 在项目内建 `.agents/` 骨架并填充包内模板。幂等——不覆盖已有文件。`--guide-to-root` 额外把 Agent 指引写入项目根 `AGENTS.md`（无则创建 / 已有则追加 `## SwarmOps Agent Guide` 独立二级节 / 同名节已存在则跳过）。 |
 | `status` | 列出当前工作区的会话（`--cwd` 按工作目录过滤），含运行状态、权限预设、模型路由与标题。 |
-| `watch` | 读取 DSH 会话日志并给出六态判定。`--once` 只巡检一次；不带 `--once` 则持续看守到 `--deadline`。 |
+| `watch` | 读取 DSH 会话日志并给出七态判定。`--once` 只巡检一次；不带 `--once` 则持续看守到 `--deadline`。 |
 | `register` | 输出 DSH MCP 注册条目与粘贴指引。`--write` 写入宿主 `cordis.patch.yml`；`--force` 原地替换既有条目（加载新 server 仍需重启 DSH）。 |
 
 `watch` 主要参数：
@@ -146,20 +146,24 @@ swarmops register [--write] [--yes] [--force]
 
 ### MCP 工具
 
-MCP server 经 stdio 暴露八个工具：
+MCP server 经 stdio 默认暴露十个工具：
 
 | 工具 | 用途 |
 | --- | --- |
-| `sessionCreate(workspaceId)` | 在指定 workspace 新开一个会话。 |
+| `sessionOpen(cwd, title, provider, model, reasoningEffort)` | **一次把窗开到可用**：开窗 → 回读 → 改名 → 设模型 → 设权限（固定为完全控制，调用方不传权限）。任一步失败即停并回报 `completedSteps` / `failedStep`，绝不静默回滚。 |
+| `sessionCreate(cwd)` | 在指定工作区新开一个会话（`workspaceId` 由 server 按 cwd 本地解析，调用方不传 UUID）。 |
 | `sessionSelectModel(sessionId, provider, model, reasoningEffort)` | 为会话选择模型路由。 |
 | `sessionRename(sessionId, title)` | 重命名会话（语义标题合同：`<项目>-<批次>-<主题>`）。 |
 | `sessionSetPermission(sessionId, preset)` | 设置权限预设（`read-only`、`workspace-write`、`danger-full-access`）并回读核验。 |
-| `sessionPrompt(sessionId, content, mode?)` | 向会话投递消息（`mode` 默认 `queue`）。 |
-| `sessionList()` | 列出全部会话，含权限投影、`modelSelection`、`tokenUsage`、`contextPressure`。只读。 |
-| `sessionLastReply(sessionId, cwd, sessionDir?)` | 回取会话最后一轮的 assistant 正文与完整 `turn/end` reason——`kind=error` 时含上游错误详情。只读。 |
-| `sessionWatch(sessionDir, sessionId, cwd, afterSeq?, seqFrom?, seqTo?)` | 一次性日志巡检，返回六态判定；可选闭区间正文回查。 |
+| `sessionPrompt(sessionId, content, mode?)` | 向会话投递消息（`mode` 默认 `queue`）；返回里带 `sessionDir`，调用方无需再查一次。 |
+| `sessionAnswerQuestion(sessionId, answers)` | 程序化应答子会话**挂起中**的 `ask_user_question` 卡片（D40）：经常驻 remote 事件流（`remote.mux` + `$events`）取挂起 `eventId`，POST `$events/result` 回传答案，harness 随即兑现 `tool/result` 并唤醒挂起的 worker turn。无确认门——在主窗口问过用户即确认门（严禁未问即投、严禁替用户选）。`answers` 每项 `{id, selected[]}`，label 须与挂起问题选项逐字一致。 |
+| `sessionList(cwd?, sessionId?, running?, limit?)` | 列出会话（含权限投影、`modelSelection`、`tokenUsage`、`contextPressure`）。**实际使用请务必带过滤**——全量有数百条；`total` 给出过滤前总数。只读。 |
+| `sessionLastReply(sessionId, cwd, sessionDir?)` | 回取**最后一轮**的 assistant 正文与完整 `turn/end` reason——`kind=error` 时含上游错误详情。只读。 |
+| `sessionTurnRange(sessionId, cwd, seqFrom, seqTo, sessionDir?)` | 回取**指定 seq 闭区间**内的正文与区间内最后一个 `turn/end`——核验 relay 锁定的那个终态轮用它（该轮可能不是最新轮）。只读。 |
 
-五个写类工具（`sessionCreate`、`sessionSelectModel`、`sessionRename`、`sessionSetPermission`、`sessionPrompt`）默认 `dry_run: true`，只返回将要发生什么的摘要；只有 `confirm: true` 才真正执行。`workspaceId` 一律由调用方传入——server 内不写死任何项目。
+`sessionWatch`（一次性日志巡检）已实现但**默认不列出**：调度流水线用不到它，摆在列表里只会诱使模型在不该巡检的场景误调。需要时设 `SWARMOPS_MCP_EXTRA_TOOLS=sessionWatch` 放出。
+
+六个写类工具（`sessionOpen`、`sessionCreate`、`sessionSelectModel`、`sessionRename`、`sessionSetPermission`、`sessionPrompt`）默认 `dry_run: true`，只返回将要发生什么的摘要；只有 `confirm: true` 才真正执行。`sessionAnswerQuestion` 无确认门（问用户即门，见上表），但每次调用都进审计。工作区一律由调用方传 `cwd` 定位，`workspaceId` 由 server 本地解析（缓存 → GUI 排序表桥接）——server 内不写死任何项目，也不接受调用方传 UUID。窗口权限同样不传：server 固定设为 DSH 完全控制（`danger-full-access`，常量默认）。
 
 ## 配置
 
@@ -168,7 +172,8 @@ SwarmOps 通过环境变量与宿主自身配置文件配置：
 | 环境变量 | 作用 |
 | --- | --- |
 | `SWARMOPS_AUDIT_DIR` | 覆盖审计日志落盘位置（默认在平台 app-data 目录下，按 workspace 分组，按天轮转）。 |
-| `SWARMOPS_SESSIONS_ROOT` | 覆盖 DSH 会话根目录，供 `sessionLastReply` 自动定位会话日志。 |
+| `SWARMOPS_SESSIONS_ROOT` | 覆盖 DSH 会话根目录，供 `sessionLastReply` / `sessionTurnRange` 自动定位会话日志。 |
+| `SWARMOPS_MCP_EXTRA_TOOLS` | 额外放出默认不暴露的 MCP 工具（逗号分隔），如 `sessionWatch`。 |
 | `SWARMOPS_TEMPLATES_DIR` | 覆盖 `init` 使用的模板目录（测试或自定义脚手架时用）。 |
 | `SWARMOPS_HARNESS_LOG` | 覆盖用于发现 DSH web 端点的 harness 日志路径。 |
 
@@ -176,8 +181,8 @@ MCP 注册条目本身存放在 DSH 宿主的 `cordis.patch.yml`，由 `swarmops
 
 ## 文档
 
-- [`docs/PLAYBOOK.md`](docs/PLAYBOOK.md)——方法论主文档：角色与三权分立、批次生命周期、六态协议、游标规则、收口双条件、看守接力、授权回路、交接。
-- [`docs/DESIGN-DECISIONS.md`](docs/DESIGN-DECISIONS.md)——设计决策账本（D1–D32）：为什么是这个形态，以及被否掉的选项。
+- [`docs/PLAYBOOK.md`](docs/PLAYBOOK.md)——方法论主文档：角色与三权分立、批次生命周期、七态协议、游标规则、收口双条件、看守接力、授权回路、交接。
+- [`docs/DESIGN-DECISIONS.md`](docs/DESIGN-DECISIONS.md)——设计决策账本（D1–D40）：为什么是这个形态，以及被否掉的选项。
 - [`docs/DEVPLAN.md`](docs/DEVPLAN.md)——开发计划与阶段记录。
 - `templates/`——`init` 填充的三份模板：`PLAN.md.tmpl`、`AGENT_GUIDE.md.tmpl`、`HANDOFF.md.tmpl`。
 

@@ -4,7 +4,7 @@
  * 权威规格：Python 原型 watch_session.py（274 行，C:\Users\getan\.agents\skills\session-log-watch-dsh\），
  * 本文件逐函数对照移植，函数后注释标注 Python 对应行号。职责：
  * 1. 解析 <DSH_HOME>\harness\sessions\--<cwd化名>--\session-<id>\session.v4.jsonl.zstd（v3 兼容可选保留）；
- * 2. 六态判定：TURN_END completed/aborted、RUNNING、WAITING_START、IDLE_STALL(240s)、READ_ERROR；
+ * 2. 七态判定：TURN_END completed/aborted、RUNNING、WAITING_START、WAITING_INPUT（D37 挂起等外部输入）、IDLE_STALL(240s)、READ_ERROR；
  * 3. 游标协议：after_seq 冻结/沿用（同轮接力不前移）、last_seq、cursor_kind='seq'|'ordinal'；
  * 4. 竞态处理：fingerprint 前后比对 + 最多一次有界重读（EN04 实测执行窗高频写日志会撞读取竞态）；
  * 5. 输出合同：`watching: …` → `MONITOR_READY {…JSON…}` → `RESULT: waited=…s …`，与 Python 逐字对齐。
@@ -52,8 +52,15 @@ export type WatchCursorKind = 'seq' | 'ordinal';
 /** 状态串：Python classify 返回 'RUNNING'/'WAITING_START'/'TURN_END kind=…' 字符串（L148-149）。
  * kind=error 为 SwarmOps 扩展（Python 原型枚举缺此形态）：2026-10-17 实测 DSH 会话存在
  * turn/end reason={kind:"error",error:{code:"PI_AI_ERROR",…}}（模型输出 JSON 坏致轮失败），
- * 原型枚举不含 error 会抛 WatchReadError，导致看守对失败轮盲区——按同语义纳入。 */
-export type WatchStatus = 'RUNNING' | 'WAITING_START' | `TURN_END kind=${'completed' | 'aborted' | 'error'}`;
+ * 原型枚举不含 error 会抛 WatchReadError，导致看守对失败轮盲区——按同语义纳入。
+ * WAITING_INPUT 为 D37 扩展（2026-10-19）：轮次进行中但停在"等待类工具的未闭环 tool/call"
+ * ——worker 弹卡片问用户/等审批等外部输入，挂起期间不产新事件。B4 实战盲区实锤：此形态
+ * 原被判 RUNNING，主对话对"子会话已停下来等决策"零可见性。 */
+export type WatchStatus =
+  | 'RUNNING'
+  | 'WAITING_START'
+  | 'WAITING_INPUT'
+  | `TURN_END kind=${'completed' | 'aborted' | 'error'}`;
 
 /** 边界元数据：只保留 type/seq/time/kind，绝不让监控缓存持有正文（Python L137 注释） */
 export interface WatchBoundaryMeta {
@@ -273,12 +280,12 @@ export async function readEvents(
 /**
  * 反哺批次 S1（2026-10-18，EN06 纯净验收暴露的缺口）：轮次正文回查（body dump）。
  *
- * 背景：看守协议（D8/D14）的六态+边界输出不含正文（L29-30 安全缓存合同），
+ * 背景：看守协议（D8/D14）的七态+边界输出不含正文（L29-30 安全缓存合同），
  * 总调度按 seq 回查执行窗复述时只能各写临时解压脚本——两层重复造轮子。
  * 定案：正文回查成为包内一等能力（readBodies），zstd/v4 解析封死在包内，
  * 调用方（主对话 MCP sessionWatch / 看守子代理 CLI）只传 seq 区间。
  *
- * 与"边界不持正文"合同的关系：该合同约束的是【持续看守的缓存与六态输出】
+ * 与"边界不持正文"合同的关系：该合同约束的是【持续看守的缓存与七态输出】
  * （监控证词不持正文，防自监自证）；body 回查是【显式拉取通道】——调用方主动
  * 指定 seq 区间索要正文，属调度者核验职能（D9），不进看守证词流。二者并存。
  *
@@ -452,6 +459,88 @@ export async function readLastTurn(
     lastSeq,
     bodies,
     lastTurnEnd,
+  };
+}
+
+/**
+ * S1 定向回取（§2.4 接口张力收口）：按显式 seq 闭区间取正文与该区间内的轮次终态。
+ *
+ * 张力：relay 把终态锁定在「冻结游标之后的**第一个** turn/end」，而 readLastTurn 恒取
+ * 「最后一个 turn/start 起」的**最新**轮。长任务里两者会分叉——relay 早已报出 completed，
+ * 会话随后又开了新轮，调度者拿 lastTurn 的 seq 对不上 relay 报的 turn_end_seq，核验不了。
+ * 本函数让调用方直接按 relay 报出的区间回取，双方口径合一，不再靠"区间应该覆盖得到"侥幸。
+ *
+ * 口径：正文提取与 readBodies 逐字一致；turnEnd 取区间内**最后一个** turn/end
+ * （relay 锁的是区间内第一个终态；区间内仅一个终态时两者同值，多终态时按 seq 对齐判断）。
+ * sessionId 双形态容错同 readLastTurn（主会话 session-<uuid> / 子代理裸 uuid）。
+ * 竞态语义同 readBodies：读的是调用时刻的日志快照。
+ */
+export interface TurnRangeResult {
+  /** 日志头 cwd（与传入 cwd 已按 samePath 校验一致） */
+  cwd: string;
+  /** 回取的闭区间起点（原样回显，便于与 relay 报文对账） */
+  seqFrom: number;
+  /** 回取的闭区间终点（原样回显） */
+  seqTo: number;
+  /** 日志末事件游标（与 lastSeq 同义，便于与 sessionWatch 对账） */
+  lastSeq: number;
+  /** 区间内 assistant 正文（readBodies 同一提取路径） */
+  bodies: LogBody[];
+  /** 区间内最后一个 turn/end（区间内无终态时为 null，例如窗口到期时的进行中轮） */
+  turnEnd: LastTurnEnd | null;
+}
+
+export async function readTurnRange(
+  directory: string,
+  sessionId: string,
+  cwd: string,
+  seqFrom: number,
+  seqTo: number,
+): Promise<TurnRangeResult> {
+  for (const value of [seqFrom, seqTo]) {
+    if (!Number.isInteger(value) || value < 0) {
+      throw new WatchReadError('定向回取的seq区间必须为非负整数');
+    }
+  }
+  if (seqTo < seqFrom) {
+    throw new WatchReadError('定向回取的seqTo必须大于等于seqFrom');
+  }
+  // 双形态容错（同 readLastTurn）：命中哪个 id 就用哪个 id 做后续 readBodies，否则裸 uuid 二次炸
+  let usedId = sessionId;
+  let events: RawEvent[];
+  try {
+    events = (await readEvents(directory, sessionId, cwd)).events;
+  } catch (err) {
+    const alt = sessionId.startsWith('session-') ? sessionId.slice('session-'.length) : `session-${sessionId}`;
+    if (err instanceof WatchReadError && err.message.includes('UUID 与锁定目标不符') && alt !== sessionId) {
+      usedId = alt;
+      events = (await readEvents(directory, alt, cwd)).events;
+    } else {
+      throw err;
+    }
+  }
+  const { cursors } = eventCursors(events);
+  let turnEnd: LastTurnEnd | null = null;
+  for (let i = 1; i < events.length; i++) {
+    const seq = cursors[i - 1];
+    if (seq < seqFrom || seq > seqTo) continue;
+    if (events[i]['type'] !== 'turn/end') continue;
+    const data = typeof events[i]['data'] === 'object' && events[i]['data'] !== null ? (events[i]['data'] as RawEvent) : undefined;
+    const reason = data?.['reason'] ?? null;
+    const kind = typeof reason === 'object' && reason !== null && typeof (reason as RawEvent)['kind'] === 'string'
+      ? (reason as RawEvent)['kind'] as string
+      : 'unknown';
+    turnEnd = { seq, kind, reason };
+  }
+  const bodies = await readBodies(directory, usedId, cwd, seqFrom, seqTo);
+  const headerCwd = events[0]['cwd'];
+  return {
+    cwd: typeof headerCwd === 'string' ? headerCwd : String(headerCwd ?? ''),
+    seqFrom,
+    seqTo,
+    lastSeq: cursors[cursors.length - 1] ?? seqTo,
+    bodies,
+    turnEnd,
   };
 }
 
@@ -667,7 +756,48 @@ export async function readTurnEnds(
   throw new WatchReadError('无法取得稳定的 turn/end 回查快照');
 }
 
-/** ============ 六态判定（Python L128-149 classify） ============ */
+/** ============ 七态判定（Python L128-149 classify + D37 WAITING_INPUT 扩展） ============ */
+
+/**
+ * 等待类工具白名单（D37）：这些工具的 tool/call 之后必然挂起等外部输入
+ * （ask_user_question=问用户决策；审批类工具待实测后同语义加入）。
+ * 非白名单工具（pwsh 等）的未闭环 tool/call 可能是长命令执行中（B4 实测 5 分钟
+ * pwsh 命令期间日志零事件），不能误判挂起——故白名单制而非"任何未闭环即挂起"。
+ */
+const WAITING_INPUT_TOOLS: readonly string[] = ['ask_user_question'];
+
+/**
+ * 检测 afterSeq 之后是否存在"等待类工具的未闭环 tool/call"（D37）：
+ * 扫 afterSeq 之后事件，白名单工具的 tool/call 入待闭环集合，对应 tool/result
+ * （callId 闭环）出集；集合非空 = 挂起等外部输入。
+ */
+function hasPendingWaitCall(events: readonly RawEvent[], afterSeq: number): boolean {
+  const { cursors } = eventCursors(events);
+  const pending = new Set<string>();
+  for (let i = 1; i < events.length; i++) {
+    const seq = cursors[i - 1];
+    if (seq <= afterSeq) continue;
+    const event = events[i];
+    const data = event['data'];
+    if (typeof data !== 'object' || data === null) continue;
+    const record = data as RawEvent;
+    if (event['type'] === 'tool/call') {
+      const name = record['name'];
+      const callId = record['callId'];
+      if (typeof name === 'string' && WAITING_INPUT_TOOLS.includes(name) && typeof callId === 'string' && callId !== '') {
+        pending.add(callId);
+      }
+    } else if (event['type'] === 'tool/result') {
+      // tool/result 的 callId 在 data.message.source.callId，次选 data.toolCallId（B4 实测两路径同值）
+      const message = record['message'];
+      const source = typeof message === 'object' && message !== null ? (message as RawEvent)['source'] : undefined;
+      const nested = typeof source === 'object' && source !== null ? (source as RawEvent)['callId'] : undefined;
+      const callId = typeof nested === 'string' ? nested : record['toolCallId'];
+      if (typeof callId === 'string') pending.delete(callId);
+    }
+  }
+  return pending.size > 0;
+}
 
 /**
  * 按 after_seq 之后的最后一个边界事件判定状态（Python L129 注释：同毫秒 start/end
@@ -708,7 +838,11 @@ export function classify(
     }
   }
   if (boundary === null) return { status: 'WAITING_START', boundary: null }; // Python L145-146
-  if (boundary.type === 'turn/start') return { status: 'RUNNING', boundary }; // Python L147-148
+  if (boundary.type === 'turn/start') {
+    // D37：轮次进行中 + 等待类工具未闭环 → WAITING_INPUT（弹卡片/等审批挂起，B4 实测盲区）
+    if (hasPendingWaitCall(events, afterSeq)) return { status: 'WAITING_INPUT', boundary };
+    return { status: 'RUNNING', boundary }; // Python L147-148
+  }
   // kind 已由上方守护保证为 completed/aborted/error（类型层面收窄可选项）
   const endKind = boundary.kind as 'completed' | 'aborted' | 'error';
   return { status: `TURN_END kind=${endKind}`, boundary }; // Python L149
@@ -838,7 +972,7 @@ function delay(ms: number): Promise<void> {
 
 /**
  * 看守主循环（Python L211-246 watch）：输出 watching → MONITOR_READY（仅一次）→
- * 按六态出口返回 RESULT 行。所有出口均在 I/O 之后取真实时长（Python L229 注释：
+ * 按七态出口返回 RESULT 行。所有出口均在 I/O 之后取真实时长（Python L229 注释：
  * 缓存命中也重算 deadline 与 idle）。
  */
 export async function watchSession(args: WatchArgs): Promise<string> {
@@ -874,6 +1008,11 @@ export async function watchSession(args: WatchArgs): Promise<string> {
       if (status.startsWith('TURN_END')) {
         // Python L231-232：RESULT: waited=…s TURN_END kind=… at=… seq=…
         return `RESULT: waited=${fmtSeconds(waited)}s ${status} at=${fmtScalar(boundary?.time ?? null)} seq=${boundary?.seq ?? 'None'}`;
+      }
+      if (status === 'WAITING_INPUT') {
+        // D37：挂起等外部输入即时出口（不等 deadline）——单棒子进程在 interval 内回报此态，
+        // relay 父进程据此输出 RELAY_WAITING_INPUT，看守立即上报主对话（B4 盲区修复）
+        return `RESULT: waited=${fmtSeconds(waited)}s ${status} last=${fmtScalar(cached.lastType)} at=${fmtScalar(cached.lastTime)} seq=${cached.lastSeq}`;
       }
       if (args.once) {
         // Python L233-234：--once 立时巡检出口

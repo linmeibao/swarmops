@@ -4,26 +4,34 @@
  * 形态：stdio transport（官方 SDK @modelcontextprotocol/sdk 1.32.x，低层 Server API），
  * 由 DSH 宿主 spawn 本进程；审计落盘、业务 RPC 全部经阶段 1/2 适配器（DshAuth/DshRpc/DshSessions/watch）。
  *
- * 七工具（签名=阶段 1/2 公共 API 的一层薄封装；D10 参数贴上游原生字段，不发明自有词汇表）：
- *   sessionCreate(workspaceId, dry_run?, confirm?)
- *   sessionSelectModel(sessionId, provider, model, reasoningEffort, dry_run?, confirm?)
- *   sessionRename(sessionId, title, dry_run?, confirm?)
- *   sessionSetPermission(sessionId, preset, dry_run?, confirm?)
- *   sessionPrompt(sessionId, content, mode?, dry_run?, confirm?)
- *   sessionList()                              —— 只读，无确认门
- *   sessionWatch(sessionDir, sessionId, cwd, afterSeq?) —— 只做 --once 巡检形态
+ * 工具集（签名=阶段 1/2 公共 API 的一层薄封装；D10 参数贴上游原生字段，不发明自有词汇表）：
+ *   默认暴露（流水线用得到的九个）：
+ *     sessionOpen(cwd, title, provider, model, reasoningEffort, dry_run?, confirm?)
+ *       —— 一次把窗开到可用：create → 核窗回读 → rename → selectModel → setPermission（三条边界见函数注释）
+ *     sessionCreate(cwd, dry_run?, confirm?)
+ *     sessionSelectModel(sessionId, provider, model, reasoningEffort, dry_run?, confirm?)
+ *     sessionRename(sessionId, title, dry_run?, confirm?)
+ *     sessionSetPermission(sessionId, preset, dry_run?, confirm?)
+ *     sessionPrompt(sessionId, content, mode?, dry_run?, confirm?) —— 返回里带 sessionDir，省一次取目录调用
+ *     sessionList(cwd?, sessionId?, running?, limit?) —— 只读；全量数百条，调度请带过滤
+ *     sessionLastReply(sessionId, cwd, sessionDir?) —— 只取「最后一轮」，只读
+ *     sessionTurnRange(sessionId, cwd, seqFrom, seqTo, sessionDir?) —— 只取「指定 seq 区间」，只读
+ *   默认不暴露（流水线用不到；设 SWARMOPS_MCP_EXTRA_TOOLS=sessionWatch 放出）：
+ *     sessionWatch(sessionId, cwd, sessionDir?, afterSeq?, seqFrom?, seqTo?) —— 只做 --once 巡检形态
  *
  * 护栏三层（D6，用户拍板"护栏必须配"）：
- *   ① workspace 动态传参：所有需要 workspaceId 的工具该参数必传（JSON Schema required），
- *      server 内不写死任何项目/workspace；接入控制=宿主 MCP 注册配置层。
- *   ② 危险动作确认门：写类五工具（Create/SelectModel/Rename/SetPermission/Prompt）默认
+ *   ① 工作区动态定位：所有建窗工具 cwd 必传（JSON Schema required），workspaceId 由 server 按
+ *      cwd 本地解析（缓存 harness/workspace-map.json → GUI 排序表桥接 profiles/web/desktop-storage.json），
+ *      server 内不写死任何项目/workspace；解析失败显式报错并带修复指引，不猜、不取默认
+ *      （错开到别的项目比报错更坏；上游无反查通道：session/list 无该字段、workspace/list 全 404）。
+ *   ② 危险动作确认门：写类六工具（Open/Create/SelectModel/Rename/SetPermission/Prompt）默认
  *      dry_run=true 返回待确认摘要（含目标会话反查信息），只有 confirm=true 才真发；
  *      dry_run/confirm 为新增可选参数（D7：定型期只增不改名）。破坏类操作进 BLOCKED_TOOLS
- *      名单即被直接拒绝并回传说明（当前七工具均为创建/修改/查询类，名单机制在位）。
+ *      名单即被直接拒绝并回传说明（当前工具均为创建/修改/查询类，名单机制在位）。
  *   ③ 审计日志：每次工具调用（含 dry_run/拒绝/参数错误）一条 JSONL：
  *      时间 / 调用方(clientVersion) / 工具 / 参数摘要(脱敏) / 目标 cwd / 返回 ok / 耗时 / 版本号，
- *      按 workspace 分组落盘——分组键：sessionCreate=workspaceId、会话级工具=目标会话 cwd、
- *      sessionWatch=参数 cwd、sessionList=global。位置：环境变量 SWARMOPS_AUDIT_DIR 覆盖 >
+ *      按 workspace 分组落盘——分组键：建窗类（sessionCreate/sessionOpen）=调用方 cwd、
+ *      会话级工具=目标会话 cwd、sessionWatch/sessionLastReply=参数 cwd、sessionList=global。位置：环境变量 SWARMOPS_AUDIT_DIR 覆盖 >
  *      默认 %APPDATA%\swarmops\audit\<分组>\audit-YYYYMMDD.log（按天轮转，不做自动清理）。
  *
  * D8 边界：sessionWatch 只做 --once 立时巡检（内部 readState 一次，不进 280s 长挂循环）；
@@ -49,9 +57,17 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 
 import { DshAuth } from '../adapters/dsh/auth.js';
+import { DEFAULT_PERMISSION_PRESET } from '../adapters/dsh/constants.js';
+import { DshRemoteEvents } from '../adapters/dsh/remoteEvents.js';
+import type { QuestionAnswer } from '../adapters/dsh/remoteEvents.js';
 import { DshRpc } from '../adapters/dsh/rpc.js';
 import { DshSessions } from '../adapters/dsh/sessions.js';
-import { formatOnceResultLine, locateSessionDir, readBodies, readLastTurn, readState } from '../adapters/dsh/watch.js';
+import {
+  lookupCachedWorkspace,
+  rememberWorkspace,
+  resolveWorkspaceIdByCwd,
+} from '../adapters/dsh/workspace.js';
+import { formatOnceResultLine, locateSessionDir, readBodies, readLastTurn, readState, readTurnRange } from '../adapters/dsh/watch.js';
 import type { LogBody, WatchState } from '../adapters/dsh/watch.js';
 import type { PermissionPreset, SessionInfo } from '../core/types.js';
 
@@ -64,7 +80,7 @@ const AUDIT_SCHEMA_VERSION = 1;
 
 /**
  * 破坏类操作拦截名单（护栏②第三道门）：命中即拒绝并回传说明，不进入确认门。
- * 当前七工具均为创建/修改/查询类，名单为空集；未来若引入删除/清空类工具，先进此名单，
+ * 当前工具均为创建/修改/查询类，名单为空集；未来若引入删除/清空类工具，先进此名单，
  * 再配合用户确认卡片（D9：人是最终授权点）。
  */
 const BLOCKED_TOOLS: ReadonlySet<string> = new Set<string>();
@@ -120,6 +136,12 @@ interface ToolContext {
   server: Server;
   /** sessions 根目录（sessionLastReply 自动定位用；SWARMOPS_SESSIONS_ROOT 覆盖 > APPDATA 推导） */
   sessionsRoot: string;
+  /** harness 根目录（workspace 映射缓存所在；SWARMOPS_HARNESS_HOME 覆盖 > APPDATA 推导） */
+  harnessHome: string;
+  /** DSH GUI profile 目录（desktop-storage.json 桥接源；SWARMOPS_PROFILE_DIR 覆盖 > harnessHome/profiles/web） */
+  profileDir: string;
+  /** remote 事件流客户端（remote.mux + $events；挂起卡片程序化应答的基础设施，D40） */
+  remoteEvents: DshRemoteEvents;
 }
 
 /** ============ 参数收窄与脱敏 ============ */
@@ -223,6 +245,61 @@ function resolveSessionsRoot(): string {
   if (override !== undefined && override !== '') return override;
   const appData = process.env['APPDATA'] ?? join(homedir(), 'AppData', 'Roaming');
   return join(appData, 'dsh-desktop', 'harness', 'sessions');
+}
+
+/** harness 根目录解析（workspace-map.json 缓存所在；SWARMOPS_HARNESS_HOME 覆盖 > %APPDATA%\dsh-desktop\harness） */
+function resolveHarnessHome(): string {
+  const override = process.env['SWARMOPS_HARNESS_HOME'];
+  if (override !== undefined && override !== '') return override;
+  const appData = process.env['APPDATA'] ?? join(homedir(), 'AppData', 'Roaming');
+  return join(appData, 'dsh-desktop', 'harness');
+}
+
+/** GUI profile 目录解析（desktop-storage.json 桥接源；SWARMOPS_PROFILE_DIR 覆盖 > <harness>\profiles\web，2026-10-18 实测路径） */
+function resolveProfileDir(): string {
+  const override = process.env['SWARMOPS_PROFILE_DIR'];
+  if (override !== undefined && override !== '') return override;
+  return join(resolveHarnessHome(), 'profiles', 'web');
+}
+
+/** ============ workspaceId 动态解析（护栏①） ============ */
+
+/**
+ * 按 cwd 解析 workspaceId（sessionCreate/sessionOpen 建窗前调用）。
+ * 顺序：缓存 → GUI 排序表桥接（workspace.ts resolveWorkspaceIdByCwd 同序）；
+ * 返回解析来源供预演摘要展示。两路都未命中返回 null——由调用方走显式报错（带修复指引）。
+ */
+async function resolveWorkspaceForCwd(
+  ctx: ToolContext,
+  cwd: string,
+): Promise<{ workspaceId: string; source: 'cache' | 'bridge' } | null> {
+  const cached = lookupCachedWorkspace(ctx.harnessHome, cwd);
+  if (cached !== undefined) return { workspaceId: cached, source: 'cache' };
+  // 桥接数据源：sessionId → cwd 全量映射（内部直拉，不过 MCP 返回通道，无 895 条 spill 问题）。
+  // 拉取失败不抛——按"未命中"继续走，让上层报错信息如实反映两路皆空。
+  const sessionCwds = new Map<string, string>();
+  try {
+    for (const session of await ctx.sessions.sessionList()) {
+      const cwdOf = sessionCwd(session);
+      if (typeof cwdOf === 'string' && cwdOf.length > 0) sessionCwds.set(session.sessionId, cwdOf);
+    }
+  } catch {
+    // 桥接数据源不可用：交由 resolveWorkspaceIdByCwd 以空映射返回 undefined
+  }
+  const bridged = resolveWorkspaceIdByCwd(ctx.harnessHome, ctx.profileDir, cwd, sessionCwds);
+  return bridged !== undefined ? { workspaceId: bridged, source: 'bridge' } : null;
+}
+
+/** 解析失败的统一报错文案（自包含修复指引：调用方没有显式传 UUID 的退路，报错必须能指路） */
+function workspaceResolveError(cwd: string, ctx: ToolContext): ToolOutcome {
+  const message =
+    `无法解析 workspaceId：cwd = ${cwd}。`
+    + `已尝试两路本地解析均未命中：① 缓存 ${join(ctx.harnessHome, 'workspace-map.json')}（未命中或不存在）；`
+    + `② GUI 排序表桥接 ${join(ctx.profileDir, 'desktop-storage.json')}（未命中或不存在——纯 API 建的会话不进 GUI 排序表）。`
+    + `修复：确认该工作区对应的 workspace UUID 后，将其写入 workspace-map.json 的 byCwd：`
+    + `{ "${cwd.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase()}": "<完整UUID>" }，然后重试。`
+    + `server 不猜测、不取默认工作区（错开到别的项目比报错更坏）。`;
+  return invalidOutcome(message);
 }
 
 /** 组装一条审计条目（字段合同见文件头护栏③） */
@@ -405,24 +482,50 @@ async function guardedWrite(spec: WriteGuardSpec, ctx: ToolContext): Promise<Too
   };
 }
 
-/** ============ 七工具 schema（D10 贴上游字段名；dry_run/confirm 为新增可选参数） ============ */
+/** ============ 工具 schema（D10 贴上游字段名；dry_run/confirm 为新增可选参数） ============ */
 
 const TOOLS: readonly Tool[] = [
   {
     name: 'sessionCreate',
     description:
-      '在指定 DSH workspace 新建会话，返回新 sessionId。写类工具：默认 dry_run=true 仅返回待确认摘要，confirm=true 才真正创建。',
+      '在指定工作区新建会话，返回新 sessionId。写类工具：默认 dry_run=true 仅返回待确认摘要，confirm=true 才真正创建。'
+      + '工作区由 cwd 指定：server 按 cwd 本地解析 workspaceId（缓存 → GUI 排序表桥接），不接受调用方传 UUID；解析失败显式报错并带修复指引。',
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: {
+        cwd: {
           type: 'string',
-          description: 'DSH workspace 的 UUID（必传；server 不内置任何项目，动态传参护栏）',
+          description: '调用方所在工作区路径（必传；server 据此解析 workspaceId：缓存 harness/workspace-map.json → GUI 排序表桥接 profiles/web/desktop-storage.json）',
         },
         dry_run: { type: 'boolean', description: '显式声明预演；默认即预演（true 语义）' },
         confirm: { type: 'boolean', description: '确认执行（true 才真正调用 session/create）' },
       },
-      required: ['workspaceId'],
+      required: ['cwd'],
+    },
+  },
+  {
+    name: 'sessionOpen',
+    description:
+      '一次把新会话开到可用状态：**开窗 → 核窗回读 → 改名 → 设模型 → 设权限**，按序执行。'
+      + '写类工具：默认 dry_run=true 返回待确认摘要（列出将执行的 4 个上游动作），confirm=true 才真做。'
+      + '任一步失败即停，返回 completedSteps / failedStep / failure；已建的窗**不自动回收**，由调用方决定续用或弃用。'
+      + '返回 sessionId / cwd / permission（回读值）等事实，不做"能不能开跑"的判定。'
+      + '窗口权限不接受调用方传入：固定设为 DSH 完全控制（danger-full-access，D36 实测根因——workspace-write 在本机使沙箱 grantWrite 被拒、pwsh 通道全瘫）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: {
+          type: 'string',
+          description: '调用方所在工作区路径（必传；server 据此解析 workspaceId：缓存 → GUI 排序表桥接，不接受调用方传 UUID）',
+        },
+        title: { type: 'string', description: '会话标题（语义标题合同：<项目>-<批次>-<主题>）' },
+        provider: { type: 'string', description: '模型提供方（如 modelreply）' },
+        model: { type: 'string', description: '模型 id' },
+        reasoningEffort: { type: 'string', description: '推理力度（上游原生字段，如 max）' },
+        dry_run: { type: 'boolean', description: '显式声明预演；默认即预演' },
+        confirm: { type: 'boolean', description: '确认执行（true 才真正开窗）' },
+      },
+      required: ['cwd', 'title', 'provider', 'model', 'reasoningEffort'],
     },
   },
   {
@@ -477,6 +580,40 @@ const TOOLS: readonly Tool[] = [
     },
   },
   {
+    name: 'sessionAnswerQuestion',
+    description:
+      '程序化应答子会话挂起的 ask_user_question 卡片（D40）：经 remote.mux 事件流取挂起 eventId，'
+      + 'POST /api/$events/result 回传答案，harness 随即兑现 tool/result 并唤醒挂起的 worker turn。'
+      + '只对**挂起中**的问答生效（eventId 一次性，答复后缓存即清）。'
+      + 'answers 每项：{id=问题 id（从挂起快照取）, selected=[选中的选项 label 原文]}；'
+      + 'label 必须与 pending.questions 的 options label 逐字一致（防呆，不支持自由文本——UI 自定义输入通道未实测）。'
+      + '**纪律铁律（用户暴怒纠偏立）**：调用前主对话必须已在主窗口向用户问过并拿到选择——严禁未问即投、严禁替用户选。'
+      + '本工具无确认门（问用户即确认门），但每次调用都进审计。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: '目标会话 UUID（挂起卡片的发起会话）' },
+        answers: {
+          type: 'array',
+          description: '答案数组（与挂起请求的 questions 一一对应）',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: '问题 id（挂起快照 questions[].id）' },
+              selected: {
+                type: 'array',
+                description: '选中的选项 label 列表（多选场景多项；label 须与 options label 逐字一致）',
+                items: { type: 'string' },
+              },
+            },
+            required: ['id', 'selected'],
+          },
+        },
+      },
+      required: ['sessionId', 'answers'],
+    },
+  },
+  {
     name: 'sessionPrompt',
     description:
       '向会话投递消息（对会话注入任务，属高危动作）。默认 dry_run=true 返回待确认摘要（含目标会话现状），confirm=true 才真发。',
@@ -499,18 +636,29 @@ const TOOLS: readonly Tool[] = [
   {
     name: 'sessionList',
     description:
-      '列出全部 DSH 会话（含 API 建窗未发消息的 blank 会话）。只读，无确认门。条目含 sessionId/title/cwd/running/权限投影/'
+      '列出 DSH 会话（含 API 建窗未发消息的 blank 会话）。只读，无确认门。条目含 sessionId/title/cwd/running/权限投影/'
       + 'modelSelection（模型选择：lastUsed=上轮实跑路由，next=下轮将用路由，sessionSelectModel 写入处）/'
-      + 'tokenUsage（token 用量，uncachedInputTokens 为换窗观察口径）/contextPressure（上下文水位）。',
-    inputSchema: { type: 'object', properties: {} },
+      + 'tokenUsage（token 用量，uncachedInputTokens 为换窗观察口径）/contextPressure（上下文水位）。'
+      + '全量可达数百条（实战 895 条 / 700KB+）——调度时务必带过滤：本项目的窗用 cwd，单个窗用 sessionId，'
+      + '只看在跑的用 running，只要最近几条用 limit；返回里的 total = 过滤前总数。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string', description: '按工作区路径过滤（Windows 口径：忽略大小写与尾部斜杠）' },
+        sessionId: { type: 'string', description: '只回这一个会话' },
+        running: { type: 'boolean', description: 'true = 只回运行中的会话' },
+        limit: { type: 'integer', description: '只回前 N 条（上游按更新时间倒序）' },
+      },
+    },
   },
   {
     name: 'sessionLastReply',
     description:
-      '一键回取会话最后一轮 assistant 正文与终态详情（S5）：自动定位日志目录，免手工拼 sessionDir/猜 seq 区间。'
+      '回取会话**最后一轮**的 assistant 正文与终态详情（S5）：自动定位日志目录，免手工拼 sessionDir。'
       + '返回 lastTurn 区间、bodies（正文，readBodies 同口径）、lastTurnEnd（turn/end 的 kind 与完整 reason——'
       + 'kind=error 时含上游错误详情如 PI_AI_ERROR 的 code/message）。只读，无确认门。'
-      + 'sessionDir 可省略（按 sessionsRoot 自动定位）；cwd 必传（日志头一致性校验）。',
+      + 'sessionDir 可省略（按 sessionsRoot 自动定位）；cwd 必传（日志头一致性校验）。'
+      + '要按指定 seq 区间回取（核验 relay 锁定的那个终态轮），用 sessionTurnRange。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -525,11 +673,37 @@ const TOOLS: readonly Tool[] = [
     },
   },
   {
+    name: 'sessionTurnRange',
+    description:
+      '回取**指定 seq 闭区间**内的 assistant 正文，以及区间内最后一个 turn/end（只读，无确认门）。'
+      + '用途单一：核验看守报出的那个终态轮——relay 锁的是冻结游标后的**第一个** turn/end，'
+      + '而 sessionLastReply 取的是**最新**轮，长任务里两者会分叉，核验必须按 seq 定位。'
+      + '典型调用：seqFrom = 冻结游标 + 1，seqTo = relay 报的 turn_end_seq。'
+      + '返回 lastTurn 区间、targeted、lastTurnEnd、bodies；sessionDir 可省略（自动定位），cwd 必传。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: '会话 UUID（主会话 session-<uuid> 或子代理裸 uuid 均可）' },
+        cwd: { type: 'string', description: '工作区 cwd（与日志头一致性校验）' },
+        seqFrom: { type: 'number', description: '闭区间起点（非负整数；通常 = 冻结游标 + 1）' },
+        seqTo: { type: 'number', description: '闭区间终点（非负整数且 ≥ seqFrom；通常 = relay 报的 turn_end_seq）' },
+        sessionDir: {
+          type: 'string',
+          description: '显式指定日志目录（…\\sessions\\--<cwd化名>--\\session-<id>\\）；省略时按 sessionsRoot 自动定位',
+        },
+      },
+      required: ['sessionId', 'cwd', 'seqFrom', 'seqTo'],
+    },
+  },
+  {
     name: 'sessionWatch',
     description:
-      '对会话日志做 --once 立时巡检（读一次日志返回当前六态：RUNNING/WAITING_START/TURN_END kind=completed|aborted|error）。'
+      '对会话日志做 --once 立时巡检（读一次日志返回当前七态：RUNNING/WAITING_START/WAITING_INPUT/TURN_END kind=completed|aborted|error）。'
+      + 'WAITING_INPUT（D37）= 轮次进行中但停在等待类工具（ask_user_question）的未闭环 tool/call 上——worker 弹卡片/等审批，子会话已停下来等外部输入；此态不是终态，但看守必须立即回报主对话。'
       + '仅巡检形态；持续看守走独立子代理（D8），不进 MCP。'
-      + '持续看守 deadline 分级口径（3.5b）：≤280 短查 / ≤600 常规批次 / ≤900 长任务（秒），idle-stall 须 < deadline。'
+      + '持续看守不由本工具承担（D8）：改派独立子代理跑 CLI `swarmops watch --relay`（默认单棒 300 秒、总墙钟 2400 秒）。'
+      + 'CLI 普通看守形态的参数域：deadline (0,900] 秒（默认 280）、idle-stall 为 0（关闭）或 (0,870] 且须小于 deadline；'
+      + 'relay 形态改用 --relay-slice/--relay-total，且与 --deadline 互斥。'
       + 'S1 反哺：可选 seqFrom/seqTo（成对，闭区间）触发轮次正文回查——返回区间内 assistant 轮次正文（bodies 字段），'
       + '供调度者按 seq 核验执行窗复述；区间过大时输出体积大，建议按单轮次区间调用。',
     inputSchema: {
@@ -537,7 +711,7 @@ const TOOLS: readonly Tool[] = [
       properties: {
         sessionDir: {
           type: 'string',
-          description: '会话日志目录（…\\sessions\\--<cwd化名>--\\session-<id>\\）',
+          description: '会话日志目录（…\\sessions\\--<cwd化名>--\\session-<id>\\）；可省略，省略时按 sessionsRoot 自动定位（与 sessionLastReply 同款）',
         },
         sessionId: { type: 'string', description: '会话 UUID（与日志头 id 比对）' },
         cwd: { type: 'string', description: '锁定工作区 cwd（与日志头 cwd 比对）' },
@@ -554,10 +728,41 @@ const TOOLS: readonly Tool[] = [
           description: '正文回查闭区间终点（非负整数且 ≥ seqFrom；与 seqFrom 成对提供才生效）',
         },
       },
-      required: ['sessionDir', 'sessionId', 'cwd'],
+      required: ['sessionId', 'cwd'],
     },
   },
 ];
+
+/** 调度流水线必需的工具（默认只暴露这七个）。
+ * 用户主张「方法尽量少，用不到的不要摆出来」：sessionWatch 不在流水线里——持续看守走 CLI（D8），
+ * 收口核验走 sessionLastReply；它留在工具列表里只会诱使模型在不该巡检的场景误调。
+ * 故默认不暴露：代码保留（D7 只加不删不被破坏），需要时用环境变量放出来。 */
+const PIPELINE_TOOLS: ReadonlySet<string> = new Set([
+  'sessionOpen',
+  'sessionCreate',
+  'sessionSelectModel',
+  'sessionRename',
+  'sessionSetPermission',
+  'sessionPrompt',
+  'sessionAnswerQuestion',
+  'sessionList',
+  'sessionLastReply',
+  'sessionTurnRange',
+]);
+
+/** 额外放出的工具（逗号分隔），例：SWARMOPS_MCP_EXTRA_TOOLS=sessionWatch */
+const EXTRA_TOOLS: ReadonlySet<string> = new Set(
+  (process.env['SWARMOPS_MCP_EXTRA_TOOLS'] ?? '')
+    .split(',')
+    .map((name) => name.trim())
+    .filter((name) => name !== ''),
+);
+
+/** 实际暴露的工具：tools/list 与调用校验共用同一份，避免"列表里看不见却调得动"的口径漂移 */
+const EXPOSED_TOOLS: readonly Tool[] = TOOLS.filter(
+  (tool) => PIPELINE_TOOLS.has(tool.name) || EXTRA_TOOLS.has(tool.name),
+);
+const EXPOSED_TOOL_NAMES: ReadonlySet<string> = new Set(EXPOSED_TOOLS.map((tool) => tool.name));
 
 /** ============ 工具分发 ============ */
 
@@ -576,13 +781,7 @@ async function toolSessionLastReply(args: Record<string, unknown>, ctx: ToolCont
   if (sessionId === undefined || cwd === undefined) {
     return invalidOutcome('sessionLastReply 需要必传参数 sessionId 与 cwd（均 string）');
   }
-  let sessionDir: string;
-  try {
-    sessionDir = sessionDirArg ?? locateSessionDir(ctx.sessionsRoot, sessionId);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return { ok: false, isError: true, outcome: 'error', text: JSON.stringify({ error: message }, null, 2), groupKey: sanitizeGroupKey(cwd), targetCwd: cwd, errorMessage: message };
-  }
+  const sessionDir = sessionDirArg ?? locateSessionDir(ctx.sessionsRoot, sessionId);
   const result = await readLastTurn(sessionDir, sessionId, cwd);
   const text = JSON.stringify(
     {
@@ -600,21 +799,63 @@ async function toolSessionLastReply(args: Record<string, unknown>, ctx: ToolCont
   return { ok: true, isError: false, outcome: 'executed', text, groupKey: sanitizeGroupKey(cwd), targetCwd: cwd };
 }
 
+/** sessionTurnRange：按显式 seq 闭区间回取（与 sessionLastReply 分列两个工具——
+ * 「取最新轮」和「取指定区间」各自只有一个行为，模型看名字就知道该调哪个，
+ * 不必靠"传不传 seq 参数"来切换语义）。 */
+async function toolSessionTurnRange(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
+  const sessionId = reqString(args, 'sessionId');
+  const cwd = reqString(args, 'cwd');
+  const sessionDirArg = reqString(args, 'sessionDir');
+  if (sessionId === undefined || cwd === undefined) {
+    return invalidOutcome('sessionTurnRange 需要必传参数 sessionId 与 cwd（均 string）');
+  }
+  const seqFromRaw = args['seqFrom'];
+  const seqToRaw = args['seqTo'];
+  const fromOk = typeof seqFromRaw === 'number' && Number.isInteger(seqFromRaw) && seqFromRaw >= 0;
+  const toOk = typeof seqToRaw === 'number' && Number.isInteger(seqToRaw) && seqToRaw >= 0;
+  if (!fromOk || !toOk) {
+    return invalidOutcome('sessionTurnRange 需要必传参数 seqFrom 与 seqTo（均非负整数，闭区间）');
+  }
+  const seqFrom = seqFromRaw as number;
+  const seqTo = seqToRaw as number;
+  if (seqTo < seqFrom) {
+    return invalidOutcome('sessionTurnRange 的 seqTo 必须大于等于 seqFrom');
+  }
+  const sessionDir = sessionDirArg ?? locateSessionDir(ctx.sessionsRoot, sessionId);
+  const range = await readTurnRange(sessionDir, sessionId, cwd, seqFrom, seqTo);
+  const text = JSON.stringify(
+    {
+      sessionId,
+      sessionDir,
+      cwd: range.cwd,
+      lastSeq: range.lastSeq,
+      lastTurn: { seqFrom: range.seqFrom, seqTo: range.seqTo },
+      lastTurnEnd: range.turnEnd,
+      targeted: { seqFrom: range.seqFrom, seqTo: range.seqTo },
+      bodies: { count: range.bodies.length, items: range.bodies },
+    },
+    null,
+    2,
+  );
+  return { ok: true, isError: false, outcome: 'executed', text, groupKey: sanitizeGroupKey(cwd), targetCwd: cwd };
+}
 /** sessionWatch（--once 巡检形态）：readState 一次（不进长挂循环，D8）。
+ * 默认不在 tools/list 暴露（流水线用不到；需要时设 SWARMOPS_MCP_EXTRA_TOOLS=sessionWatch）。
  * S1 反哺：可选 seqFrom/seqTo（闭区间）触发轮次正文回查（readBodies），
  * 结果 JSON 追加 bodies 字段；不传时输出与旧版逐字段一致（D7 只增不改名）。
- * 正文回查属调度者核验职能（D9），看守证词流仍以六态+边界为准（watch.ts 文件头注）。 */
+ * 正文回查属调度者核验职能（D9），看守证词流仍以七态+边界为准（watch.ts 文件头注）。 */
 async function toolSessionWatch(
   args: Record<string, unknown>,
   ctx: ToolContext,
 ): Promise<ToolOutcome> {
-  void ctx; // watch 为纯本地日志读取，无 RPC；ctx 预留给未来扩展（保持七工具签名统一）
-  const sessionDir = reqString(args, 'sessionDir');
+  const sessionDirArg = reqString(args, 'sessionDir');
   const sessionId = reqString(args, 'sessionId');
   const cwd = reqString(args, 'cwd');
-  if (sessionDir === undefined || sessionId === undefined || cwd === undefined) {
-    return invalidOutcome('sessionWatch 需要 sessionDir/sessionId/cwd 三个必传 string 参数');
+  if (sessionId === undefined || cwd === undefined) {
+    return invalidOutcome('sessionWatch 需要必传参数 sessionId 与 cwd（均 string）');
   }
+  // 对称化：sessionDir 可省略，走与 sessionLastReply 同一条自动定位（原先必传，调用方得先绕一圈去取目录）
+  const sessionDir = sessionDirArg ?? locateSessionDir(ctx.sessionsRoot, sessionId);
   const afterSeqRaw = args['afterSeq'];
   let afterSeq = -1;
   if (afterSeqRaw !== undefined) {
@@ -690,22 +931,177 @@ function invalidOutcome(message: string): ToolOutcome {
   };
 }
 
-/** sessionCreate：workspaceId 必传（护栏①动态传参），确认门包装 */
-async function toolSessionCreate(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
-  const workspaceId = reqString(args, 'workspaceId');
-  if (workspaceId === undefined) {
-    return invalidOutcome('sessionCreate 需要必传参数 workspaceId（string，workspace UUID）；server 不内置任何项目');
+/** 分发异常的统一安全出口：异常正文不回传、不入审计，只记录固定脱敏说明。 */
+async function dispatchErrorOutcome(
+  toolName: string,
+  args: Record<string, unknown>,
+  ctx: ToolContext,
+): Promise<ToolOutcome> {
+  const safeMessage = 'MCP 工具执行失败；异常详情已脱敏。';
+  let targetCwd: string | null = null;
+  let groupKey = 'global';
+
+  if (toolName === 'sessionCreate' || toolName === 'sessionOpen') {
+    // 建窗类：workspaceId 已内部化，审计分组键按调用方 cwd（与 workspace 一对一）
+    const cwd = reqString(args, 'cwd');
+    if (cwd !== undefined) groupKey = sanitizeGroupKey(cwd);
+  } else if (toolName === 'sessionLastReply' || toolName === 'sessionWatch') {
+    targetCwd = reqString(args, 'cwd') ?? null;
+    if (targetCwd !== null) groupKey = sanitizeGroupKey(targetCwd);
+  } else if (WRITE_TOOLS.has(toolName)) {
+    const sessionId = reqString(args, 'sessionId');
+    if (sessionId !== undefined) {
+      // 会话级写工具不信任额外 cwd 参数；尽力从目标会话取得审计分组。
+      targetCwd = sessionCwd(await tryLookupSession(ctx, sessionId));
+      if (targetCwd !== null) groupKey = sanitizeGroupKey(targetCwd);
+    }
   }
+
+  return {
+    ok: false,
+    isError: true,
+    outcome: 'error',
+    text: JSON.stringify({ error: safeMessage }, null, 2),
+    groupKey,
+    targetCwd,
+    errorMessage: safeMessage,
+  };
+}
+
+/** sessionCreate：cwd 必传（护栏①工作区动态定位），workspaceId 由 server 按 cwd 解析，确认门包装 */
+async function toolSessionCreate(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
+  const cwd = reqString(args, 'cwd');
+  if (cwd === undefined) {
+    return invalidOutcome('sessionCreate 需要必传参数 cwd（string，调用方工作区路径；workspaceId 由 server 按 cwd 解析）');
+  }
+  const resolved = await resolveWorkspaceForCwd(ctx, cwd);
+  if (resolved === null) return workspaceResolveError(cwd, ctx);
+  const workspaceId = resolved.workspaceId;
   return await guardedWrite(
     {
       toolName: 'sessionCreate',
       args,
       sessionId: null,
       rpcMethod: 'session/create',
-      wouldExecute: { method: 'session/create', args: { workspaceId } },
+      wouldExecute: {
+        method: 'session/create',
+        args: { workspaceId },
+        workspaceResolution: { cwd, workspaceId, source: resolved.source },
+      },
       workspaceGroup: sanitizeGroupKey(workspaceId),
-      exec: () => ctx.sessions.sessionCreate(workspaceId),
+      exec: async () => {
+        const value = await ctx.sessions.sessionCreate(workspaceId);
+        // 建窗成功 → 落缓存（桥接触发的也写：源头是 GUI 排序表 × session/list 实测数据，不是猜）
+        rememberWorkspace(ctx.harnessHome, cwd, workspaceId);
+        return value;
+      },
       formatResult: (value) => ({ executed: true, sessionId: typeof value === 'string' ? value : value }),
+    },
+    ctx,
+  );
+}
+
+/** sessionOpen：把「开窗 → 核窗 → 改名 → 设模型 → 设权限」压成一次调用。
+ *
+ * 动因（用户主张：流程里连着做、且每步都在等上一步结果的调用就该封装成一次，
+ * 别让模型分 5 次调、记 5 个中间值、每步后再自己判断"过没过"）：这五步本质是同一件事
+ * ——把一扇新窗配置到可用状态。
+ *
+ * 三条边界（不可越）：
+ * ① 确认门保留：本工具自身遵守 dry_run/confirm，内部步骤不再各弹一次门（否则封装没有意义）；
+ * ② 不下判定：只回报各步事实（含 permission 回读值），"这批能不能开跑"归调度者（D9）；
+ * ③ 不假装原子：某步失败即停并**如实列出已完成步骤**，已建的窗不静默回收——
+ *    回滚会抹掉"已经发生过的事实"，比部分成功更坏。
+ * ④ 工作区定位：workspaceId 不来自调用方——server 按 cwd 解析（缓存 → GUI 桥接），
+ *    解析失败直接报错（带修复指引），不带病进确认门。
+ * ⑤ 权限固定：preset 不从调用方收取，一律 DEFAULT_PERMISSION_PRESET（DSH 完全控制）——
+ *    workspace-write 本机实测瘫 pwsh 通道（D36），且权限属环境相关决策，
+ *    不该由每次调用方临场决定；确需其他权限由用户点名后走 sessionSetPermission 零件。
+ */
+async function toolSessionOpen(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
+  const cwd = reqString(args, 'cwd');
+  const title = reqString(args, 'title');
+  const provider = reqString(args, 'provider');
+  const model = reqString(args, 'model');
+  const reasoningEffort = reqString(args, 'reasoningEffort');
+  if (cwd === undefined) {
+    return invalidOutcome('sessionOpen 需要必传参数 cwd（string，调用方工作区路径；workspaceId 由 server 按 cwd 解析）');
+  }
+  if (
+    title === undefined ||
+    provider === undefined ||
+    model === undefined ||
+    reasoningEffort === undefined
+  ) {
+    return invalidOutcome(
+      'sessionOpen 需要必传参数 title/provider/model/reasoningEffort（均 string）；窗口权限固定为完全控制，不接受传入',
+    );
+  }
+  const resolved = await resolveWorkspaceForCwd(ctx, cwd);
+  if (resolved === null) return workspaceResolveError(cwd, ctx);
+  const workspaceId = resolved.workspaceId;
+  return await guardedWrite(
+    {
+      toolName: 'sessionOpen',
+      args,
+      sessionId: null,
+      rpcMethod: 'session/create（+ rename / selectModel / commands:execute）',
+      wouldExecute: {
+        steps: [
+          { method: 'session/create', args: { workspaceId } },
+          { method: 'session/rename', args: { title } },
+          { method: 'session/selectModel', args: { provider, model, reasoningEffort } },
+          { method: 'commands/execute', args: { line: `/permission ${DEFAULT_PERMISSION_PRESET}` } },
+        ],
+        note: '按序执行；任一步失败即停并回报已完成步骤（不自动回收已建的窗）',
+        workspaceResolution: { cwd, workspaceId, source: resolved.source },
+      },
+      workspaceGroup: sanitizeGroupKey(workspaceId),
+      exec: async () => {
+        const state: { completed: string[]; failedAt: string | null; failure: string | null } = {
+          completed: [],
+          failedAt: null,
+          failure: null,
+        };
+        const sessionId = await ctx.sessions.sessionCreate(workspaceId);
+        state.completed.push('create');
+        // 建窗成功 → 落缓存（解析来源是缓存或 GUI 实测桥接，均非猜测）
+        rememberWorkspace(ctx.harnessHome, cwd, workspaceId);
+        const runStep = async (name: string, fn: () => Promise<unknown>): Promise<void> => {
+          if (state.failedAt !== null) return;
+          try {
+            await fn();
+            state.completed.push(name);
+          } catch (err: unknown) {
+            state.failedAt = name;
+            // 只留错误消息，不回传上游异常正文（与全局脱敏口径一致）
+            state.failure = err instanceof Error ? err.message : String(err);
+          }
+        };
+        await runStep('rename', () => ctx.sessions.sessionRename(sessionId, title));
+        await runStep('selectModel', () =>
+          ctx.sessions.sessionSelectModel(sessionId, provider, model, reasoningEffort),
+        );
+        await runStep('setPermission', () => ctx.sessions.sessionSetPermission(sessionId, DEFAULT_PERMISSION_PRESET));
+        // 一次回读把「核窗」那一查给全：cwd 与权限现值（best-effort，取不到就是 null）
+        const info = await tryLookupSession(ctx, sessionId);
+        const values = info?.projections?.values;
+        const permission = values?.permissions?.currentValue;
+        return {
+          sessionId,
+          completedSteps: state.completed,
+          failedStep: state.failedAt,
+          failure: state.failure,
+          cwd: sessionCwd(info),
+          title: typeof values?.title === 'string' ? values.title : null,
+          permission: typeof permission === 'string' ? permission : null,
+          requested: { cwd, title, provider, model, reasoningEffort },
+        };
+      },
+      formatResult: (value) => {
+        const v = value as Record<string, unknown>;
+        return { executed: true, allStepsCompleted: v['failedStep'] === null, ...v };
+      },
     },
     ctx,
   );
@@ -779,7 +1175,17 @@ async function toolSessionSetPermission(args: Record<string, unknown>, ctx: Tool
   );
 }
 
-/** sessionPrompt：sessionId/content 必传（mode 枚举校验），确认门包装 */
+/** 定位日志目录（best-effort）：失败返回 null——"顺手带出目录"这类辅助信息不该拖垮主操作 */
+function safeLocateSessionDir(root: string, sessionId: string): string | null {
+  try {
+    return locateSessionDir(root, sessionId);
+  } catch {
+    return null;
+  }
+}
+
+/** sessionPrompt：sessionId/content 必传（mode 枚举校验），确认门包装。
+ * 返回里带上 sessionDir（合并优化）：投递完就把日志目录一并交出，调度者不必为"取目录"再调一次 sessionLastReply。 */
 async function toolSessionPrompt(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
   const sessionId = reqString(args, 'sessionId');
   const content = reqString(args, 'content');
@@ -807,14 +1213,152 @@ async function toolSessionPrompt(args: Record<string, unknown>, ctx: ToolContext
         },
       },
       exec: () => ctx.sessions.sessionPrompt(sessionId, content, effectiveMode),
-      formatResult: (value) => ({ executed: true, mode: effectiveMode, value: value ?? null }),
+      formatResult: (value) => ({
+        executed: true,
+        mode: effectiveMode,
+        value: value ?? null,
+        sessionDir: safeLocateSessionDir(ctx.sessionsRoot, sessionId),
+      }),
     },
     ctx,
   );
 }
 
-/** sessionList：只读直通 */
-async function toolSessionList(ctx: ToolContext): Promise<ToolOutcome> {
+/**
+ * sessionAnswerQuestion（D40）：程序化应答挂起的 ask_user_question 卡片。
+ * 链路：remoteEvents 挂起缓存（waterfall 帧实时缓存）→ $events/result 回传
+ * → harness 兑现 tool/result（callId 匹配）→ worker turn 恢复。
+ * 防呆：answers.id 须命中挂起快照的 question id；selected 须是该问题 options 的 label 原文。
+ * 纪律铁律：调用前主对话必须已在主窗口向用户问过并拿到选择（严禁未问即投、严禁替用户选）。
+ */
+async function toolSessionAnswerQuestion(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
+  const sessionId = reqString(args, 'sessionId');
+  if (sessionId === undefined) {
+    return invalidOutcome('sessionAnswerQuestion 需要必传参数 sessionId（string）');
+  }
+  const rawAnswers = args['answers'];
+  if (!Array.isArray(rawAnswers) || rawAnswers.length === 0) {
+    return invalidOutcome('sessionAnswerQuestion 需要必传参数 answers（非空数组，每项 {id, selected[]}）');
+  }
+  const answers: QuestionAnswer[] = [];
+  for (const item of rawAnswers) {
+    if (typeof item !== 'object' || item === null) {
+      return invalidOutcome('answers 每项必须是对象 {id: string, selected: string[]}');
+    }
+    const record = item as Record<string, unknown>;
+    const id = record['id'];
+    const selected = record['selected'];
+    if (typeof id !== 'string' || id === '') {
+      return invalidOutcome('answers 每项的 id 必须是非空字符串（挂起快照 questions[].id）');
+    }
+    if (!Array.isArray(selected) || selected.length === 0 || selected.some((s) => typeof s !== 'string' || s === '')) {
+      return invalidOutcome(`answers[${id}].selected 必须是非空字符串数组（选项 label 原文）`);
+    }
+    answers.push({ id, selected: selected as string[] });
+  }
+
+  const pending = ctx.remoteEvents.getPending(sessionId);
+  if (pending === undefined) {
+    const others = ctx.remoteEvents.listPending().map((p) => p.agentId);
+    return {
+      ok: false,
+      isError: true,
+      outcome: 'error',
+      text: JSON.stringify(
+        {
+          error: `会话 ${sessionId} 没有挂起中的 ask_user_question 请求`,
+          pendingAgentIds: others,
+          hint: '事件流未连接/已答复/非问答类挂起；watcher 检出 WAITING_INPUT 后调用本工具',
+        },
+        null,
+        2,
+      ),
+      groupKey: 'global',
+      targetCwd: null,
+      errorMessage: `no pending question for ${sessionId}`,
+    };
+  }
+
+  // 防呆：id/label 与挂起快照逐字对账（label 漂移=UI 改版或问答结构变化，必须显性失败）
+  const questions = pending.questions as Array<Record<string, unknown>>;
+  const problems: string[] = [];
+  for (const answer of answers) {
+    const question = questions.find((item) => item['id'] === answer.id);
+    if (question === undefined) {
+      problems.push(
+        `问题 id "${answer.id}" 不在挂起快照中（快照 ids: ${questions.map((item) => String(item['id'])).join(', ')}）`,
+      );
+      continue;
+    }
+    const options = Array.isArray(question['options'])
+      ? (question['options'] as Array<Record<string, unknown>>)
+      : [];
+    const labels = options.map((option) => String(option['label']));
+    for (const selectedLabel of answer.selected) {
+      if (!labels.includes(selectedLabel)) {
+        problems.push(`问题 "${answer.id}" 的选中项 "${selectedLabel}" 不是选项 label 原文（可选: ${labels.join(' | ')}）`);
+      }
+    }
+  }
+  if (problems.length > 0) {
+    return invalidOutcome(`answers 与挂起快照不匹配：${problems.join('；')}`);
+  }
+
+  try {
+    await ctx.remoteEvents.answer(sessionId, answers);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      isError: true,
+      outcome: 'error',
+      text: JSON.stringify({ error: `回传答案失败：${message}` }, null, 2),
+      groupKey: 'global',
+      targetCwd: null,
+      errorMessage: message,
+    };
+  }
+  return {
+    ok: true,
+    isError: false,
+    outcome: 'executed',
+    text: JSON.stringify(
+      {
+        answered: true,
+        sessionId,
+        eventId: pending.eventId,
+        answers,
+        receivedAt: pending.receivedAt,
+        note: 'harness 将兑现 tool/result 并唤醒挂起的 worker turn；用 sessionWatch/sessionLastReply 跟踪后续',
+      },
+      null,
+      2,
+    ),
+    groupKey: 'global',
+    targetCwd: null,
+  };
+}
+
+/** sessionList：只读直通；可选过滤（D7 只增——一个过滤都不传时，返回与旧版逐字段一致）。
+ * 动因：全量返回实测 895 条 / 700KB+，弱模型上下文会被打爆，好模型也白烧；
+ * 而调度者绝大多数时候只关心「本项目 + 运行中」的那几扇窗。 */
+async function toolSessionList(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
+  const cwdFilter = reqString(args, 'cwd');
+  const idFilter = reqString(args, 'sessionId');
+  const runningRaw = args['running'];
+  const limitRaw = args['limit'];
+  if (runningRaw !== undefined && typeof runningRaw !== 'boolean') {
+    return invalidOutcome('sessionList 的 running 必须为 boolean（true=只回运行中的会话）');
+  }
+  let limit: number | undefined;
+  if (limitRaw !== undefined) {
+    if (typeof limitRaw !== 'number' || !Number.isInteger(limitRaw) || limitRaw < 1) {
+      return invalidOutcome('sessionList 的 limit 必须为大于 0 的整数');
+    }
+    limit = limitRaw;
+  }
+  // cwd 比较沿用 D5 samePath 同款 Windows 口径：去尾部分隔符 + 统一反斜杠 + 大小写不敏感
+  const normCwd = (value: string): string => value.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
   const sessions = await ctx.sessions.sessionList();
   const brief = sessions.map((session) => {
     const values = session.projections?.values;
@@ -834,13 +1378,34 @@ async function toolSessionList(ctx: ToolContext): Promise<ToolOutcome> {
       updatedAt: session.updatedAt ?? null,
     };
   });
+  let kept = brief;
+  if (cwdFilter !== undefined) {
+    kept = kept.filter((s) => typeof s.cwd === 'string' && normCwd(s.cwd) === normCwd(cwdFilter));
+  }
+  if (idFilter !== undefined) kept = kept.filter((s) => s.sessionId === idFilter);
+  if (runningRaw !== undefined) kept = kept.filter((s) => s.running === runningRaw);
+  if (limit !== undefined) kept = kept.slice(0, limit);
   return {
     ok: true,
     isError: false,
     outcome: 'executed',
-    text: JSON.stringify({ count: brief.length, sessions: brief }, null, 2),
+    text: JSON.stringify(
+      {
+        count: kept.length,
+        total: brief.length,
+        filtered: {
+          cwd: cwdFilter ?? null,
+          sessionId: idFilter ?? null,
+          running: typeof runningRaw === 'boolean' ? runningRaw : null,
+          limit: limit ?? null,
+        },
+        sessions: kept,
+      },
+      null,
+      2,
+    ),
     groupKey: 'global',
-    targetCwd: null,
+    targetCwd: cwdFilter ?? null,
   };
 }
 
@@ -858,25 +1423,40 @@ async function handleToolCall(
   const args = (request.params.arguments ?? {}) as Record<string, unknown>;
 
   let outcome: ToolOutcome;
-  if (toolName === 'sessionList') {
-    outcome = await toolSessionList(ctx);
-  } else if (toolName === 'sessionLastReply') {
-    outcome = await toolSessionLastReply(args, ctx);
-  } else if (toolName === 'sessionWatch') {
-    outcome = await toolSessionWatch(args, ctx);
-  } else if (toolName === 'sessionCreate') {
-    outcome = await toolSessionCreate(args, ctx);
-  } else if (toolName === 'sessionSelectModel') {
-    outcome = await toolSessionSelectModel(args, ctx);
-  } else if (toolName === 'sessionRename') {
-    outcome = await toolSessionRename(args, ctx);
-  } else if (toolName === 'sessionSetPermission') {
-    outcome = await toolSessionSetPermission(args, ctx);
-  } else if (toolName === 'sessionPrompt') {
-    outcome = await toolSessionPrompt(args, ctx);
-  } else {
-    const message = `未知工具：${toolName}（当前注册：${TOOLS.map((t) => t.name).join(', ')}）`;
-    outcome = { ok: false, isError: true, outcome: 'error', text: JSON.stringify({ error: message }, null, 2), groupKey: 'global', targetCwd: null, errorMessage: message };
+  try {
+    if (!EXPOSED_TOOL_NAMES.has(toolName)) {
+      // 未启用的工具（如默认关闭的 sessionWatch）：客户端本不该看见它，硬调一律拒
+      const message = `工具未启用：${toolName}（当前启用：${EXPOSED_TOOLS.map((t) => t.name).join(', ')}；如需启用请设环境变量 SWARMOPS_MCP_EXTRA_TOOLS）`;
+      outcome = { ok: false, isError: true, outcome: 'rejected', text: JSON.stringify({ error: message }, null, 2), groupKey: 'global', targetCwd: null, errorMessage: message };
+    } else if (toolName === 'sessionList') {
+      outcome = await toolSessionList(args, ctx);
+    } else if (toolName === 'sessionLastReply') {
+      outcome = await toolSessionLastReply(args, ctx);
+    } else if (toolName === 'sessionWatch') {
+      outcome = await toolSessionWatch(args, ctx);
+    } else if (toolName === 'sessionCreate') {
+      outcome = await toolSessionCreate(args, ctx);
+    } else if (toolName === 'sessionOpen') {
+      outcome = await toolSessionOpen(args, ctx);
+    } else if (toolName === 'sessionTurnRange') {
+      outcome = await toolSessionTurnRange(args, ctx);
+    } else if (toolName === 'sessionSelectModel') {
+      outcome = await toolSessionSelectModel(args, ctx);
+    } else if (toolName === 'sessionRename') {
+      outcome = await toolSessionRename(args, ctx);
+    } else if (toolName === 'sessionSetPermission') {
+      outcome = await toolSessionSetPermission(args, ctx);
+    } else if (toolName === 'sessionPrompt') {
+      outcome = await toolSessionPrompt(args, ctx);
+    } else if (toolName === 'sessionAnswerQuestion') {
+      outcome = await toolSessionAnswerQuestion(args, ctx);
+    } else {
+      const message = `未知工具：${toolName}（当前启用：${EXPOSED_TOOLS.map((t) => t.name).join(', ')}）`;
+      outcome = { ok: false, isError: true, outcome: 'error', text: JSON.stringify({ error: message }, null, 2), groupKey: 'global', targetCwd: null, errorMessage: message };
+    }
+  } catch {
+    // 适配器/文件系统/RPC 异常均由统一出口接住；不把上游异常正文带到工具结果或审计。
+    outcome = await dispatchErrorOutcome(toolName, args, ctx);
   }
 
   const durationMs = performance.now() - started;
@@ -910,20 +1490,40 @@ export async function main(): Promise<void> {
   const sessions = new DshSessions(rpc);
   const audit = new AuditLogger(resolveAuditRoot());
   const sessionsRoot = resolveSessionsRoot();
+  // D40：remote 事件流常驻客户端（remote.mux + $events）。连接失败仅告警不阻塞 server 启动
+  // （DSH 未启动时退避重连；工具调用时缓存未命中会显性报错）。
+  const remoteEvents = new DshRemoteEvents(rpc, auth);
+  if (process.env['SWARMOPS_DISABLE_REMOTE_EVENTS'] !== '1') remoteEvents.start();
 
   const server = new Server(
     { name: 'swarmops', version: SERVER_VERSION },
     { capabilities: { tools: {} } },
   );
-  const ctx: ToolContext = { sessions, server, sessionsRoot };
+  const ctx: ToolContext = {
+    sessions,
+    server,
+    sessionsRoot,
+    harnessHome: resolveHarnessHome(),
+    profileDir: resolveProfileDir(),
+    remoteEvents,
+  };
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...TOOLS] }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...EXPOSED_TOOLS] }));
   server.setRequestHandler(CallToolRequestSchema, async (request) =>
     handleToolCall(request, ctx, audit),
   );
 
   const transport = new StdioServerTransport();
   transport.onclose = () => process.exit(0);
+  // MCP SDK 的 StdioServerTransport 不监听 stdin EOF（stdio.js 实锤：onclose 仅由显式 close() 触发），
+  // 历史 child 靠"事件循环清空自然退出"——remoteEvents 的常驻连接/重连循环会打破该路径。
+  // 故显式接管：stdin EOF（客户端断开）= 停事件流 → 给在途请求收尾窗口 → 强制退出。
+  const onStdinEof = () => {
+    remoteEvents.stop();
+    setTimeout(() => process.exit(0), 150).unref();
+  };
+  process.stdin.on('end', onStdinEof);
+  process.stdin.on('close', onStdinEof);
   await server.connect(transport);
 }
 

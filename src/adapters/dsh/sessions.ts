@@ -161,7 +161,7 @@ export class DshSessions {
    */
   async readPermission(sessionId: string): Promise<string | undefined> {
     const sessions = await this.sessionList();
-    const hit = sessions.find((s) => s.sessionId === sessionId);
+    const hit = sessions.find((s) => sessionIdsEqual(s.sessionId, sessionId));
     if (hit === undefined) return undefined;
     const current = projectionValues(hit)?.permissions?.currentValue;
     return typeof current === 'string' ? current : undefined;
@@ -231,6 +231,11 @@ export class DshSessions {
 }
 
 /** ============ 内部收窄与匹配辅助（strict 模式，unknown 逐层收窄，无 any） ============ */
+
+/** 会话 ID 严格匹配：仅接受完整相等或裸 UUID 与单个 session- 前缀的等价形态。 */
+function sessionIdsEqual(listed: string, asked: string): boolean {
+  return listed === asked || listed === `session-${asked}` || `session-${listed}` === asked;
+}
 
 /** session/list 响应 value 收窄出 items 数组（原型：(value or {}).get('items') or []） */
 function extractItems(value: unknown): unknown[] {

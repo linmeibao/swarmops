@@ -2,6 +2,22 @@
   "name": "swarmops",
   "version": "0.1.5",
   "description": "Operations & governance for your agent sessions — schedule, watch, verify, gatekeep multi-session agent pipelines.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/linmeibao/swarmops.git"
+  },
+  "homepage": "https://github.com/linmeibao/swarmops#readme",
+  "bugs": {
+    "url": "https://github.com/linmeibao/swarmops/issues"
+  },
+  "files": [
+    "dist/",
+    "docs/",
+    "templates/",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
   "type": "module",
   "bin": {
     "swarmops": "./dist/cli.js"
