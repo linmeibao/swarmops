@@ -12,7 +12,7 @@ description: DSH + SwarmOps MCP 多会话批次总调度。用户要求批次派
 ## 硬约束（违反任何一条 = 本批作废）
 
 1. **默认串行**：一次只开一扇窗；收口前不开第二个会话。**例外**：用户明示授权并行时（明确要求多个批次"同时 / 并发 / 一起"跑），按下方「并行模式」节执行——并行是流水线的一等模式，不是偏离标准。授权口径存疑（只说"跑几个场景"未说同时）→ 按串行，或先问清。与 AGENTS.md 三.9 同口径（实证先例：2026-10-19 B3+B4、B5+B6、三场景 B12/B13/B14 并发）。
-2. 写类工具：先 `dry_run: true` 看摘要，再 `confirm: true`；返回里没有 `executed: true` = **没执行**。
+2. 写类工具：先 `dry_run: true` 看摘要，再 `confirm: true`；返回里没有 `executed: true` = **没执行**。**例外（F02，2026-10-19 QA-M1 修复）**：`sessionAnswerQuestion` 没有 `dry_run` / `confirm` 门，也不返回 `executed`——用户选择已在主窗口取得（授权门：严禁未问即投、严禁替用户选）后**直接调用**；成功判据 = 返回 `answered: true`（附 `eventId`），再以 watcher 后续证据确认 worker 被唤醒；**禁因未见 `executed: true` 重复回投**（`eventId` 一次性，重复回投属二次消耗/报错）。
 3. 投递**之前**必须写下 `afterSeq = <数字>`；冻结后整轮不改。
 4. `workspaceId` **不传**：建窗只传 `cwd`（调用方所在工作区路径），UUID 由 server 按 cwd 本地解析（缓存 → GUI 排序表桥接）；解析失败 server 会显式报错并带修复指引——**停下报告**，不自己猜 UUID、不从 `sessionList`/标题/最近会话推测。
 5. 一窗只派**一个** watcher；不 sleep、不轮询、不自己读日志。
@@ -47,7 +47,7 @@ description: DSH + SwarmOps MCP 多会话批次总调度。用户要求批次派
 | # | 动作 | 调用 | 过关证据 |
 |---|---|---|---|
 | 1 | 建任务面板 | `todo_write`，条目照第 2–6 步列 | 面板列出本批条目 |
-| 2 | 开窗到可用 | 按下方模板调 `sessionOpen`，先 `dry_run: true` 看摘要，再同参数改 `confirm: true` | `allStepsCompleted: true`，且返回里有 `sessionId` / `cwd` / `permission` |
+| 2 | 开窗到可用 | 按下方模板调 `sessionOpen`，先 `dry_run: true` 看摘要，再同参数改 `confirm: true` | `allStepsCompleted: true`，且 `sessionId` / `cwd` / `permission` / `modelSelection.next` 四值与本次请求一致（核验口径见第 2 步模板节）；缺值或冲突 = 未验证，停下报告，不投任务 |
 | 3 | 冻游标 | 写下 `afterSeq` 的数字：新空窗 = `-1`，续轮 = 上轮 `lastSeq` | 手里有这个数字 |
 | 4 | 投递 | `sessionPrompt({sessionId: "<id>", content: "<任务单>", mode: "queue", confirm: true})` | `executed: true`，且返回里有 `sessionDir` |
 | 5 | 派看守 | 用 **subagent** 起**一个**子代理，`prompt` 里给 `sessionId` / `cwd` / `sessionDir` / 冻结值，并要求它按 `session-log-watch-dsh` 执行 | 拿到 subagent id |
@@ -59,9 +59,9 @@ description: DSH + SwarmOps MCP 多会话批次总调度。用户要求批次派
 sessionOpen({
   cwd: "<调用方所在工作区路径>",
   title: "<项目>-<批次>-<主题>",
-  provider: "<照抄主会话 lastUsed.provider>",
-  model: "<照抄主会话 lastUsed.model>",
-  reasoningEffort: "<照抄主会话 lastUsed.reasoningEffort>",
+  provider: "<用户点名值，或主会话（=本会话）lastUsed.provider>",
+  model: "<用户点名值，或主会话（=本会话）lastUsed.model>",
+  reasoningEffort: "<用户点名值，或主会话（=本会话）lastUsed.reasoningEffort>",
   dry_run: true
 })
 ```
@@ -69,9 +69,11 @@ sessionOpen({
 预演看过摘要后，把 `dry_run: true` 换成 `confirm: true`、其余参数不动，再调一次。
 
 - `cwd` = 本会话所在工作区路径（`sessionList` 每条自带 cwd，可自查确认）；`workspaceId` 不传（server 解析）。
-- 三个模型字段从主会话 `modelSelection.lastUsed` **原样照抄**；用户点名时用用户点的。
+- 三个模型字段：**主会话 = 当前会话（你自己）**。取值路径按序：① 用户/任务已点名配置（QA 批次、复现场境）→ 直接用点名值；② 未能点名 → 从 `sessionList` 找本会话条目，取其 `modelSelection.lastUsed` 原样照抄；③ 无法确认哪条是本会话（列表无 self 标识、多条近似、`lastUsed` 为 null）→ **视为关键值拿不到，停下报告**。**严禁从 `sessionList` 首条或任何非本人会话取配置**（2026-10-19 QA-R3-P1 实证：总舵主误用列表首条——恰是 QA 观察者会话的 `modelreply/step-5-preview/max`——开出四窗并连踩四轮阻塞；列表首条是"最近更新的会话"，不是"主会话"）。
 - 权限**不传**：`sessionOpen` 无 `preset` 参数，server 固定把新窗设为完全控制（`danger-full-access`；2026-10-18 实测 `workspace-write` 在本机触发沙箱 `grantWrite` 失败、pwsh 全瘫）。确需其他权限只有用户点名，事后用零件 `sessionSetPermission` 改。
 - 若返回 `allStepsCompleted: false`，看 `failedStep` 停在哪，**停下报告**，不要重开一扇窗掩盖。
+- **开窗过关 = 值一致，不是字段存在（F01，2026-10-19 QA-M1 修复）**：`allStepsCompleted: true` 且字段齐，只证明四步调用未抛错。投任务前逐项核对：`sessionId` 非空；`cwd` = 本会话 cwd；`permission` = `danger-full-access`；`modelSelection.next` 的 `provider` / `model` / `reasoningEffort` = 本次请求值（主会话 `modelSelection.lastUsed` 照抄值或用户点名值）。**缺值或冲突 → 记未验证、停下报告、不投任务**；不重开窗掩盖，不无限重发设置命令。
+- **实际路由以 `lastUsed` 核（F01）**：请求值与 `modelSelection.next` 都只是配置/意图，不是执行事实；运行开始后（该窗有 `lastUsed` 投影时）用 `sessionList` 回核其 `modelSelection.lastUsed` = 预期 provider / model / effort，对不上 → 停下报告。
 
 **第 4 步特例**：若投的是交接 skill 的冷启动提示词（末句"先什么都不要操作，等我发话"），worker 会停住待命，这是正常的——**在同一个会话**再投一次任务单，两轮同属本批。
 
@@ -81,12 +83,14 @@ sessionOpen({
 你只执行本批「<批次编号-主题>」，不是总调度；不得自行调度下一批、创建其他执行会话、派 watcher 或创建 goal。
 
 目标：<单一目标>
-允许改动：<文件或目录白名单>
-验证方式：<必须执行的命令或检查>
+允许改动：<文件或目录白名单——每个文件路径必须写全（相对项目根，如 tmp/drill-sX/xxx.txt），禁写裸文件名；裸名会按 worker 的 cwd 解析，2026-10-19 QA-R3-P2 实证：任务单写"summary.txt"被 worker 按 cwd 写进仓库根，目标文件零改动而自报"已写入">
+验证方式：<必须执行的命令或检查——含"落笔前解析目标路径，与同批日志文件所在目录核对，不一致先停下确认">
 验收标准：<可判定的通过条件>
 决策询问方式（铁律）：需要用户决策时，**禁止调用 ask_user_question 弹卡片**——必须在你的回复正文里写明问题与选项，然后结束本轮停下待命；决策由主对话在主窗口向用户询问后，以新一轮消息回投给你。弹卡片会把用户拖到你的会话窗口手动点选，是放错位置的交互（2026-10-19 B5 实战教训，用户明令禁止）。
 补充（D40，2026-10-19）：若复现场景或用户点名需要 worker 弹卡片，主对话已有程序化闭环通道——`sessionAnswerQuestion`（经 remote.mux 事件流取挂起 eventId，POST `$events/result` 回传，harness 兑现 tool/result 唤醒 worker turn）。**调用前仍须在主窗口问过用户并拿到选择——严禁未问即投、严禁替用户选。**
-交接要求：收尾时用 session-handoff skill 的标准档，命名格式 `handoff-<YYYY-MM-DD>-<项目>-<批次>-<主题>.md`（例：handoff-2026-10-19-SwarmOps-B3-五分钟脚本链路.md），写入 <项目>\.agents\session\，注明 SwarmOps sessionId、cwd、本批改动、验证结果、未完事项；不得覆盖旧档。
+补充（2026-10-20 QA-R1-P2 实证）：确需 worker 弹卡片时，任务单**必须指派卡片 question id**（句式："问题 id 必须为 `<调度方指派值>`"，建议 `<批次缩写>-choice`），选项 label 以任务单为准——worker 卡片 id 没有任何回读通道可获取（relay 行不含 id、sessionTurnRange/LastReply 只回正文不含 tool/call 参数、调度禁读日志），不指派 = 回投断链、批次卡死等人工（实证：S2/S3 两窗因此干等约 15 分钟）。回投时用调度方指派 id，勿依赖日志回读。
+交接要求：收尾时用 session-handoff skill 的标准档，命名格式 `handoff-<YYYY-MM-DD>-<项目>-<批次>-<主题>.md`（例：handoff-2026-10-19-SwarmOps-B3-五分钟脚本链路.md），写入 <项目>\.agents\session\，注明 SwarmOps sessionId、cwd、本批改动、验证结果、未完事项；不得覆盖旧档。**该交接档写入属授权范围，不受上方"允许改动"白名单限制**（2026-10-20 QA-R1-P3 实证：白名单与交接要求并排曾令 worker 行为分裂——同模板下 S1 拒写、S2/S3/S4 径直写）。
+日期口径（2026-10-20 QA-R2-P2 实证）：交接档命名与文件内当前日期一律以系统时钟实取为准（PowerShell `Get-Date -Format 'yyyy-MM-dd'`），禁止凭模型记忆/推断填写——gpt-6-luna 曾四 worker 集体幻觉 2026-11-18（真实日期 2026-10-19），且 Get-Date 已返回正确日期后仍写错；日期幻觉会沿"worker 交接档/开工文件→总舵主回投消息"全链路传播，写入前必须实际执行时钟命令取日期。
 遇以下情况先停并在回复里写清，不要自行决定：<业务口径 / 权限 / 未授权操作>
 ```
 
@@ -115,12 +119,13 @@ sessionOpen({
 1. **轮次对齐**：`lastTurn.seqFrom` > 冻结值；定向时 `lastTurnEnd.seq` = watcher 报的 `turn_end_seq`
 2. **终态**：`completed` 过；`aborted` / `error` 原样回报用户，不自动恢复
 3. **交接落地**：本轮有新交接档（路径、批次、来源 sessionId、验证、未完事项齐备）
-4. **独立文件验收（2026-10-19 增补）**：文件类产物（run-log / summary / 交接档等）至少抽 1 项由主对话直接 `read` 磁盘核验，内容与 worker 自报一致；不纯采信 worker 自报——watcher 回取的正文段可作参照，但不替代独立核验
+4. **独立文件验收（2026-10-19 增补；2026-10-19 QA-R3-P2 强化为三项核验）**：文件类产物（run-log / summary / 交接档等）至少抽 1 项由主对话直接 `read` 磁盘核验，三项缺一不可：**① 路径 = 任务单指定路径**——禁被 worker 自报路径带偏（R3-P2 实证：S3 worker 把产物写进仓库根，自报"已回读确认"连同路径一起错，总舵主读了错文件放行）；**② 本轮动作证据**——mtime 新于本批开工时间或有本轮写入工具结果，禁把旧批次残留当本批产物（R2 实证：n.txt 内容碰巧一致掩盖零落盘）；**③ 内容与 worker 自报一致**。watcher 回取的正文段可作参照，但不替代独立核验。
 
 ## 防呆（弱模型实测补丁，2026-10-19 gpt-6-luna/medium 实证；单独成节，带证据，可删可回退）
 
 - **回投/投递不等 watcher 名额**：`sessionAnswerQuestion` / `sessionPrompt` 是主对话自有 MCP 动作，与后台 watcher 并发水位无关；用户答案在手时立即回投，worker 在干等。任何"等名额/等空出后再续跑"的推迟都是错误归因（实证：总舵主 seq211/222/303，用户选 M 后 S2 续跑被无谓推迟）。
 - **汇报前回读证据**：终态汇报引用的事实（写了什么文件、用户选了什么、文件内容）必须回读日志/磁盘核对后再写，不得凭记忆转述（实证：总舵主 seq362 把用户已选 B 执行的事实转述成"C 不写文件"，并基于幻觉弹询问卡片）。
+- **写已存在文件先 read；遇 FS_NOT_OBSERVED 必重试；禁把"未落盘"说成"已写入"（2026-10-20 QA-R2-P1 实证）**：DSH 内置 write 工具对已存在文件有"未读先写"保护（报错 `file has not been read — read the file, then retry`，code=FS_NOT_OBSERVED）——写任何已存在文件前必须先 `read`；遇此报错必须 read 后重试写入，严禁以"内容已相同"为由跳过落盘（实证：QA 二轮 S2 worker 写 n.txt 被拒，read 到第一轮残留的同内容文件后判定"无需写"，本批实际零落盘，而内容碰巧一致掩盖了动作缺失）；总舵主汇报"已写入"前必须有本次写入成功的工具结果或文件 mtime 为证，worker 自报"未写入/文件已存在"时不得转述为"已写入"（实证：总舵主 seq340 把 S2 未落盘转述成"确认写入 n.txt"）。
 - **无新信息不发言**：watcher 未回报、无新事件时，主对话保持静默待命，不得刷"仍在等待"式状态轮次（实证：seq169/236/250/269 连续四轮空转，耗尽 goal 预算、打扰用户）。
 
 ## 补充：中途失败的零件操作（正常流程用不到）
