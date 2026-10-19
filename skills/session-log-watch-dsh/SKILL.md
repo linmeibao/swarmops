@@ -33,7 +33,7 @@ description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次�
    ```
 
    `--relay-slice` / `--relay-total` / `--idle-stall` 一律**不要传**（用默认值）。
-2. **等作业结束**：调 `job_output({job_id: <上一步的 job id>, wait: true, timeout_ms: 600000})`（单次最多阻塞 10 分钟）。**`wait:true` 有超时上限——超时返回"运行中"是正常机制，不是作业结束**：直接以**同参数再调**，循环到作业真正结束。对**同一作业**重复 wait 不算"反复查"（禁的是查多个作业、重启看守、自建监控）。等待期间除 `job_output` 外不做其他工具调用、不多余输出。读**完整输出**后进入下一步。
+2. **等作业结束**：调 `job_output({job_id: <上一步的 job id>, wait: true, timeout_ms: 600000})`（单次最多阻塞 10 分钟）。**`wait:true` 有超时上限——超时返回"运行中"是正常机制，不是作业结束**：直接以**同参数再调**，循环到作业真正结束。对**同一作业**重复 wait 不算"反复查"（禁的是查多个作业、重启看守、自建监控）。等待期间除 `job_output` 外不做其他工具调用、不多余输出。**长期无进展必须中期回报（2026-10-20 QA-R5 实证：总舵主被唤醒后悬挂，relay 9 棒 40 分钟全程 `WAITING_START`+`agent/inbox/spliced` 零信号，watcher 连续 4 次 wait 静默无声，主窗口 40 分钟不知情）**：累计等待每超过 10 分钟、或作业输出自上次等待以来没有新增 `RELAY_*` 行时，先向主窗口发一条「守候中」回报（job id / 已守时长 / 当前最后一条有效行原文），再继续同参数 wait——**不得无声静默等总墙钟**。读**完整输出**后进入下一步。
 3. **分类**：在输出里找 `RELAY_*` 行，按下表定性。
 4. **只有终态**才拉正文：`sessionTurnRange({sessionId, cwd, seqFrom: <冻结值 + 1>, seqTo: <turn_end_seq>})`（D34 起定向回取是 `sessionTurnRange` 的语义；`sessionLastReply` 只取最后一轮、不吃 seq 参数）。"冻结值" = 你给 `--after-seq` 的那个数字。
 5. **按模板回报**。
@@ -62,6 +62,7 @@ description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次�
 | `watching: …` / `MONITOR_READY …` / `RESULT: …` | 看守子进程合同行（CLI 逐字透传：上岗声明 / 就绪 / 状态快照；src/cli.ts relay 段将子进程 stdout 原样写出） | — | 记录用，**不停**，继续等 `RELAY_*` 行；`RESULT:` 内容只作参照，分类以 `RELAY_*` 行为准 |
 | `RELAY_HOP_META` / `RELAY_HANDOFF` | 中途状态 | — | 忽略，继续等 |
 | `RELAY_WAITING_INPUT` | 中间态：子会话停下来等外部输入（弹卡片/等审批，D37/D39） | 0（作业随即结束） | **立即 send_message 回报**（见「中间态回报」节），按模板做最终回报（未终态·中间态交接），本次看守完成 |
+| `RELAY_STALLED` | 中间态：**停滞收敛**——目标窗既非终态也非挂起等人，且无未闭环 tool/call（无合法静默理由），事件停滞超 `--stall`（默认 180s）即报。覆盖"唤醒后悬挂"等一切枚举外形态（2026-10-20 QA-R5 实证：总舵主被注入后不再生成，relay 9 棒 40 分钟零信号；本行对 harness 新事件类型天然免疫） | 0（作业随即结束） | **立即 send_message 回报**主窗口，按模板做最终回报（未终态·停滞），本次看守完成；后续由总调度决策（再唤醒/重派/记录），不自行重启 |
 | `RELAY_UNKNOWN_STATE` | 中间态：未知状态串（D38 防御路径，典型如版本混跑） | — | 原样回报一次，继续等终态（relay 不会因此断链） |
 | `RELAY_END` `reason=turn_end_completed` | **终态** completed | 0 | 拉正文 |
 | `RELAY_STOP` `reason=turn_end_aborted` | **终态** aborted | 0 | 拉正文 |
@@ -80,7 +81,7 @@ description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次�
 看守回报
 - 目标：sessionId=<uuid>  cwd=<路径>  sessionDir=<路径>
 - 冻结游标：afterSeq=<数字>
-- relay 结果行：<原样逐字贴 RELAY_END / RELAY_STOP / RELAY_WAITING_INPUT 那一行>
+- relay 结果行：<原样逐字贴 RELAY_END / RELAY_STOP / RELAY_WAITING_INPUT / RELAY_STALLED 那一行>
 - 退出码：<0 / 1 / 3>
 - 终态 turn_end_seq：<终态填数字；非终态写"无（非终态）">
 - 终态：<completed / aborted / error / 未终态（写明原因）>
