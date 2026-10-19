@@ -59,6 +59,7 @@ description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次�
 | 看到这行 | 是什么 | 退出码 | 动作 |
 |---|---|---|---|
 | `RELAY_BEGIN` | 看守开始 | — | 核对 `after_seq` = 冻结值 |
+| `watching: …` / `MONITOR_READY …` / `RESULT: …` | 看守子进程合同行（CLI 逐字透传：上岗声明 / 就绪 / 状态快照；src/cli.ts relay 段将子进程 stdout 原样写出） | — | 记录用，**不停**，继续等 `RELAY_*` 行；`RESULT:` 内容只作参照，分类以 `RELAY_*` 行为准 |
 | `RELAY_HOP_META` / `RELAY_HANDOFF` | 中途状态 | — | 忽略，继续等 |
 | `RELAY_WAITING_INPUT` | 中间态：子会话停下来等外部输入（弹卡片/等审批，D37/D39） | 0（作业随即结束） | **立即 send_message 回报**（见「中间态回报」节），按模板做最终回报（未终态·中间态交接），本次看守完成 |
 | `RELAY_UNKNOWN_STATE` | 中间态：未知状态串（D38 防御路径，典型如版本混跑） | — | 原样回报一次，继续等终态（relay 不会因此断链） |
@@ -79,7 +80,7 @@ description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次�
 看守回报
 - 目标：sessionId=<uuid>  cwd=<路径>  sessionDir=<路径>
 - 冻结游标：afterSeq=<数字>
-- relay 结果行：<原样逐字贴 RELAY_END / RELAY_STOP 那一行>
+- relay 结果行：<原样逐字贴 RELAY_END / RELAY_STOP / RELAY_WAITING_INPUT 那一行>
 - 退出码：<0 / 1 / 3>
 - 终态 turn_end_seq：<终态填数字；非终态写"无（非终态）">
 - 终态：<completed / aborted / error / 未终态（写明原因）>
