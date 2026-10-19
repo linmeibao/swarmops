@@ -315,7 +315,7 @@ function verifyGuideRootWrite(rootAgentsFile: string, guideText: string): void {
  * cmdInit：建 .agents/ 骨架 + 填充模板（3.5b）。
  * 模板来源：包内 templates/*.tmpl（3.5a 交付：PLAN.md.tmpl/AGENT_GUIDE.md.tmpl/HANDOFF.md.tmpl），
  * 复制进 .agents/ 并填充 {{PROJECT_NAME}} 等占位符；templates 缺失时 PLAN.md 退回内置模板。
- * 幂等合同不变：任何已有文件一律不覆盖（flag:'wx' 双保险）。
+ * 幂等：按目标逐项补缺，任何已有文件一律不覆盖；根指引选项每次独立兑现。
  * 3.5c：--guide-to-root 时 AGENT_GUIDE 内容额外写入项目根 AGENTS.md（幂等三态，见 writeGuideToRoot）。
  */
 async function cmdInit(args: string[]): Promise<number> {
@@ -336,18 +336,12 @@ async function cmdInit(args: string[]): Promise<number> {
   const agentsDir = join(targetDir, '.agents');
   const planFile = join(agentsDir, 'PLAN.md');
 
-  if (existsSync(planFile)) {
-    console.log(`已存在 ${planFile}——init 幂等，不覆盖任何已有文件。`);
-    console.log(`骨架根目录：${agentsDir}`);
-    return 0;
-  }
-
   // 目录骨架（recursive 幂等）
   for (const dir of [agentsDir, join(agentsDir, 'session'), join(agentsDir, 'plans'), join(agentsDir, 'sessions'), join(agentsDir, 'audit')]) {
     mkdirSync(dir, { recursive: true });
   }
   // 空目录占位（sessions/ 暂无内容）
-  writeTextFile(join(agentsDir, 'sessions', '.gitkeep'), '');
+  writeNewFile(join(agentsDir, 'sessions', '.gitkeep'), '');
   // 目录说明
   writeNewFile(join(agentsDir, 'README.md'), AGENTS_README);
 

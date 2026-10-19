@@ -43,7 +43,6 @@ test('CLI init：假模板填充 + 未知占位符保留 + 幂等 + 无模板回
   const planBefore = readFileSync(join(agents, 'PLAN.md'), 'utf8');
   const second = await spawnCli(['init', projA], env);
   assert.equal(second.code, 0);
-  assert.ok(second.stdout.includes('不覆盖'), '幂等提示应出现');
   assert.equal(readFileSync(join(agents, 'PLAN.md'), 'utf8'), planBefore);
 
   // 无模板目录回退：内置 PLAN 模板生效且提示缺模板
@@ -55,6 +54,52 @@ test('CLI init：假模板填充 + 未知占位符保留 + 幂等 + 无模板回
   assert.ok(planB.includes('多会话流水线计划'), '内置模板应生成 PLAN.md');
   assert.equal(existsSync(join(projB, '.agents', 'AGENT_GUIDE.md')), false, '无模板时不应产生额外模板文件');
   assert.equal(existsSync(join(projB, '.agents', 'AGENTS.md')), false, '回退路径不产 AGENTS.md（内置模板无该件）');
+});
+
+test('CLI init 幂等重入：补缺不覆盖、guide-to-root 独立兑现', async () => {
+  const scratch = makeScratch('cli-init-reentry');
+  const env = { ...process.env, SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR };
+
+  // 首次 init；完整二次 init 应保持已生成内容不变。
+  const complete = join(scratch, 'complete');
+  const first = await spawnCli(['init', complete], env);
+  assert.equal(first.code, 0, `首次 init 失败：${first.stderr}`);
+  const planPath = join(complete, '.agents', 'PLAN.md');
+  const planBefore = readFileSync(planPath, 'utf8');
+  const second = await spawnCli(['init', complete], env);
+  assert.equal(second.code, 0, `二次 init 失败：${second.stderr}`);
+  assert.equal(readFileSync(planPath, 'utf8'), planBefore, '完整二次 init 不应改写已有 PLAN');
+  assert.equal(readFileSync(join(complete, '.agents', 'sessions', '.gitkeep'), 'utf8'), '');
+
+  // 路径被占：README 路径被目录阻塞，按补缺语义跳过该件（existsSync 命中即跳过，不失败），其余一次到位；移除阻塞后重入补齐 README 且不覆盖 PLAN。
+  const partial = join(scratch, 'partial');
+  mkdirSync(join(partial, '.agents', 'README.md'), { recursive: true });
+  const partialPlan = join(partial, '.agents', 'PLAN.md');
+  writeFileSync(partialPlan, 'user-owned PLAN sentinel\n', 'utf8');
+  const blocked = await spawnCli(['init', partial], env);
+  assert.equal(blocked.code, 0, 'README 路径被占时应跳过该件而非失败（补缺语义）');
+  const partialPlanBefore = readFileSync(partialPlan, 'utf8');
+  rmSync(join(partial, '.agents', 'README.md'), { recursive: true, force: true });
+  const resumed = await spawnCli(['init', partial], env);
+  assert.equal(resumed.code, 0, `部分失败重入失败：${resumed.stderr}`);
+  assert.equal(readFileSync(partialPlan, 'utf8'), partialPlanBefore, '重入不得覆盖已存在 PLAN');
+  assert.equal(existsSync(join(partial, '.agents', 'HANDOFF.md')), true, '重入应补齐缺失模板');
+  assert.equal(existsSync(join(partial, '.agents', 'sessions', '.gitkeep')), true, '已有 gitkeep 不应导致重入失败');
+
+  // 默认 init 后再启用 guide：用户根 AGENTS 内容保留，根指引追加一次且再次运行幂等。
+  const guided = join(scratch, 'guided');
+  mkdirSync(guided, { recursive: true });
+  writeFileSync(join(guided, 'AGENTS.md'), '# User content\n', 'utf8');
+  const initial = await spawnCli(['init', guided], env);
+  assert.equal(initial.code, 0, `首次 guided init 失败：${initial.stderr}`);
+  const guideRun = await spawnCli(['init', guided, '--guide-to-root'], env);
+  assert.equal(guideRun.code, 0, `补根指引失败：${guideRun.stderr}`);
+  const rootGuide = readFileSync(join(guided, 'AGENTS.md'), 'utf8');
+  assert.ok(rootGuide.startsWith('# User content\n'), '不得覆盖用户根 AGENTS 内容');
+  assert.equal((rootGuide.match(/## SwarmOps Agent Guide/g) ?? []).length, 1, '应追加一个根指引节');
+  const guideAgain = await spawnCli(['init', guided, '--guide-to-root'], env);
+  assert.equal(guideAgain.code, 0, `guide 幂等重跑失败：${guideAgain.stderr}`);
+  assert.equal(readFileSync(join(guided, 'AGENTS.md'), 'utf8'), rootGuide, '同名根指引节应跳过不重复写');
 });
 
 test('CLI status：--cwd 过滤（mock DSH web；默认 cwd 零命中提示）', async () => {
@@ -483,8 +528,7 @@ test('CLI init --guide-to-root：三态幂等（无根创建/有追加/同名节
   assert.ok(sectionIdx > textB.indexOf('# 项目既有根'), '态 2 追加节应在既有内容之后');
 
   // 态 3：首次 init 但根文件已含同名节 → 跳过不重复写（幂等）
-  // （注：对已 init 过的项目二次 init 会命中 .agents/PLAN.md 全局幂等早退，不进 guide-to-root 逻辑；
-  //   同名节跳过语义用「根文件预置同名节 + 首次 init」验证）
+  // （注：C05 起二次 init 不再全局早退，逐项补缺；同名节跳过语义用「根文件预置同名节 + 首次 init」验证）
   const projC = join(scratch, 'proj-skip');
   mkdirSync(projC, { recursive: true });
   const rootC = join(projC, 'AGENTS.md');
@@ -495,12 +539,11 @@ test('CLI init --guide-to-root：三态幂等（无根创建/有追加/同名节
   assert.ok(runC.stdout.includes('跳过'), '态 3 应提示跳过');
   assert.equal(readFileSync(rootC, 'utf8'), presetC, '态 3 根文件不得被改动（不重复写）');
 
-  // 附加：已 init 过的项目再跑 --guide-to-root → 命中全局幂等早退，根文件不变
+  // 附加：已 init 过的项目再跑 --guide-to-root → C05 起不全局早退，逐项补缺 + 根指引同名节跳过，根文件不变
   const before = readFileSync(rootA, 'utf8');
   const rerun = await spawnCli(['init', projA, '--guide-to-root'], env);
   assert.equal(rerun.code, 0);
-  assert.ok(rerun.stdout.includes('不覆盖'), '已初始化项目二次 init 走全局幂等早退');
-  assert.equal(readFileSync(rootA, 'utf8'), before, '全局幂等早退路径下根文件不变');
+  assert.equal(readFileSync(rootA, 'utf8'), before, '重复 guide-to-root 不得改动根文件（同名节跳过）');
 
   // 默认行为不变：不带 --guide-to-root 时不触碰根文件（D7 参数只增不改名）
   const projD = join(scratch, 'proj-default');
