@@ -58,7 +58,7 @@ swarmops status --cwd <your-project>                 # sessions in this workspac
 swarmops watch --once --session-dir <dir> --session-id <uuid> --cwd <your-project>
 ```
 
-Then open a session in that project and say `Start the pipeline.` — the lifecycle above runs itself (methodology: `docs/PLAYBOOK.md`).
+Before using the workflow, manually install the current three skills as described under [Skill distribution](#skill-distribution), then open a session in that project and follow `skills/batch-dispatch-dsh/SKILL.md`. `swarmops init` does not install skills; `docs/PLAYBOOK.md` is supporting methodology, not a replacement for the skill contracts.
 
 ## How a batch is run
 
@@ -104,6 +104,12 @@ npm link
 ```
 
 `npm link` puts `swarmops` on your PATH. Once the package is published, `npm install -g swarmops` will replace this step.
+
+### Skill distribution
+
+The current workflow contract is the repository's three-skill set: `skills/batch-dispatch-dsh`, `skills/session-log-watch-dsh`, and `skills/session-handoff`. The repository `skills/` tree is the source of truth; copy these three directories manually to your user-level `~/.agents/skills/` directory (Windows: `%USERPROFILE%\\.agents\\skills\\`). Keep the user copy on the same repository version/commit as the source. After copying, compare each `SKILL.md` SHA-256 (PowerShell: `Get-FileHash <file> -Algorithm SHA256`; macOS/Linux: `shasum -a 256 <file>`); matching hashes prove the files match at check time.
+
+Limitations: `skills/` is not included by this package's `package.json` `files` allowlist, so npm/source package installation does not deliver the skills automatically. A `skill install` subcommand and DSH plugin distribution via `dsh.bundle` are backlog items, not implemented. Do not assume `swarmops init` installs them. For a cold project, deploy/read the three skills first; the generated `.agents/` skeleton and root `AGENTS.md` guide do not replace them.
 
 Build and test scripts:
 

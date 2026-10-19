@@ -53,7 +53,7 @@ swarmops status --cwd <你的项目>                 # 看该工作区的会话
 swarmops watch --once --session-dir <目录> --session-id <uuid> --cwd <你的项目>
 ```
 
-然后在这个项目里新开一个会话，对它说 `启动流水线。`——上面的生命周期就会自己跑起来（方法论见 `docs/PLAYBOOK.md`）。
+开始工作前，先按下文[技能分发](#技能分发)手工部署当前三件套，再在项目中开会话并遵循 `skills/batch-dispatch-dsh/SKILL.md`。`swarmops init` 不会安装技能；`docs/PLAYBOOK.md` 是辅助方法论，不替代技能规程合同。
 
 ## 一批怎么跑
 
@@ -99,6 +99,12 @@ npm link
 ```
 
 `npm link` 之后全局可用 `swarmops` 命令。发布到 npm 后，这一步可替换为 `npm install -g swarmops`。
+
+### 技能分发
+
+当前工作流规程以仓库中的技能三件套为准：`skills/batch-dispatch-dsh`、`skills/session-log-watch-dsh`、`skills/session-handoff`。仓库 `skills/` 是唯一源本；请手工将这三个目录复制到用户级 `~/.agents/skills/`（Windows：`%USERPROFILE%\\.agents\\skills\\`）。用户级副本应与源本属于同一仓库版本/提交。复制后逐个比较 `SKILL.md` 的 SHA-256（PowerShell：`Get-FileHash <文件> -Algorithm SHA256`；macOS/Linux：`shasum -a 256 <文件>`）；哈希相同证明核对时文件一致。
+
+限制：`package.json` 的 `files` 白名单不包含 `skills/`，所以 npm/源码包安装不会自动带上技能。`skill install` 子命令与通过 `dsh.bundle` 的 DSH 插件分发均为挂账项，尚未实现。不要假设 `swarmops init` 会安装技能。冷项目接入应先部署并阅读三件套；生成的 `.agents/` 骨架和根 `AGENTS.md` 指引不能替代它们。
 
 构建与测试脚本：
 
