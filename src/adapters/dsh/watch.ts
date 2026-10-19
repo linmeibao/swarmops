@@ -5,6 +5,7 @@
  * 本文件逐函数对照移植，函数后注释标注 Python 对应行号。职责：
  * 1. 解析 <DSH_HOME>\harness\sessions\--<cwd化名>--\session-<id>\session.v4.jsonl.zstd（v3 兼容可选保留）；
  * 2. 七态判定：TURN_END completed/aborted、RUNNING、WAITING_START、WAITING_INPUT（D37 挂起等外部输入）、IDLE_STALL(240s)、READ_ERROR；
+ *    附加收敛底盘（2026-10-20 QA-R5 实证修复）：STALLED——非终态、非挂起等人（WAITING_INPUT）且无任何未闭环 tool/call（= 无合法静默理由）时，事件停滞超 --stall（默认 180s）即收敛。不依赖事件类型枚举，对 harness 新增事件类型天然免疫；语义七态降级为诊断信息。
  * 3. 游标协议：after_seq 冻结/沿用（同轮接力不前移）、last_seq、cursor_kind='seq'|'ordinal'；
  * 4. 竞态处理：fingerprint 前后比对 + 最多一次有界重读（EN04 实测执行窗高频写日志会撞读取竞态）；
  * 5. 输出合同：`watching: …` → `MONITOR_READY {…JSON…}` → `RESULT: waited=…s …`，与 Python 逐字对齐。
@@ -103,6 +104,9 @@ export interface WatchState {
   lastTime: unknown;
   status: WatchStatus;
   boundary: WatchBoundaryMeta | null;
+  /** afterSeq 之后是否存在任何工具的未闭环 tool/call（2026-10-20 QA-R5 停滞底盘：
+   *  有 = 有合法静默理由（长命令执行中/挂起等人），停滞收敛对其豁免；无 = 集合外停滞按 --stall 收敛） */
+  anyPendingCall: boolean;
 }
 
 /** watchSession 参数（对齐 Python argparse L251-258 + main 校验后的最终形态） */
@@ -121,6 +125,9 @@ export interface WatchArgs {
   interval: number;
   /** 无新事件判定阈值秒（3.5b：默认 240；0=关闭；否则须 ∈(0,870] 且 < deadline） */
   idleStall: number;
+  /** 通用停滞收敛阈值秒（2026-10-20 QA-R5 实证修复：非终态非挂起等人且无未闭环 tool/call 时，
+   *  事件停滞超该值即收敛为 STALLED；默认 180；0=关闭。不认事件类型——对 harness 新事件天然免疫） */
+  stall: number;
   /** 单次巡检形态（立时返回当前状态） */
   once: boolean;
   /** 正文回查闭区间起点（S1 反哺；undefined=不启用；仅 --once 形态合法，watchSession 不消费） */
@@ -436,7 +443,10 @@ export async function readLastTurn(
   let lastTurnEnd: LastTurnEnd | null = null;
   for (let i = 1; i < events.length; i++) {
     const seq = cursors[i - 1];
-    if (events[i]['type'] === 'turn/start') seqFrom = seq;
+    if (events[i]['type'] === 'turn/start') {
+      seqFrom = seq;
+      lastTurnEnd = null;
+    }
     if (events[i]['type'] === 'turn/end' && seqFrom !== null && seq >= seqFrom) {
       const data = typeof events[i]['data'] === 'object' && events[i]['data'] !== null ? (events[i]['data'] as RawEvent) : undefined;
       const reason = data?.['reason'] ?? null;
@@ -800,6 +810,37 @@ function hasPendingWaitCall(events: readonly RawEvent[], afterSeq: number): bool
 }
 
 /**
+ * 检测 afterSeq 之后是否存在"任何工具的未闭环 tool/call"（2026-10-20 QA-R5 停滞底盘）：
+ * 与 hasPendingWaitCall 的区别是不设白名单——任何未闭环 tool/call 都意味着"有合法静默理由"
+ * （白名单外长命令执行中，B4 实证 5 分钟零事件；或等待类工具挂起等人）。停滞收敛对这类形态豁免；
+ * 封闭集合之外的停滞（含 harness 未来新增事件类型，如 agent/inbox/spliced 注入后不再生成）
+ * 没有豁免理由，按 --stall 收敛——不枚举事件类型是该出口对新类型天然免疫的原因。
+ */
+function hasAnyPendingCall(events: readonly RawEvent[], afterSeq: number): boolean {
+  const { cursors } = eventCursors(events);
+  const pending = new Set<string>();
+  for (let i = 1; i < events.length; i++) {
+    const seq = cursors[i - 1];
+    if (seq <= afterSeq) continue;
+    const event = events[i];
+    const data = event['data'];
+    if (typeof data !== 'object' || data === null) continue;
+    const record = data as RawEvent;
+    if (event['type'] === 'tool/call') {
+      const callId = record['callId'];
+      if (typeof callId === 'string' && callId !== '') pending.add(callId);
+    } else if (event['type'] === 'tool/result') {
+      const message = record['message'];
+      const source = typeof message === 'object' && message !== null ? (message as RawEvent)['source'] : undefined;
+      const nested = typeof source === 'object' && source !== null ? (source as RawEvent)['callId'] : undefined;
+      const callId = typeof nested === 'string' ? nested : record['toolCallId'];
+      if (typeof callId === 'string') pending.delete(callId);
+    }
+  }
+  return pending.size > 0;
+}
+
+/**
  * 按 after_seq 之后的最后一个边界事件判定状态（Python L129 注释：同毫秒 start/end
  * 用日志顺序判定，旧轮结束不能误判成新轮结束）。boundary 只存元数据不存正文。
  */
@@ -891,6 +932,7 @@ export async function readState(
       const { target: actual, events } = await readEvents(directory, sessionId, cwd);
       const { kind: cursorKind, cursors } = eventCursors(events);
       const { status, boundary } = classify(events, afterSeq);
+      const anyPendingCall = hasAnyPendingCall(events, afterSeq);
       const version = events[0]['version'];
       if (
         typeof version !== 'number' ||
@@ -914,6 +956,7 @@ export async function readState(
         lastTime: 'time' in last ? last['time'] : 'createdAt' in events[0] ? events[0]['createdAt'] : 0,
         status,
         boundary,
+        anyPendingCall,
       };
     } catch (err: unknown) {
       // Python L179-189：仅文件确实在读取期间变化，才允许一次有界重读
@@ -1023,6 +1066,20 @@ export async function watchSession(args: WatchArgs): Promise<string> {
         // relay 父进程据此输出 RELAY_WAITING_INPUT，看守立即上报主对话（B4 盲区修复）
         return `RESULT: waited=${fmtSeconds(waited)}s ${status} last=${fmtScalar(cached.lastType)} at=${fmtScalar(cached.lastTime)} seq=${cached.lastSeq}`;
       }
+      // 2026-10-20 QA-R5 实证修复：停滞收敛底盘（不依赖事件类型枚举）。
+      // 能走到这里的状态必然不是 TURN_END（上方优先返回）、也不是 WAITING_INPUT
+      // （挂起等人，有 ask_user_question 未闭环 tool/call 撑着，合法长等）。此时若事件
+      // 停滞超 --stall 且无任何未闭环 tool/call（没有合法静默理由——不是长命令执行中、
+      // 不是挂起等人），即判 STALLED 收敛。R5 实证：总舵主被唤醒后注入 agent/inbox/spliced
+      // 却不再生成，语义分类只看得见 WAITING_START，9 棒 40 分钟零信号；本出口对 harness
+      // 未来新增的任何事件类型天然免疫——不认识没关系，只要它之后日志不再动且无 call 撑着，就报。
+      if (args.stall && !cached.anyPendingCall) {
+        const lastTime = cached.lastTime;
+        const stallIdle = lastTime ? Date.now() / 1000 - Number(lastTime) / 1000 : 0;
+        if (stallIdle > args.stall) {
+          return `RESULT: waited=${fmtSeconds(waited)}s STALLED state=${status} last=${fmtScalar(cached.lastType)} at=${fmtScalar(lastTime)} seq=${cached.lastSeq}`;
+        }
+      }
       if (args.once) {
         // Python L233-234：--once 立时巡检出口
         return `RESULT: waited=${fmtSeconds(waited)}s ${status} last=${fmtScalar(cached.lastType)} at=${fmtScalar(cached.lastTime)} seq=${cached.lastSeq}`;
@@ -1083,6 +1140,8 @@ export function parseWatchArgs(argv: readonly string[]): ParsedWatchArgs {
   let deadline = 280;
   let interval = 20;
   let idleStall = 240;
+  let stall = 180;
+  let stallProvided = false;
   let once = false;
   let relayHop = false;
   let seqFrom: number | undefined;
@@ -1141,6 +1200,13 @@ export function parseWatchArgs(argv: readonly string[]): ParsedWatchArgs {
           if (!Number.isFinite(n)) throw new Error(`argument --idle-stall: invalid float value`);
           idleStall = n;
           idleStallProvided = true;
+          break;
+        }
+        case '--stall': {
+          const n = Number(value());
+          if (!Number.isFinite(n)) throw new Error(`argument --stall: invalid float value`);
+          stall = n;
+          stallProvided = true;
           break;
         }
         case '--once':
@@ -1227,6 +1293,12 @@ export function parseWatchArgs(argv: readonly string[]): ParsedWatchArgs {
     }
   }
   // Python L262-267：after-seq 缺省逻辑（持续监控必须显式冻结）
+  // 2026-10-20 QA-R5：stall 域校验（0=关闭 或 (0,870]；relay 模式同样默认开启——
+  // 与 idle-stall 不同，stall 只对"无未闭环 tool/call"的形态生效，不会误截静默长任务）
+  if (stall < 0 || stall > 870) {
+    return { ok: false, error: 'stall须为0（关闭）或(0,870]' };
+  }
+  // Python L262-267：after-seq 缺省逻辑（持续监控必须显式冻结）
   if (afterSeq === undefined) {
     if (!once) {
       return { ok: false, error: '持续监控必须显式提供发送本轮指令前冻结的 --after-seq' };
@@ -1261,6 +1333,7 @@ export function parseWatchArgs(argv: readonly string[]): ParsedWatchArgs {
       deadline,
       interval,
       idleStall,
+      stall,
       once,
       seqFrom,
       seqTo,

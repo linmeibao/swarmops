@@ -411,6 +411,54 @@ test('sessionOpen：一次调用把窗开到可用；预演不触上游写、真
   void port;
 });
 
+test('sessionOpen 部分失败保留恢复事实但不泄露哨兵异常正文', async () => {
+  const sentinel = 'SENTINEL_SECRET_X91';
+  const steps = [
+    ['/api/session/rename', 'rename'],
+    ['/api/session/selectModel', 'selectModel'],
+    ['/api/commands/execute', 'setPermission'],
+  ];
+  for (const [failedPath, failedStep] of steps) {
+    const scratch = makeScratch(`mcp-open-${failedStep}`);
+    const mock = new MockDshServer();
+    const cwd = join(scratch, 'project');
+    await mock.start(cwd, join(scratch, 'other'));
+    mock.rpcOk = true;
+    const originalHandle = mock.handle.bind(mock);
+    mock.handle = (req, res) => {
+      if (req.method === 'POST' && req.url === failedPath) {
+        mock.requests.push(`${req.method} ${req.url}`);
+        req.resume();
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ type: 'server-response', result: { ok: false, error: { code: 'MOCK_FAILURE', message: sentinel } } }));
+        return;
+      }
+      originalHandle(req, res);
+    };
+    const auditDir = join(scratch, 'audit');
+    const env = { ...process.env, APPDATA: join(scratch, 'appdata'), SWARMOPS_HARNESS_LOG: join(scratch, 'harness.log'), SWARMOPS_AUDIT_DIR: auditDir };
+    mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
+    writeWorkspaceMap(join(env.APPDATA, 'dsh-desktop', 'harness'), { byCwd: { [cwd.toLowerCase()]: 'workspace-test' } });
+    const probe = new McpProbe(env);
+    try {
+      await probe.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'sentinel-test', version: '0' } });
+      probe.notify('notifications/initialized', {});
+      const result = await probe.request('tools/call', { name: 'sessionOpen', arguments: { cwd, title: 'sentinel-test', provider: 'modelreply', model: 'm', reasoningEffort: 'max', confirm: true } });
+      const text = result.result.content[0].text;
+      const payload = JSON.parse(text);
+      assert.equal(payload.failedStep, failedStep);
+      assert.deepEqual(payload.completedSteps, ['create', ...(failedStep === 'rename' ? [] : ['rename']), ...(failedStep === 'setPermission' ? ['selectModel'] : [])]);
+      assert.ok(payload.sessionId, '保留已建 sessionId');
+      assert.ok(!text.includes(sentinel));
+      const auditText = readdirSync(auditDir, { withFileTypes: true }).filter((e) => e.isDirectory()).flatMap((e) => readdirSync(join(auditDir, e.name)).map((n) => readFileSync(join(auditDir, e.name, n), 'utf8'))).join('\n');
+      assert.ok(!auditText.includes(sentinel), '审计不得含哨兵');
+    } finally {
+      await probe.close();
+      await mock.stop();
+    }
+  }
+});
+
 test('workspace 解析三态：缓存命中 / GUI 桥接命中并自动落缓存 / 两路皆空显式报错', async () => {
   const scratch = makeScratch('mcp-workspace-resolve');
   const mock = new MockDshServer();

@@ -229,7 +229,7 @@ export function errorTailEvents() {
  * @param {string[]} args CLI 参数
  * @param {Record<string, string|undefined>} envOverrides 额外环境变量（undefined 的键会被删除）
  * @param {{ timeoutMs?: number }} [options]
- * @returns {{ code: number, stdout: string, stderr: string }}
+ * @returns {{ code: number, stdout: string, stderr: string, signal: string|null, timedOut: boolean }}
  */
 export function spawnCli(args, envOverrides = {}, options = {}) {
   return spawnNode(CLI_JS, args, envOverrides, options);
@@ -237,6 +237,8 @@ export function spawnCli(args, envOverrides = {}, options = {}) {
 
 /**
  * spawn 任意 node 脚本并收集 stdout/stderr 与退出码（子进程结束才返回，无挂起）。
+ * @param {{ timeoutMs?: number }} [options]
+ * @returns {Promise<{ code: number, stdout: string, stderr: string, signal: string|null, timedOut: boolean }>}
  */
 export function spawnNode(scriptPath, args, envOverrides = {}, options = {}) {
   const timeoutMs = options.timeoutMs ?? 30_000;
@@ -249,8 +251,10 @@ export function spawnNode(scriptPath, args, envOverrides = {}, options = {}) {
     const child = spawn(process.execPath, [scriptPath, ...args], { env, cwd: PKG_ROOT });
     let stdout = '';
     let stderr = '';
+    let timedOut = false;
     const timer = setTimeout(() => {
-      child.kill('kill');
+      timedOut = true;
+      child.kill('SIGTERM');
     }, timeoutMs);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
@@ -258,11 +262,11 @@ export function spawnNode(scriptPath, args, envOverrides = {}, options = {}) {
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
-      resolveRun({ code: code ?? -1, stdout, stderr, signal });
+      resolveRun({ code: code ?? -1, stdout, stderr, signal, timedOut });
     });
     child.on('error', (err) => {
       clearTimeout(timer);
-      resolveRun({ code: -1, stdout, stderr: `${stderr}\n${err.message}`, signal: null });
+      resolveRun({ code: -1, stdout, stderr: `${stderr}\n${err.message}`, signal: null, timedOut });
     });
   });
 }

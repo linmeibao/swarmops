@@ -918,6 +918,13 @@ async function toolSessionWatch(
   };
 }
 
+/** 只公开内建/本项目异常类别，避免 Error.name 被上游任意填充后泄露。 */
+function safeErrorType(err: unknown): string {
+  if (!(err instanceof Error)) return '未知异常';
+  const known = new Set(['Error', 'TypeError', 'RangeError', 'DshError', 'DshRpcError']);
+  return known.has(err.name) ? err.name : '上游异常';
+}
+
 /** 参数校验失败的统一出口 */
 function invalidOutcome(message: string): ToolOutcome {
   return {
@@ -1074,8 +1081,9 @@ async function toolSessionOpen(args: Record<string, unknown>, ctx: ToolContext):
             state.completed.push(name);
           } catch (err: unknown) {
             state.failedAt = name;
-            // 只留错误消息，不回传上游异常正文（与全局脱敏口径一致）
-            state.failure = err instanceof Error ? err.message : String(err);
+            // 仅保留恢复所需事实；异常 message/cause 可能含上游凭据或用户数据。
+            const errorType = safeErrorType(err);
+            state.failure = `${name} 步骤未完成（${errorType}；上游详情已脱敏），可保留已建会话并核对状态后重试该步骤。`;
           }
         };
         await runStep('rename', () => ctx.sessions.sessionRename(sessionId, title));
@@ -1307,15 +1315,17 @@ async function toolSessionAnswerQuestion(args: Record<string, unknown>, ctx: Too
   try {
     await ctx.remoteEvents.answer(sessionId, answers);
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
+    const errorType = safeErrorType(err);
+    // 同一摘要同时用于工具结果与审计，避免局部 catch 绕过统一脱敏出口。
+    const safeMessage = `回传答案失败（${errorType}；异常详情已脱敏）。请核对挂起请求状态后重试。`;
     return {
       ok: false,
       isError: true,
       outcome: 'error',
-      text: JSON.stringify({ error: `回传答案失败：${message}` }, null, 2),
+      text: JSON.stringify({ error: safeMessage, sessionId, eventId: pending.eventId }, null, 2),
       groupKey: 'global',
       targetCwd: null,
-      errorMessage: message,
+      errorMessage: safeMessage,
     };
   }
   return {

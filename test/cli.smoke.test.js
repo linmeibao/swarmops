@@ -277,6 +277,49 @@ test('CLI watch --relay：aborted/error/IDLE_STALL/READ_ERROR 均明确停止', 
   assert.ok(missing.stdout.includes('RELAY_STOP {"reason":"read_error"'), 'READ_ERROR 必须明确停止接力');
 });
 
+test('CLI watch --relay：STALLED 停滞收敛（2026-10-20 QA-R5 实证修复）', async () => {
+  // R5 实证形态：轮次中收到 harness 消息注入（agent/inbox/spliced）后 agent 不再生成——
+  // 语义分类只看得见 RUNNING/WAITING_START，9 棒 40 分钟零信号。停滞底盘不认事件类型：
+  // 无未闭环 tool/call（无合法静默理由）+ 停滞超 --stall 即收敛。
+  const scratch = makeScratch('cli-watch-relay-stalled');
+  const uuid = 'dddddddd-5555-4fff-8aaa-00000000000d';
+  const sessionId = `session-${uuid}`;
+  const sessionDir = join(scratch, 'logs', sessionId);
+  mkdirSync(sessionDir, { recursive: true });
+  const oldTime = Date.now() - 200_000; // 末事件在 200 秒前，超过 --stall 180
+  const events = [
+    { type: 'session', version: 4, id: sessionId, createdAt: oldTime, cwd: scratch },
+    { type: 'turn/start', seq: 0, time: oldTime + 1, data: { turn: 1 } },
+    { type: 'agent/inbox/spliced', seq: 1, time: oldTime + 2, data: {} },
+  ];
+  writeFileSync(join(sessionDir, 'session.v4.jsonl'), events.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+  const stalled = await spawnCli([
+    'watch', '--session-dir', sessionDir, '--session-id', sessionId, '--cwd', scratch,
+    '--after-seq', '-1', '--relay', '--relay-slice', '2', '--relay-total', '4', '--stall', '180',
+  ], {}, { timeoutMs: 8_000 });
+  assert.equal(stalled.code, 0, 'STALLED 收敛同 WAITING_INPUT 语义：exit 0 交接主窗口');
+  assert.ok(stalled.stdout.includes('RELAY_STALLED '), '唤醒后悬挂必须输出 RELAY_STALLED，不得干等总墙钟');
+
+  // 豁免：有未闭环 tool/call（白名单外长命令执行中，B4 实证 5 分钟零事件）= 合法静默，停滞底盘不得误报
+  const exemptScratch = makeScratch('cli-watch-relay-stall-exempt');
+  const exemptUuid = 'eeeeeeee-6666-4aaa-8bbb-00000000000e';
+  const exemptSession = `session-${exemptUuid}`;
+  const exemptDir = join(exemptScratch, 'logs', exemptSession);
+  mkdirSync(exemptDir, { recursive: true });
+  const exemptEvents = [
+    { type: 'session', version: 4, id: exemptSession, createdAt: oldTime, cwd: exemptScratch },
+    { type: 'turn/start', seq: 0, time: oldTime + 1, data: { turn: 1 } },
+    { type: 'tool/call', seq: 1, time: oldTime + 2, data: { turn: 1, step: 1, callId: 'c1', name: 'pwsh', arguments: '{}' } },
+  ];
+  writeFileSync(join(exemptDir, 'session.v4.jsonl'), exemptEvents.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+  const exempt = await spawnCli([
+    'watch', '--session-dir', exemptDir, '--session-id', exemptSession, '--cwd', exemptScratch,
+    '--after-seq', '-1', '--once', '--stall', '180',
+  ], {}, { timeoutMs: 8_000 });
+  assert.ok(exempt.stdout.includes('RUNNING'), '未闭环 tool/call 应判 RUNNING');
+  assert.ok(!exempt.stdout.includes('STALLED'), '有合法静默理由（长命令执行中）不得误报 STALLED');
+});
+
 test('CLI register：默认只输出片段零写入；--write --yes 写伪造宿主（备份/无 BOM/中文完好/幂等）', async () => {
   const scratch = makeScratch('cli-register');
   const appData = join(scratch, 'appdata');

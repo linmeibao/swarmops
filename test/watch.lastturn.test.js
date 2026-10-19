@@ -64,6 +64,35 @@ test('readLastTurn：RUNNING 中（末轮无 turn/end）lastTurnEnd=null，正�
   assert.equal(r.bodies[0].text, '进行中的阶段性发言');
 });
 
+for (const previousKind of ['completed', 'error', 'aborted']) {
+  test(`readLastTurn：上一轮 ${previousKind} 后新轮进行中清空旧终态，新终态到达后恢复`, async () => {
+    const scratch = makeScratch(`lastturn-stale-${previousKind}`);
+    const cwd = join(scratch, 'proj');
+    const uuid = `aaaaaaaa-bbbb-4ccc-8ddd-00000000001${previousKind === 'completed' ? '4' : previousKind === 'error' ? '5' : '6'}`;
+    const dir = join(scratch, 'sessions', 'ws', `session-${uuid}`);
+    const events = [
+      { type: 'turn/start', data: {} },
+      { type: 'turn/end', data: { reason: { kind: previousKind } } },
+      { type: 'turn/start', data: {} },
+      { type: 'assistant/message', data: { turn: 2, step: 1, message: { content: [{ type: 'text', text: '新轮进行中' }] } } },
+    ];
+    await writeSyntheticV4Log(dir, { uuid, cwd, events });
+
+    const running = await readLastTurn(dir, `session-${uuid}`, cwd);
+    assert.equal(running.lastTurnEnd, null);
+    assert.equal(running.bodies[0].text, '新轮进行中');
+
+    await writeSyntheticV4Log(dir, {
+      uuid,
+      cwd,
+      events: [...events, { type: 'turn/end', data: { reason: { kind: 'completed', reason: 'new stop' } } }],
+    });
+    const ended = await readLastTurn(dir, `session-${uuid}`, cwd);
+    assert.equal(ended.lastTurnEnd?.kind, 'completed');
+    assert.deepEqual(ended.lastTurnEnd?.reason, { kind: 'completed', reason: 'new stop' });
+  });
+}
+
 test('readLastTurn：无 turn/start 的日志报错（无可回取正文）', async () => {
   const scratch = makeScratch('lastturn-empty');
   const cwd = join(scratch, 'proj');

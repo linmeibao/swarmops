@@ -1090,6 +1090,14 @@ async function cmdWatchRelay(args: WatchArgs): Promise<number> {
       console.log('RELAY_WAITING_INPUT ' + JSON.stringify({ hops: hop, after_seq: frozenAfterSeq, seq: wiSeq !== null ? Number(wiSeq[1]) : null }));
       return 0;
     }
+    // 2026-10-20 QA-R5 实证修复：停滞收敛（唤醒后悬挂等无合法静默理由的形态）→ 输出 RELAY_STALLED 并立即结束作业（exit 0）。
+    // 与 RELAY_WAITING_INPUT 同构：作业结束 watcher 的 job_output 立即返回，主窗口秒级知情，
+    // 不再干等 40 分钟总墙钟零信号（R5 实证：9 棒全程 WAITING_START+agent/inbox/spliced）。
+    if (/^RESULT:.*\bSTALLED\b/m.test(child.stdout) || (meta?.result?.includes('STALLED') ?? false)) {
+      const stSeq = /RESULT:.*STALLED.*?\bseq=(\d+)/m.exec(child.stdout);
+      console.log('RELAY_STALLED ' + JSON.stringify({ hops: hop, after_seq: frozenAfterSeq, seq: stSeq !== null ? Number(stSeq[1]) : null }));
+      return 0;
+    }
     const hasResultLine = /^RESULT:/m.test(child.stdout);
     if (!hopReady || !hasResultLine || !meta) {
       console.log(

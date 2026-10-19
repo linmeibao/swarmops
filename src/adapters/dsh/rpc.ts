@@ -69,6 +69,10 @@ export class DshRpcError extends DshError {
  * call() 返回解包后的 result（RpcResult<T>），由调用方按 ok 分支；
  * callOrThrow() 是便捷封装：ok=false 直接抛 DshRpcError（错误里带应用层 code/message）。
  */
+function safeRpcCode(code: string | undefined): string {
+  return code !== undefined && /^[A-Z0-9_-]{1,64}$/i.test(code) ? code : 'UNKNOWN';
+}
+
 export class DshRpc {
   public readonly requestTimeoutMs: number;
   private readonly auth: DshAuth;
@@ -95,8 +99,9 @@ export class DshRpc {
     if (result.ok) {
       return result.value;
     }
+    // 上游 message/details 可能含凭据或用户数据；只公开 RPC 方法与错误码（受控字段）。
     throw new DshRpcError(
-      `RPC 调用失败：${method} → ${result.error.message ?? '(上游未给出错误信息)'}`,
+      `RPC 调用失败：${method}（错误码：${safeRpcCode(result.error.code)}；上游详情已脱敏）`,
       { method, rpcError: result.error },
     );
   }

@@ -196,6 +196,18 @@ test('parseWatchArgs: idle-stall (0,870] 且 < deadline——870 过 / 871 拒 /
   assert.equal(parseWatchArgs([...base, '--deadline', '900', '--idle-stall', '900']).ok, false, 'idle-stall=deadline 拒');
 });
 
+test('parseWatchArgs: stall 域（2026-10-20 QA-R5 停滞底盘）——0=关闭过 / 870 过 / 871 拒 / -1 拒 / 默认 180', () => {
+  const base = ['--session-dir', 'D', '--session-id', 'session-u1', '--cwd', 'C', '--once'];
+  assert.equal(parseWatchArgs(base).args.stall, 180, '默认 180 秒');
+  assert.equal(parseWatchArgs([...base, '--stall', '0']).ok, true, '0=关闭放行');
+  assert.equal(parseWatchArgs([...base, '--stall', '870']).ok, true, '870 上界放行');
+  assert.equal(parseWatchArgs([...base, '--stall', '871']).ok, false, '超 870 拒绝');
+  assert.equal(parseWatchArgs([...base, '--stall', '-1']).ok, false, '负值拒绝');
+  // relay 模式 stall 不强制关闭（与 idle-stall 相反：stall 有未闭环 call 豁免，不会误截静默长任务）
+  const relayStall = parseWatchArgs([...base.filter((a) => a !== '--once'), '--after-seq', '0', '--relay', '--relay-slice', '2', '--relay-total', '4']);
+  assert.equal(relayStall.ok && relayStall.args.stall, 180, 'relay 模式 stall 保持默认 180');
+});
+
 test('parseWatchArgs: interval 域不变 (0,20]、after-seq/必填语义不变（D7 回归）', () => {
   const base = ['--session-dir', 'D', '--session-id', 'session-u1', '--cwd', 'C', '--once'];
   assert.equal(parseWatchArgs(base).args.interval, 20);
