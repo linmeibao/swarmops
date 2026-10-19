@@ -34,11 +34,13 @@
 - **CLI**：`{{CLI_NAME}}`（init / status / watch）；
 - 看守参数域：普通形态 `--deadline` ∈(0,900] 秒（默认 280），`--idle-stall` 为 0（关闭）或 (0,870] 且须小于 deadline；持续看守走 `--relay`（默认单棒 300 秒 / 总墙钟 2400 秒），与 `--deadline` 互斥（[PLAYBOOK §6]({{PLAYBOOK_PATH}})）。
 
-### 规程指针（新会话按序读）
+### 规程指针（先加载现行入口）
+
+执行时先加载 `skills/` 三件套：`batch-dispatch-dsh`（总调度）、`session-log-watch-dsh`（看守）与 `session-handoff`（交接）。以下 PLAYBOOK 是原理参考，不替代技能可执行合同。
 
 | 读什么 | 路径 | 什么时候读 |
 | --- | --- | --- |
-| 流水线方法论（脑） | [{{PLAYBOOK_PATH}}]({{PLAYBOOK_PATH}}) | 调度者/看守/执行窗首次上岗必读 |
+| 流水线方法论（原理参考） | [{{PLAYBOOK_PATH}}]({{PLAYBOOK_PATH}}) | 需要理解规程原理或查参数事实时参考；执行合同以已加载的技能为准 |
 | 批次计划（唯一批次权威） | [{{PLAN_PATH}}]({{PLAN_PATH}}) | 开工前查本批范围、门与验收判据 |
 | 交接档模板 | [{{HANDOFF_PATH}}]({{HANDOFF_PATH}}) | 每个收口轮落盘交接档时套用 |
 

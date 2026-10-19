@@ -352,8 +352,8 @@ async function cmdInit(args: string[]): Promise<number> {
   writeNewFile(join(agentsDir, 'README.md'), AGENTS_README);
 
   // 模板填充（3.5b）：优先包内 templates/，缺失退回内置 PLAN 模板；
-  // docs/PLAYBOOK.md 随模板落盘 .agents/（PLAYBOOK L5 合同「模板与方法论落入项目 .agents/」；
-  // AGENT_GUIDE 指针表与 {{PLAYBOOK_PATH}} 默认值均指向 .agents/PLAYBOOK.md，缺源不阻塞 init）
+  // docs/PLAYBOOK.md 按源文件原样随模板落盘 .agents/（只作原理参考；执行入口以 skills/ 三件套为主）；
+  // AGENT_GUIDE 的 {{PLAYBOOK_PATH}} 指向该副本，缺源不阻塞 init。
   const templatesDir = resolveTemplatesDir();
   const templates = listTemplates(templatesDir);
   const values = builtinTemplateValues(targetDir, agentsDir);

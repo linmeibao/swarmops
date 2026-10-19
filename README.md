@@ -4,6 +4,10 @@ English | [简体中文](README.zh-CN.md)
 
 > Governance for multi-session agent pipelines on DSH (DeepSeek Harness): a dispatcher, isolated execution sessions, and an independent watcher with separated powers — plus an evidence trail you can replay.
 
+## Current execution entry
+
+The executable contract is the three-skill set in `skills/`: `batch-dispatch-dsh` (dispatcher), `session-log-watch-dsh` (watcher), and `session-handoff` (handoff). `sessionWatch` is not the default main workflow; continuous watching uses `swarmops watch --relay`.
+
 ## What is this?
 
 SwarmOps is the **governance layer** for agent swarms on the DSH platform. Not an orchestration framework that moves work around — it adds what they leave out: an authorization loop, stop-the-line gates, a completion gate, and evidence you can replay.

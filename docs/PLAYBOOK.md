@@ -243,7 +243,7 @@ completed 只说明**轮次结束**。批次验收 = 收口双条件成立 **且
 2. relay 形态：接力由 CLI 内部完成，看守只负责启动后台作业、等它结束、按 `RELAY_*` 行分类；
 3. deadline 形态：RUNNING 时同回复先派接力，不让窗口裸奔；
 4. IDLE_STALL：轻量核实末事件/产物后再接力，不核实不接力也不妄报死；
-5. 每棒回报含：末事件、七态判定、游标区间、是否边界棒；relay 另含 `turn_end_seq`——**收口时用这个 seq 做定向回取**（`sessionLastReply` 带 `seqFrom`/`seqTo`），否则默认形态取到的是"最新轮"，可能与 relay 锁定的那个终态轮分叉。
+5. 每棒回报含：末事件、七态判定、游标区间、是否边界棒；relay 另含 `turn_end_seq`。`sessionLastReply(sessionId, cwd, sessionDir?)` 只回取最新一轮，不接受 `seqFrom`/`seqTo`；若需核验 relay 锁定的指定终态轮，按冻结游标与 `turn_end_seq` 调用 `sessionTurnRange(sessionId, cwd, seqFrom, seqTo, sessionDir?)` 定向回取。
 
 **出处**：relay 形态与参数域 = `src/adapters/dsh/watch.ts` `parseWatchArgs`（3.5b 域实现）+ D27 接力协议；分级参考档与参数解耦 = API 方案 §2.1~2.2（280/600/900 参考方案）；有界接力与边界棒 = 概念 §3.1 看守职责 + 实战看守协议；定向收口 = §2.4 接口张力收口（`readTurnRange`）。
 
