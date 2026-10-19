@@ -102,6 +102,28 @@ test('classify: WAITING_INPUT——turn/start 后等待类工具未闭环 tool/c
   assert.equal(boundary.type, 'turn/start');
 });
 
+test('classify: WAITING_INPUT——mid-term 派守无边界+未闭环卡片（2026-10-20 QA-R1-P1 修复：afterSeq 晚于本轮 turn/start）', () => {
+  // QA-R1-P1 实证形态：分段看守在卡片挂起后补派（afterSeq=卡片 seq），本轮 turn/start
+  // 早于 afterSeq → afterSeq 之后无任何边界事件。修复前 boundary===null 恒判 WAITING_START，
+  // 挂起对检测隐身直到轮末（看守 afterSeq=141/154 双双漏报 S3/S4 挂起的实锤形态）。
+  const events = makeEvents([
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'pwsh', arguments: '{}' } },
+    { type: 'tool/result', data: { turn: 1, step: 1, message: { role: 'tool', source: { kind: 'tool', callId: 'c1' }, toolCallId: 'c1', content: [] } } },
+    { type: 'tool/call', data: { turn: 1, step: 2, callId: 'c2', name: 'ask_user_question', arguments: '{"questions":[]}' } },
+  ]);
+  // seq：turn/start=0、pwsh=1、result=2、卡片=3；afterSeq=2 → 之后只剩卡片 tool/call，无边界
+  const { status, boundary } = classify(events, 2);
+  assert.equal(status, 'WAITING_INPUT');
+  assert.equal(boundary, null);
+  // 对照：无挂起的 mid-term 派守仍判 WAITING_START（不误报）
+  const running = makeEvents([
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'pwsh', arguments: '{}' } },
+  ]);
+  assert.equal(classify(running, 0).status, 'WAITING_START');
+});
+
 test('classify: 白名单外工具未闭环不算挂起——pwsh 长命令执行中仍判 RUNNING（B4 5 分钟命令期间零事件）', () => {
   const events = makeEvents([
     { type: 'turn/start', data: { turn: 1 } },

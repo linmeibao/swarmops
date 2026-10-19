@@ -837,7 +837,16 @@ export function classify(
       }
     }
   }
-  if (boundary === null) return { status: 'WAITING_START', boundary: null }; // Python L145-146
+  if (boundary === null) {
+    // 2026-10-20 QA-R1-P1 实证修复：分段看守典型形态是 mid-term 派守——回答卡片后立即
+    // 补派，afterSeq 晚于本轮 turn/start，afterSeq 之后没有任何边界事件 → boundary=null。
+    // 此前挂起检测整体门在下方 turn/start 分支里，此类派守下卡片挂起对检测完全隐身、
+    // 直到轮末才报 TURN_END（实证：afterSeq=37 的看守正常命中 vs afterSeq=141/154 的
+    // 两个看守双双漏报挂起，分界线正是"afterSeq 之后有无 turn/start 边界"）。
+    // 无边界 + 未闭环等待类 tool/call = 同样挂起等外部输入；终态优先语义不变（有边界走下方分支）。
+    if (hasPendingWaitCall(events, afterSeq)) return { status: 'WAITING_INPUT', boundary };
+    return { status: 'WAITING_START', boundary: null }; // Python L145-146
+  }
   if (boundary.type === 'turn/start') {
     // D37：轮次进行中 + 等待类工具未闭环 → WAITING_INPUT（弹卡片/等审批挂起，B4 实测盲区）
     if (hasPendingWaitCall(events, afterSeq)) return { status: 'WAITING_INPUT', boundary };
