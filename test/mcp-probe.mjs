@@ -1,6 +1,17 @@
 /** 仅供测试使用的行式 MCP 客户端；不依赖 dist，可注入可控 child。 */
 export class McpProbe {
-  constructor(child, { requestTimeoutMs = 2_000, closeGraceMs = 500, killWaitMs = 500 } = {}) {
+  constructor(child, {
+    requestTimeoutMs = 2_000, closeGraceMs = 500, killWaitMs = 500,
+    maxStdoutLineChars = 4 * 1024 * 1024, maxStderrChars = 4 * 1024 * 1024,
+  } = {}) {
+    // 上限按 JS 字符串 length（UTF-16 code units）计，不是字节；先校验再登记监听。
+    for (const [name, value] of Object.entries({ maxStdoutLineChars, maxStderrChars })) {
+      if (!Number.isSafeInteger(value) || value <= 0) {
+        throw new TypeError(`${name} must be a finite positive safe integer`);
+      }
+    }
+    this.maxStdoutLineChars = maxStdoutLineChars;
+    this.maxStderrChars = maxStderrChars;
     this.child = child;
     this.requestTimeoutMs = requestTimeoutMs;
     this.closeGraceMs = closeGraceMs;
@@ -28,7 +39,14 @@ export class McpProbe {
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => this.onData(chunk));
     child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk) => { this.childStderr += chunk; });
+    child.stderr.on('data', (chunk) => {
+      if (this.failure) return;
+      if (chunk.length > this.maxStderrChars - this.childStderr.length) {
+        this.fail(new Error('MCP stderr exceeded maxStderrChars'));
+        return;
+      }
+      this.childStderr += chunk;
+    });
     if (this.exited) this.fail(new Error('MCP child already exited'));
   }
 
@@ -43,22 +61,33 @@ export class McpProbe {
 
   fail(error) {
     this.failure ??= error;
+    this.buffer = '';
+    this.childStderr = '';
     for (const id of this.pending.keys()) this.settle(id, this.failure);
   }
 
   onData(chunk) {
-    this.buffer += chunk;
-    for (;;) {
-      const idx = this.buffer.indexOf('\n');
-      if (idx < 0) break;
-      const line = this.buffer.slice(0, idx).trim();
-      this.buffer = this.buffer.slice(idx + 1);
+    if (this.failure) return;
+    // 逐行检查后再拼接：合包总量可超过上限，但任一行（不含 LF）不可超过。
+    let start = 0;
+    while (start < chunk.length) {
+      const idx = chunk.indexOf('\n', start);
+      const end = idx < 0 ? chunk.length : idx;
+      if (end - start > this.maxStdoutLineChars - this.buffer.length) {
+        this.fail(new Error('MCP stdout exceeded maxStdoutLineChars'));
+        return;
+      }
+      this.buffer += chunk.slice(start, end);
+      if (idx < 0) return;
+      const line = this.buffer.trim();
+      this.buffer = '';
+      start = idx + 1;
       if (line === '') continue;
       let msg;
       try {
         msg = JSON.parse(line);
       } catch {
-        this.fail(new Error(`server stdout 出现非 JSON 行：${line.slice(0, 120)}`));
+        this.fail(new Error('server stdout 出现非 JSON 行'));
         return;
       }
       if (msg?.id !== undefined) this.settle(msg.id, null, msg);

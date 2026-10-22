@@ -43,6 +43,197 @@ function assertClean(probe, timers) {
   assert.equal(timers.size, 0, '不得残留 timer');
 }
 
+for (const name of ['maxStdoutLineChars', 'maxStderrChars']) {
+  for (const value of [NaN, -1, 0, Infinity, -Infinity, 1.5, '16', null, Number.MAX_SAFE_INTEGER + 1]) {
+    test(`McpProbe: ${name} 拒绝非法上限 ${String(value)}`, (t) => {
+      assert.throws(() => fixture(t, { [name]: value }), {
+        name: 'TypeError', message: `${name} must be a finite positive safe integer`,
+      });
+    });
+  }
+}
+
+test('McpProbe: 默认字符上限为 4Mi chars，正常 JSON 结果保持不变', async (t) => {
+  const { child, probe, timers } = fixture(t);
+  assert.equal(probe.maxStdoutLineChars, 4 * 1024 * 1024);
+  assert.equal(probe.maxStderrChars, 4 * 1024 * 1024);
+  const result = '正常消息'.repeat(1024);
+  const response = probe.request('normal', {});
+  child.stdout.emit('data', `${JSON.stringify({ jsonrpc: '2.0', id: 1, result })}\n`);
+  assert.deepEqual(await response, { jsonrpc: '2.0', id: 1, result });
+  assertClean(probe, timers);
+  await probe.close();
+  assertClean(probe, timers);
+});
+
+test('McpProbe: 正常分包及多行合包按每行字符上限解析，不限制合包总长', async (t) => {
+  const messages = [1, 2, 3].map((id) => ({ jsonrpc: '2.0', id, result: '中😀' }));
+  const lines = messages.map((message) => JSON.stringify(message));
+  const limit = lines[0].length;
+  const { child, probe, timers } = fixture(t, { maxStdoutLineChars: limit });
+  const responses = messages.map(() => probe.request('chunked', {}));
+  child.stdout.emit('data', lines[0].slice(0, 7));
+  child.stdout.emit('data', lines[0].slice(7));
+  assert.equal(probe.buffer, lines[0], '无换行即使为合法 JSON 也须等待');
+  assert.equal(probe.pending.size, 3);
+  assert.equal(timers.size, 3);
+  const combined = `\n\n${lines[1]}\n${lines[2]}\n`;
+  assert.ok(combined.length > limit);
+  child.stdout.emit('data', combined);
+  assert.deepEqual(await Promise.all(responses), messages);
+  assert.equal(probe.failure, null);
+  assert.equal(probe.buffer, '');
+  assertClean(probe, timers);
+  await probe.close();
+  assertClean(probe, timers);
+});
+
+test('McpProbe: CRLF 跨 chunk 时 CR 计入上限而 LF 不计入', async (t) => {
+  const message = { jsonrpc: '2.0', id: 1, result: 'ok' };
+  const line = JSON.stringify(message);
+  const { child, probe, timers } = fixture(t, { maxStdoutLineChars: line.length + 1 });
+  const response = probe.request('crlf', {});
+  child.stdout.emit('data', line);
+  child.stdout.emit('data', '\r');
+  assert.equal(probe.buffer.length, line.length + 1);
+  assert.equal(probe.pending.size, 1);
+  child.stdout.emit('data', '\n');
+  assert.deepEqual(await response, message);
+  assert.equal(probe.failure, null);
+  assertClean(probe, timers);
+  await probe.close();
+});
+
+test('McpProbe: CR 本身超限时在 LF 到来前即失败', async (t) => {
+  const line = JSON.stringify({ id: 1, result: 'ok' });
+  const { child, probe, timers } = fixture(t, { maxStdoutLineChars: line.length });
+  const rejected = assert.rejects(probe.request('cr-overflow', {}), /stdout exceeded/);
+  child.stdout.emit('data', line);
+  assert.equal(probe.failure, null);
+  child.stdout.emit('data', '\r');
+  const failure = probe.failure;
+  assert.ok(failure);
+  child.stdout.emit('data', '\n');
+  await rejected;
+  assert.equal(probe.failure, failure);
+  assert.equal(probe.buffer, '');
+  assertClean(probe, timers);
+  await probe.close();
+  assert.equal(probe.failure, failure, 'exit/close 不得覆盖首个超限错误');
+});
+
+for (const source of ['stdout', 'stderr']) {
+  test(`McpProbe: ${source} 将跨 chunk emoji 按两个 UTF-16 code units 计数`, async (t) => {
+    const { child, probe, timers } = fixture(t, { maxStdoutLineChars: 1, maxStderrChars: 1 });
+    const rejected = assert.rejects(probe.request('emoji-overflow', {}), new RegExp(`${source} exceeded`));
+    child[source].emit('data', '😀'.slice(0, 1));
+    assert.equal(probe.failure, null);
+    child[source].emit('data', '😀'.slice(1));
+    await rejected;
+    assert.ok(probe.failure, '一个 code point 仍占两个 UTF-16 code units，必须超限');
+    assert.equal(probe.buffer, '');
+    assert.equal(probe.childStderr, '');
+    assertClean(probe, timers);
+    const failure = probe.failure;
+    await probe.close();
+    assert.equal(probe.failure, failure);
+  });
+}
+
+for (const source of ['stdout', 'stderr']) {
+  test(`McpProbe: ${source} 同一 chunk 的 emoji 在一个 UTF-16 code unit 上限下立即超限`, async (t) => {
+    const { child, probe, timers } = fixture(t, { maxStdoutLineChars: 1, maxStderrChars: 1 });
+    const rejected = assert.rejects(probe.request('whole-emoji-overflow', {}), new RegExp(`${source} exceeded`));
+    assert.equal('😀'.length, 2);
+    assert.equal([...'😀'].length, 1, '本用例须能区分 UTF-16 code units 与 code points');
+    child[source].emit('data', '😀');
+    await rejected;
+    assertClean(probe, timers);
+    assert.equal(probe.buffer, '');
+    assert.equal(probe.childStderr, '');
+    const failure = probe.failure;
+    await probe.close();
+    assert.equal(probe.failure, failure);
+  });
+}
+
+test('McpProbe: 正常 JSON 的 emoji 代理对跨 chunk 仍能按原文解析', async (t) => {
+  const message = { jsonrpc: '2.0', id: 1, result: '😀' };
+  const line = JSON.stringify(message);
+  const split = line.indexOf('😀') + 1;
+  const { child, probe, timers } = fixture(t, { maxStdoutLineChars: line.length });
+  const response = probe.request('emoji-split', {});
+  child.stdout.emit('data', line.slice(0, split));
+  child.stdout.emit('data', line.slice(split) + '\n');
+  assert.deepEqual(await response, message);
+  assert.equal(probe.failure, null);
+  assertClean(probe, timers);
+  await probe.close();
+});
+
+test('McpProbe: 非法 JSON 同时拒绝两个 pending，错误不含原始数据', async (t) => {
+  const { child, probe, timers } = fixture(t);
+  const expected = { message: 'server stdout 出现非 JSON 行' };
+  const rejected = [
+    assert.rejects(probe.request('one', {}), expected),
+    assert.rejects(probe.request('two', {}), expected),
+  ];
+  child.stderr.emit('data', 'sensitive-stderr');
+  child.stdout.emit('data', 'sensitive-invalid-json\n{"id":1,"result":"late"}\n');
+  assertClean(probe, timers);
+  assert.equal(probe.buffer, '');
+  assert.equal(probe.childStderr, '');
+  assert.deepEqual(child.kills, []);
+  await Promise.all(rejected);
+  await probe.close();
+  assertClean(probe, timers);
+});
+
+for (const source of ['stdout', 'stderr']) {
+  test(`McpProbe: ${source} 拼接前超限拒绝全部 pending，释放缓冲且晚到 data 不再累积`, async (t) => {
+    const { child, probe, timers } = fixture(t, { maxStdoutLineChars: 16, maxStderrChars: 16 });
+    const message = source === 'stdout'
+      ? 'MCP stdout exceeded maxStdoutLineChars'
+      : 'MCP stderr exceeded maxStderrChars';
+    const rejected = [
+      assert.rejects(probe.request('one', {}), { message }),
+      assert.rejects(probe.request('two', {}), { message }),
+    ];
+    // 两个缓冲均先有数据；stdout 故意一直没有换行。
+    child.stdout.emit('data', 'sensitive');
+    child.stderr.emit('data', 'sensitive');
+    child[source].emit('data', '1234567');
+    assert.equal(source === 'stdout' ? probe.buffer.length : probe.childStderr.length, 16);
+    assert.equal(probe.failure, null, '恰好上限仍可保留');
+    assert.equal(probe.pending.size, 2);
+    assert.equal(timers.size, 2);
+    child[source].emit('data', '!');
+    assert.equal(probe.failure.message, message, '固定错误不附带原始 stdout/stderr');
+    assertClean(probe, timers);
+    const failure = probe.failure;
+    for (let i = 0; i < 8; i++) {
+      child.stdout.emit('data', 'late-sensitive'.repeat(128));
+      child.stderr.emit('data', 'late-sensitive'.repeat(128));
+      assert.equal(probe.buffer, '');
+      assert.equal(probe.childStderr, '');
+      assert.equal(probe.failure, failure);
+      assertClean(probe, timers);
+    }
+    await Promise.all(rejected);
+    await assert.rejects(probe.request('late', {}), { message });
+    assert.throws(() => probe.notify('late', {}), { message });
+    assert.equal(child.writes.length, 2, '失败后的请求与通知不再写入');
+    assert.equal(child.ends, 0, '超限不接管 close 生命周期');
+    assert.deepEqual(child.kills, [], '超限不主动 kill child');
+    for (const name of ['stdin', 'stdout', 'stderr']) assert.equal(child[name].destroyed, false);
+    assertClean(probe, timers);
+    await probe.close();
+    assert.equal(child.ends, 1);
+    assert.deepEqual(child.kills, []);
+    assertClean(probe, timers);
+  });
+}
+
 test('McpProbe: 正常响应立即清 timer，重复 close 不再等待事件', async (t) => {
   const { child, probe, timers } = fixture(t);
   const response = probe.request('ping', {});
@@ -108,6 +299,18 @@ test('McpProbe: notify 异步写失败同样拒绝在途请求', async (t) => {
   await probe.close();
 });
 
+test('McpProbe: 默认 request 预算为 2000ms，不真实等待', async (t) => {
+  const { probe, timers, tick } = fixture(t);
+  const rejected = assert.rejects(probe.request('silent', {}), /silent.*2000ms/);
+  assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].ms, 2_000);
+  await tick();
+  await rejected;
+  assertClean(probe, timers);
+  await probe.close();
+  assertClean(probe, timers);
+});
+
 test('McpProbe: 无响应按参数化预算超时且清 timer', async (t) => {
   const { probe, timers, tick } = fixture(t, { requestTimeoutMs: 37 });
   const rejected = assert.rejects(probe.request('silent', {}), /silent.*37ms/);
@@ -150,6 +353,27 @@ test('McpProbe: 不配合 EOF 时 kill，kill 后 close 则成功', async (t) =>
   await closing;
   assert.equal(child.ends, 1);
   assert.deepEqual(child.kills, ['SIGKILL']);
+  assertClean(probe, timers);
+});
+
+test('McpProbe: 默认 close 两段预算各 500ms，超时后无残留 timer', async (t) => {
+  const { child, probe, timers, tick } = fixture(t);
+  child.stdin.end = () => { child.ends++; };
+  const closing = probe.close();
+  const rejected = assert.rejects(closing, /close 超时（1000ms）/);
+  assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].ms, 500);
+  assert.deepEqual(child.kills, []);
+  await tick();
+  assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].ms, 500);
+  assert.deepEqual(child.kills, ['SIGKILL']);
+  await tick();
+  await rejected;
+  assert.equal(child.ends, 1);
+  for (const name of ['stdin', 'stdout', 'stderr']) assert.equal(child[name].destroyed, true);
+  assert.equal(child.unrefs, 1);
+  assert.equal(probe.close(), closing);
   assertClean(probe, timers);
 });
 
