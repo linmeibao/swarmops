@@ -69,6 +69,13 @@ import type {
 } from '../../core/types.js';
 import { DshRpc } from './rpc.js';
 
+/** 本地投递尝试事实；unknown 不证明请求已发出，也不证明未产生副作用。
+ * 首版仅产出 accepted/unknown；rejected 须待上游可信拒绝语义合同再启用。 */
+export interface PromptDelivery {
+  requestId: string;
+  deliveryState: 'accepted' | 'unknown';
+}
+
 export interface DshSessionsOptions {
   /**
    * session/prompt 携带的客户端时区；默认 'Asia/Shanghai'（EN04 冷启动词实测值）。
@@ -191,16 +198,26 @@ export class DshSessions {
    * - mode 默认 'queue'（读档待命制；其余 mode 未实测，不发明）；
    * - clientTimeZone 默认 'Asia/Shanghai'，可经 DshSessionsOptions 配置。
    */
-  async sessionPrompt(sessionId: string, text: string, mode: PromptMode = 'queue'): Promise<unknown> {
-    return await this.rpc.callOrThrow<unknown>('session/prompt', {
+  async sessionPrompt(
+    sessionId: string,
+    text: string,
+    mode: PromptMode = 'queue',
+    onDelivery?: (delivery: PromptDelivery) => void,
+  ): Promise<unknown> {
+    // 内部观察口，不接受调用方指定幂等键；401 自愈仍由 RPC 用原 args 重发一次。
+    const requestId = randomUUID();
+    onDelivery?.({ requestId, deliveryState: 'unknown' });
+    const value = await this.rpc.callOrThrow<unknown>('session/prompt', {
       request: {
-        requestId: randomUUID(),
+        requestId,
         sessionId,
         mode,
         content: [{ type: 'text', text }],
         clientTimeZone: this.clientTimeZone,
       },
     });
+    onDelivery?.({ requestId, deliveryState: 'accepted' });
+    return value;
   }
 
   /**

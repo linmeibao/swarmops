@@ -62,6 +62,7 @@ import { DshRemoteEvents } from '../adapters/dsh/remoteEvents.js';
 import type { QuestionAnswer } from '../adapters/dsh/remoteEvents.js';
 import { DshRpc } from '../adapters/dsh/rpc.js';
 import { DshSessions } from '../adapters/dsh/sessions.js';
+import type { PromptDelivery } from '../adapters/dsh/sessions.js';
 import {
   lookupCachedWorkspace,
   rememberWorkspace,
@@ -69,14 +70,14 @@ import {
 } from '../adapters/dsh/workspace.js';
 import { formatOnceResultLine, locateSessionDir, readBodies, readLastTurn, readState, readTurnRange } from '../adapters/dsh/watch.js';
 import type { LogBody, WatchState } from '../adapters/dsh/watch.js';
-import type { PermissionPreset, SessionInfo } from '../core/types.js';
+import type { PermissionCheckResult, PermissionPreset, SessionInfo } from '../core/types.js';
 
 /** 包版本（单一来源=package.json，createRequire 读取，避免双维护漂移） */
 const require = createRequire(import.meta.url);
 const SERVER_VERSION: string = (require('../../package.json') as { version: string }).version;
 
 /** 审计条目结构版本（结构变更时递增，D7 版本号入审计） */
-const AUDIT_SCHEMA_VERSION = 1;
+const AUDIT_SCHEMA_VERSION = 2;
 
 /**
  * 破坏类操作拦截名单（护栏②第三道门）：命中即拒绝并回传说明，不进入确认门。
@@ -128,6 +129,8 @@ interface ToolOutcome {
   outcome: 'executed' | 'dry_run' | 'rejected' | 'error' | 'invalid_args';
   /** 失败原因（error/invalid_args 时写入审计） */
   errorMessage?: string;
+  /** 仅 sessionPrompt 执行闭包产生，不从用户 args 或上游自由字段复制。 */
+  delivery?: PromptDelivery;
 }
 
 /** 工具调用上下文（main() 构造一次，分发层透传） */
@@ -188,6 +191,20 @@ function redactParams(args: Record<string, unknown>): Record<string, unknown> {
     digest[key] = value;
   }
   return digest;
+}
+
+/** sessionPrompt 审计仅投影已知类型；非法值不遍历、不序列化，避免嵌套敏感数据泄露。 */
+function projectPromptAuditParams(args: Record<string, unknown>): Record<string, unknown> {
+  const projected: Record<string, unknown> = {};
+  for (const key of ['sessionId', 'content', 'mode', 'confirm', 'dry_run']) {
+    if (!Object.hasOwn(args, key)) continue;
+    const value = args[key];
+    const valid = key === 'sessionId' || key === 'content'
+      ? typeof value === 'string' && value.length > 0
+      : key === 'mode' ? value === 'queue' : typeof value === 'boolean';
+    projected[key] = valid ? value : '[INVALID]';
+  }
+  return projected;
 }
 
 /** 审计分组键消毒：小写化 + 非 [a-z0-9._-] 替换 '-'，防路径注入与大小写分叉 */
@@ -451,7 +468,7 @@ async function guardedWrite(spec: WriteGuardSpec, ctx: ToolContext): Promise<Too
       {
         dryRun: true,
         tool: spec.toolName,
-        confirmHint: '预演模式：未执行任何写操作。确认执行请传 confirm=true 重新调用（其余参数不变）',
+        confirmHint: '预演模式：未执行任何写操作。确认执行请移除 dry_run 并传 confirm=true，业务参数不变。',
         target: spec.sessionId !== null ? describeTarget(info) : null,
         wouldExecute: spec.wouldExecute,
       },
@@ -602,7 +619,7 @@ const TOOLS: readonly Tool[] = [
               id: { type: 'string', description: '问题 id（挂起快照 questions[].id）' },
               selected: {
                 type: 'array',
-                description: '选中的选项 label 列表（多选场景多项；label 须与 options label 逐字一致）',
+                description: '选中的选项 label 列表（multiSelect=true 可多项且不重复；缺省单选；空数组表示用户明确跳过）',
                 items: { type: 'string' },
               },
             },
@@ -616,7 +633,10 @@ const TOOLS: readonly Tool[] = [
   {
     name: 'sessionPrompt',
     description:
-      '向会话投递消息（对会话注入任务，属高危动作）。默认 dry_run=true 返回待确认摘要（含目标会话现状），confirm=true 才真发。',
+      '向会话投递消息（对会话注入任务，属高危动作）。未确认默认预演；仅 confirm=true 且未显式 dry_run=true 才真发。'
+      + '本工具显式 dry_run=true 优先，即便同时 confirm=true 也零投递；两字段须为 boolean。'
+      + '真实尝试返回本地 requestId 与 deliveryState：accepted 仅指上游确认受理，不代表执行完成；unknown 不证明已发出或未投递。'
+      + '未知态先核现场，禁止据此自动重发；仅既有401认证刷新保持同业务键有界重试。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1090,8 +1110,12 @@ async function toolSessionOpen(args: Record<string, unknown>, ctx: ToolContext):
         await runStep('selectModel', () =>
           ctx.sessions.sessionSelectModel(sessionId, provider, model, reasoningEffort),
         );
-        await runStep('setPermission', () => ctx.sessions.sessionSetPermission(sessionId, DEFAULT_PERMISSION_PRESET));
-        // 一次回读把「核窗」那一查给全：cwd 与权限现值（best-effort，取不到就是 null）
+        let permissionCheck: PermissionCheckResult | null = null;
+        await runStep('setPermission', async () => {
+          permissionCheck = await ctx.sessions.sessionSetPermission(sessionId, DEFAULT_PERMISSION_PRESET);
+        });
+        // 保留 setPermission 自身的回读；末次 best-effort 快照独立返回，不用 requested 补事实。
+        // allStepsCompleted 仍只表示步骤调用未抛错，不代表权限/模型/cwd 已符合请求。
         const info = await tryLookupSession(ctx, sessionId);
         const values = info?.projections?.values;
         const permission = values?.permissions?.currentValue;
@@ -1103,6 +1127,8 @@ async function toolSessionOpen(args: Record<string, unknown>, ctx: ToolContext):
           cwd: sessionCwd(info),
           title: typeof values?.title === 'string' ? values.title : null,
           permission: typeof permission === 'string' ? permission : null,
+          permissionCheck,
+          modelSelection: values?.modelSelection ?? null,
           requested: { cwd, title, provider, model, reasoningEffort },
         };
       },
@@ -1204,32 +1230,52 @@ async function toolSessionPrompt(args: Record<string, unknown>, ctx: ToolContext
   if (mode === 'invalid') {
     return invalidOutcome("sessionPrompt 的 mode 当前仅支持 'queue'（D10 不发明未实测取值）");
   }
+  for (const key of ['confirm', 'dry_run']) {
+    if (args[key] !== undefined && typeof args[key] !== 'boolean') {
+      return invalidOutcome(`sessionPrompt 的 ${key} 必须为 boolean`);
+    }
+  }
   const effectiveMode = mode ?? 'queue';
-  return await guardedWrite(
-    {
-      toolName: 'sessionPrompt',
-      args,
-      sessionId,
-      rpcMethod: 'session/prompt',
-      wouldExecute: {
-        method: 'session/prompt',
-        args: {
-          sessionId,
-          mode: effectiveMode,
-          contentChars: content.length,
-          contentPreview: content.slice(0, CONTENT_PREVIEW_MAX),
+  let delivery: PromptDelivery | undefined;
+  try {
+    const outcome = await guardedWrite(
+      {
+        toolName: 'sessionPrompt',
+        // 显式预演优先于 confirm，且不为预演生成投递尝试事实。
+        args: args['dry_run'] === true ? { ...args, confirm: false } : args,
+        sessionId,
+        rpcMethod: 'session/prompt',
+        wouldExecute: {
+          method: 'session/prompt',
+          args: {
+            sessionId,
+            mode: effectiveMode,
+            contentChars: content.length,
+            contentPreview: content.slice(0, CONTENT_PREVIEW_MAX),
+          },
         },
+        exec: () => ctx.sessions.sessionPrompt(sessionId, content, effectiveMode, (fact) => { delivery = fact; }),
+        formatResult: (value) => ({
+          executed: true,
+          mode: effectiveMode,
+          value: value ?? null,
+          sessionDir: safeLocateSessionDir(ctx.sessionsRoot, sessionId),
+          ...(delivery ?? {}),
+        }),
       },
-      exec: () => ctx.sessions.sessionPrompt(sessionId, content, effectiveMode),
-      formatResult: (value) => ({
-        executed: true,
-        mode: effectiveMode,
-        value: value ?? null,
-        sessionDir: safeLocateSessionDir(ctx.sessionsRoot, sessionId),
-      }),
-    },
-    ctx,
-  );
+      ctx,
+    );
+    return { ...outcome, delivery };
+  } catch {
+    // 只复用统一脱敏出口的固定文案；绝不传播异常正文、错误码或上游附加字段。
+    // accepted 之后的本地后处理失败也不得被误标为 rejected/unknown。
+    const outcome = await dispatchErrorOutcome('sessionPrompt', args, ctx);
+    return {
+      ...outcome,
+      delivery,
+      text: JSON.stringify({ error: outcome.errorMessage, ...(delivery ?? {}) }, null, 2),
+    };
+  }
 }
 
 /**
@@ -1250,17 +1296,24 @@ async function toolSessionAnswerQuestion(args: Record<string, unknown>, ctx: Too
   }
   const answers: QuestionAnswer[] = [];
   for (const item of rawAnswers) {
-    if (typeof item !== 'object' || item === null) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
       return invalidOutcome('answers 每项必须是对象 {id: string, selected: string[]}');
     }
     const record = item as Record<string, unknown>;
+    if (Object.keys(record).some((key) => key !== 'id' && key !== 'selected')) {
+      return invalidOutcome('answers 每项只支持 id/selected，不支持 custom 等额外字段（不得静默丢弃答案）');
+    }
     const id = record['id'];
     const selected = record['selected'];
     if (typeof id !== 'string' || id === '') {
       return invalidOutcome('answers 每项的 id 必须是非空字符串（挂起快照 questions[].id）');
     }
-    if (!Array.isArray(selected) || selected.length === 0 || selected.some((s) => typeof s !== 'string' || s === '')) {
-      return invalidOutcome(`answers[${id}].selected 必须是非空字符串数组（选项 label 原文）`);
+    // DSH 以空 selected 表示明确跳过；它仍须作为一个答案项出现，不等于漏答。
+    if (!Array.isArray(selected) || selected.some((s) => typeof s !== 'string' || s === '')) {
+      return invalidOutcome(`answers[${id}].selected 必须是字符串数组（选项 label 原文；空数组表示明确跳过）`);
+    }
+    if (new Set(selected).size !== selected.length) {
+      return invalidOutcome(`answers[${id}].selected 不得包含重复 label`);
     }
     answers.push({ id, selected: selected as string[] });
   }
@@ -1287,26 +1340,55 @@ async function toolSessionAnswerQuestion(args: Record<string, unknown>, ctx: Too
     };
   }
 
-  // 防呆：id/label 与挂起快照逐字对账（label 漂移=UI 改版或问答结构变化，必须显性失败）
-  const questions = pending.questions as Array<Record<string, unknown>>;
+  // waterfall 是服务词汇 multiSelect（不是模型入参 multi_select）；只用完整快照核对，不回投探值。
+  const questions = new Map<string, { labels: string[]; multiSelect: boolean }>();
+  for (const item of pending.questions) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      return invalidOutcome('挂起快照 questions 每项必须是问题对象；未提交答案');
+    }
+    const question = item as Record<string, unknown>;
+    const id = question['id'];
+    if (typeof id !== 'string' || id === '' || questions.has(id)) {
+      return invalidOutcome('挂起快照 questions 的 id 必须是唯一非空字符串；未提交答案');
+    }
+    if (question['multiSelect'] !== undefined && typeof question['multiSelect'] !== 'boolean') {
+      return invalidOutcome('挂起快照 multiSelect 必须是 boolean 或缺省；未提交答案');
+    }
+    const options = question['options'] === undefined ? [] : question['options'];
+    if (!Array.isArray(options)) {
+      return invalidOutcome('挂起快照 options 必须是数组或缺省；未提交答案');
+    }
+    const labels: string[] = [];
+    for (const option of options) {
+      if (typeof option !== 'object' || option === null || Array.isArray(option)
+        || typeof (option as Record<string, unknown>)['label'] !== 'string') {
+        return invalidOutcome('挂起快照 options 每项必须含字符串 label；未提交答案');
+      }
+      labels.push((option as Record<string, unknown>)['label'] as string);
+    }
+    questions.set(id, { labels, multiSelect: question['multiSelect'] === true });
+  }
   const problems: string[] = [];
+  const answered = new Set<string>();
   for (const answer of answers) {
-    const question = questions.find((item) => item['id'] === answer.id);
+    if (answered.has(answer.id)) problems.push(`问题 id "${answer.id}" 重复作答`);
+    answered.add(answer.id);
+    const question = questions.get(answer.id);
     if (question === undefined) {
-      problems.push(
-        `问题 id "${answer.id}" 不在挂起快照中（快照 ids: ${questions.map((item) => String(item['id'])).join(', ')}）`,
-      );
+      problems.push(`问题 id "${answer.id}" 不在挂起快照中`);
       continue;
     }
-    const options = Array.isArray(question['options'])
-      ? (question['options'] as Array<Record<string, unknown>>)
-      : [];
-    const labels = options.map((option) => String(option['label']));
+    if (!question.multiSelect && answer.selected.length > 1) {
+      problems.push(`问题 "${answer.id}" 是单选，不得选择多个 label`);
+    }
     for (const selectedLabel of answer.selected) {
-      if (!labels.includes(selectedLabel)) {
-        problems.push(`问题 "${answer.id}" 的选中项 "${selectedLabel}" 不是选项 label 原文（可选: ${labels.join(' | ')}）`);
+      if (!question.labels.includes(selectedLabel)) {
+        problems.push(`问题 "${answer.id}" 的选中项 "${selectedLabel}" 不是选项 label 原文（可选: ${question.labels.join(' | ')}）`);
       }
     }
+  }
+  for (const id of questions.keys()) {
+    if (!answered.has(id)) problems.push(`问题 id "${id}" 漏答`);
   }
   if (problems.length > 0) {
     return invalidOutcome(`answers 与挂起快照不匹配：${problems.join('；')}`);
@@ -1474,7 +1556,10 @@ async function handleToolCall(
   const entry = buildAuditEntry({
     tool: toolName,
     client: client !== undefined ? { name: client.name, version: client.version } : undefined,
-    digest: redactParams(args),
+    // sessionPrompt 的执行证据只来自 outcome；额外实参不得伪造 requestId/状态或注入审计。
+    digest: redactParams(toolName === 'sessionPrompt'
+      ? projectPromptAuditParams(args)
+      : args),
     targetCwd: outcome.targetCwd,
     groupKey: outcome.groupKey,
     ok: outcome.ok,
@@ -1482,8 +1567,12 @@ async function handleToolCall(
     durationMs,
     errorMessage: outcome.errorMessage,
   });
+  if (outcome.delivery !== undefined) {
+    entry['requestId'] = outcome.delivery.requestId;
+    entry['deliveryState'] = outcome.delivery.deliveryState;
+  }
   const auditFailure = audit.write(entry, outcome.groupKey);
-  const text = auditFailure === null ? outcome.text : `${outcome.text}\n[AUDIT_WRITE_FAILED: ${auditFailure}]`;
+  const text = auditFailure === null ? outcome.text : `${outcome.text}\n[AUDIT_WRITE_FAILED: ${toolName === 'sessionPrompt' ? '审计写入失败；异常详情已脱敏。' : auditFailure}]`;
 
   return { content: [{ type: 'text', text }], isError: outcome.isError };
 }
