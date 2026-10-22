@@ -61,6 +61,15 @@ export class DshRemoteEventsError extends Error {
 const BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000] as const;
 /** 单次连接尝试超时（ms）：upgrade 无响应/被静默丢弃时不得永久 pending——否则拖住重连循环与宿主退出 */
 const CONNECT_TIMEOUT_MS = 10_000;
+/**
+ * 连续连接失败达到该次数后，尝试一次 auth.refresh() 重新解析 harness.log 的端口/token。
+ *
+ * 为什么需要（M7-O03 缺口，IT05 用例覆盖）：rpc 层只在 HTTP 401 时 refresh（rpc.ts:143），
+ * 而"DSH 重启后旧端口已死"的失败是**连接层错误**、永远拿不到 401 —— 于是旧端口会被无限重试、
+ * clientId 永为 null（程序化应答彻底失效）。本阈值是本模块唯一的端口恢复出口。
+ * 有界性：每累计 N 次连续失败最多刷新一次；刷新动作本身失败也不重试、不抛出。
+ */
+const REFRESH_AFTER_FAILURES = 3;
 
 /**
  * remote.mux 常驻客户端。
@@ -154,8 +163,10 @@ export class DshRemoteEvents {
     this.pending.delete(agentId);
   }
 
-  /** 连接 + 失败退避重连（内部循环由 started 标志终止） */
+  /** 连接 + 失败退避重连（内部循环由 started 标志终止；连续失败到阈值时做一次有界 auth.refresh） */
   private async connectWithRetry(): Promise<void> {
+    /** 连续失败计数：连上、或完成一次刷新尝试后归零（保证"刷新"不会在同一次失败里连刷） */
+    let consecutiveFailures = 0;
     while (this.started) {
       try {
         // 先确保 web 会话已建立（token→cookie）；DSH 未启动时这里失败并走退避
@@ -165,6 +176,19 @@ export class DshRemoteEvents {
         return;
       } catch {
         if (!this.started) return;
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= REFRESH_AFTER_FAILURES) {
+          // 端口长期连不上（DSH 重启后旧端口已死）→ 重新解析 harness.log 的端口/token。
+          // 计数先归零：一次刷新最多对应 N 次连续失败，绝不在失败分支里连刷；
+          // 刷新失败按原退避继续（吞掉异常，不污染重连循环、不二次刷新）。
+          consecutiveFailures = 0;
+          try {
+            await this.auth.refresh();
+            this.backoffIndex = 0; // 刷新成功：回到最短退避，尽快连上新端口
+          } catch {
+            /* 刷新失败：保持原退避继续重试（有界：必须再累计 N 次失败才会再刷） */
+          }
+        }
         const wait = BACKOFF_MS[Math.min(this.backoffIndex, BACKOFF_MS.length - 1)];
         this.backoffIndex += 1;
         await new Promise((resolve) => {
