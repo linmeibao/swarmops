@@ -23,7 +23,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
@@ -266,21 +266,50 @@ interface GuideToRootResult {
  * UTF-8 无 BOM（Node utf8 默认），写后回读验证中文锚点完好，失败抛错（init 退出 1）。
  * 编码铁律：显式无 BOM 写入 + 回读校验，禁止任何编码推断改写。
  */
+/** 根指引专用身份/内容快照；不是文件锁或原子 CAS。 */
+function sameGuideFileSnapshot(file: string, fd: number): Buffer {
+  const opened = fstatSync(fd, { bigint: true });
+  const matches = (): boolean => {
+    const current = lstatSync(file, { bigint: true });
+    return current.isFile() && current.dev === opened.dev && current.ino === opened.ino;
+  };
+  if (!matches()) throw new Error('--guide-to-root：根文件身份已变化，保留现场。');
+  const bytes = readFileSync(file);
+  if (!matches() || BigInt(bytes.length) !== fstatSync(fd, { bigint: true }).size) {
+    throw new Error('--guide-to-root：读取期间根文件发生变化，保留现场。');
+  }
+  return bytes;
+}
+
+/** 已有用户文件的可预测编码错误须在写前拒绝，不猜测或改写编码。 */
+function validateGuideBytes(bytes: Buffer): void {
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) throw new Error('--guide-to-root：已有根文件带 UTF-8 BOM，未写入。');
+  if (!bytes.equals(Buffer.from(bytes.toString('utf8'), 'utf8'))) throw new Error('--guide-to-root：已有根文件不是完整 UTF-8，未写入。');
+}
+
 function writeGuideToRoot(rootAgentsFile: string, guideText: string): GuideToRootResult {
   const GUIDE_SECTION_HEADER = '## SwarmOps Agent Guide';
   // 统一形态：无论创建还是追加，guide 正文都包裹在独立二级节下——重跑判定只看节标记，幂等无歧义
   const sectionBlock = `${GUIDE_SECTION_HEADER}\n${guideText}`;
 
   if (!existsSync(rootAgentsFile)) {
-    writeFileSync(rootAgentsFile, sectionBlock, { encoding: 'utf8' }); // utf8 默认无 BOM
-    verifyGuideRootWrite(rootAgentsFile, guideText);
-    return { action: 'created' };
+    try {
+      writeFileSync(rootAgentsFile, sectionBlock, { encoding: 'utf8', flag: 'wx' });
+      verifyGuideRootWrite(rootAgentsFile, guideText);
+      return { action: 'created' };
+    } catch (error) {
+      console.error('--guide-to-root：新建或校验失败，保留现场，不自动删除或覆盖新根文件。');
+      throw error;
+    }
   }
 
-  const existing = readFileSync(rootAgentsFile, 'utf8');
-  // 同名节已存在 → 跳过（幂等：不重复追加）。
-  // 判据①：追加/创建形态的节标记「## SwarmOps Agent Guide」；
-  // 判据②：手工粘贴过的真实 guide 首节标题（须含 SwarmOps，避免误伤用户自己的同名小节）。
+  const observed = lstatSync(rootAgentsFile, { bigint: true });
+  if (!observed.isFile()) throw new Error('--guide-to-root：已有根路径不是普通文件，未写入。');
+  const original = readFileSync(rootAgentsFile);
+  const afterRead = lstatSync(rootAgentsFile, { bigint: true });
+  if (!afterRead.isFile() || afterRead.dev !== observed.dev || afterRead.ino !== observed.ino || afterRead.size !== BigInt(original.length) || afterRead.mtimeNs !== observed.mtimeNs || afterRead.ctimeNs !== observed.ctimeNs) throw new Error('--guide-to-root：只读检查期间根文件已变化，未写入。');
+  validateGuideBytes(original);
+  const existing = original.toString('utf8');
   const firstGuideHeading = guideText.split('\n').find((line) => line.startsWith('## '))?.trim() ?? '';
   if (
     existing.split('\n').some((line) => line.trim() === GUIDE_SECTION_HEADER) ||
@@ -288,12 +317,52 @@ function writeGuideToRoot(rootAgentsFile: string, guideText: string): GuideToRoo
   ) {
     return { action: 'skipped' };
   }
-  // 追加独立二级节：既有内容与追加块之间空一行分隔；结尾无换行则补换行
-  const separator = existing.endsWith('\n') ? (existing.endsWith('\n\n') ? '' : '\n') : '\n\n';
-  const appended = `${existing}${separator}${sectionBlock}`;
-  writeFileSync(rootAgentsFile, appended, { encoding: 'utf8' }); // utf8 默认无 BOM
-  verifyGuideRootWrite(rootAgentsFile, guideText);
-  return { action: 'appended' };
+  const fd = openSync(rootAgentsFile, 'r+');
+  let failed = false;
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (opened.dev !== observed.dev || opened.ino !== observed.ino || opened.mtimeNs !== afterRead.mtimeNs || opened.ctimeNs !== afterRead.ctimeNs || !sameGuideFileSnapshot(rootAgentsFile, fd).equals(original)) throw new Error('--guide-to-root：取得写入句柄后根文件已变化，未追加。');
+    const separator = existing.endsWith('\n') ? (existing.endsWith('\n\n') ? '' : '\n') : '\n\n';
+    const suffix = Buffer.from(`${separator}${sectionBlock}`, 'utf8');
+    const expected = Buffer.concat([original, suffix]);
+    let attempted = false;
+    try {
+      if (!sameGuideFileSnapshot(rootAgentsFile, fd).equals(original)) throw new Error('--guide-to-root：写前内容已变化，未追加。');
+      attempted = true;
+      for (let offset = 0; offset < suffix.length;) {
+        const written = writeSync(fd, suffix, offset, suffix.length - offset, original.length + offset);
+        if (written <= 0) throw new Error('--guide-to-root：追加未取得写入进展。');
+        offset += written;
+      }
+      verifyGuideRootWrite(rootAgentsFile, guideText);
+      if (!sameGuideFileSnapshot(rootAgentsFile, fd).equals(expected)) throw new Error('--guide-to-root：回读内容与本次追加不一致。');
+      return { action: 'appended' };
+    } catch (error) {
+      if (attempted) {
+        try {
+          const current = sameGuideFileSnapshot(rootAgentsFile, fd);
+          const length = current.length - original.length;
+          if (length < 0 || length > suffix.length || !current.subarray(0, original.length).equals(original) || !current.subarray(original.length).equals(suffix.subarray(0, length))) {
+            throw new Error('--guide-to-root：存在非本次写入内容，拒绝自动截断。');
+          }
+          if (length > 0) ftruncateSync(fd, original.length);
+          if (!sameGuideFileSnapshot(rootAgentsFile, fd).equals(original)) throw new Error('--guide-to-root：恢复回读不一致。');
+          console.error('--guide-to-root：失败后已恢复原始字节。');
+        } catch {
+          console.error('--guide-to-root：恢复未完成，检测到冲突或无法安全恢复；保留现场，原始错误如下。');
+        }
+      }
+      throw error;
+    }
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    try { closeSync(fd); } catch (error) {
+      if (!failed) throw error;
+      console.error('--guide-to-root：关闭文件失败，保留原始错误。');
+    }
+  }
 }
 
 /** --guide-to-root 写后回读验证：无 BOM + 中文锚点完好（编码铁律落地），失败抛错 */
@@ -485,6 +554,8 @@ function resolveServerJs(): { path: string; exists: boolean; needsBuild: boolean
  * 便于审计。但实测宿主不会因既有 MCP 条目替换自动重拉进程；升级后的 MCP server
  * 代码须 DSH 重启加载。YAML 注释宿主解析器忽略，无结构风险。 */
 export function buildMcpEntryText(serverJsPath: string, version: string): string {
+  if (/[\r\n]/.test(serverJsPath)) throw new Error('register：server 路径不能含换行。');
+  const quotedPath = serverJsPath.replace(/'/g, "''");
   return [
     `# swarmops v${version}（此条由 swarmops register 维护；升级后重启 DSH 以加载新 MCP server）`,
     `- id: mcp-swarmops`,
@@ -493,7 +564,7 @@ export function buildMcpEntryText(serverJsPath: string, version: string): string
     `    transport: stdio`,
     `    serverName: swarmops`,
     `    command: node`,
-    `    args: [ '${serverJsPath}' ]`,
+    `    args: [ '${quotedPath}' ]`,
   ].join('\n');
 }
 
@@ -506,6 +577,64 @@ function indentBlock(block: string, spaces: number): string {
     .join('\n');
 }
 
+/** 有限 block-insert 文本检查；不等于通用 YAML 语义解析。 */
+function registerLayout(text: string): { lines: string[]; insert: number; end: number; indent: number; target: number } {
+  const lines = text.split('\n');
+  const fail = (reason: string): never => { throw new Error(`register：无法安全定位配置编辑区域（${reason}），未写入。`); };
+  const first = lines.find((line) => line.trim() !== '' && !line.trimStart().startsWith('#'));
+  if (first !== undefined && !first.startsWith('- ')) fail('仅支持顶层 block 列表');
+  if (lines.some((line) => /^-\s*[\[{]/.test(line))) fail('顶层 flow 结构不在安全编辑范围');
+  const heads = lines.flatMap((line, index) => /^-\s+(?:insert|'insert'|"insert")\s*:/.test(line) ? [index] : []);
+  if (heads.length > 1) fail('存在多个 insert 候选');
+  const targets: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*(?:-\s+)?(?:"id"|'id')\s*:/.test(lines[i])) fail('quoted id key 不在安全编辑范围');
+    if (/^\s*id\s*:\s*['"]?mcp-swarmops(?:['"]?\s*(?:#.*)?)$/.test(lines[i])) fail('目标 id 不是可定位的首 key');
+    if (/^\s*-\s*[\[{].*\bmcp-swarmops\b/.test(lines[i])) fail('flow 目标需要人工核对');
+    if (/^\s*-\s+id\s*:\s*['"]?mcp-swarmops(?:['"]?\s*(?:#.*)?)$/.test(lines[i])) {
+      if (!/^\s*- id: mcp-swarmops\s*$/.test(lines[i])) fail('目标 id 的文本形式不受支持');
+      targets.push(i);
+    }
+  }
+  if (targets.length > 1) fail('存在多个 mcp-swarmops 目标');
+  const insert = heads[0] ?? -1;
+  const target = targets[0] ?? -1;
+  if (insert < 0) {
+    if (target >= 0) fail('目标不在可定位的 insert 列表');
+    return { lines, insert, end: lines.length, indent: 4, target };
+  }
+  if (!/^- insert:\s*$/.test(lines[insert])) fail('insert 不是明确的 block 列表头');
+  let end = insert + 1;
+  while (end < lines.length) {
+    const line = lines[end];
+    if (line.trim() === '' || line.trimStart().startsWith('#')) { end++; continue; }
+    const spaces = line.length - line.trimStart().length;
+    if (spaces <= 1) {
+      if (spaces !== 0 || !line.startsWith('- ')) fail('insert 边界不明确');
+      break;
+    }
+    end++;
+  }
+  let indent = 4;
+  let sampled = false;
+  for (let i = insert + 1; i < end; i++) {
+    const line = lines[i];
+    if (line.trim() === '' || line.trimStart().startsWith('#')) continue;
+    if (/^\s*\t/.test(line)) fail('编辑区域含 tab 缩进');
+    const spaces = line.length - line.trimStart().length;
+    if (!sampled) {
+      if (!/^ +-\s+\S/.test(line)) fail('insert 的值不是列表');
+      indent = spaces;
+      sampled = true;
+    }
+    if (spaces === indent && /^ +-\s*[\[{]/.test(line)) fail('直接列表 flow 项不在安全编辑范围');
+    if (spaces < indent || (spaces === indent && !/^ +-\s+\S/.test(line))) fail('直接列表层无法唯一定位');
+    if (spaces === indent && /^ +- id:/.test(line) && !/^ +- id: [A-Za-z0-9_.-]+\s*$/.test(line)) fail('直接列表 id 需要人工核对');
+  }
+  if (target >= 0 && !(target > insert && target < end && lines[target].length - lines[target].trimStart().length === indent)) fail('目标不在唯一直接列表层');
+  return { lines, insert, end, indent, target };
+}
+
 /**
  * 把 MCP 条目插入 cordis.patch.yml 文本（只做文本级拼接，不引 YAML 库；写后回读验证兜底）：
  * - 已含 mcp-swarmops 条目 → 返回 null（由调用方走幂等分支）；
@@ -513,29 +642,10 @@ function indentBlock(block: string, spaces: number): string {
  * - 无 `- insert:` → 在首个顶层条目之前新建整个 insert 块。
  */
 export function insertMcpEntryIntoText(text: string, entryBlock: string): { text: string; insertedLines: number; mode: 'insert-list' | 'new-insert' } | null {
-  const lines = text.split('\n');
-  const already = lines.some((line) => /^\s*- id: mcp-swarmops\s*$/.test(line));
-  if (already) return null;
-
-  const insertIdx = lines.findIndex((line) => /^- insert:\s*$/.test(line));
-  if (insertIdx >= 0) {
-    // insert 列表范围：insert 行之后，直到第一个"非空且缩进≤1"的行（顶层新条目）或 EOF；
-    // 空行与缩进注释跳过继续（属于列表排版）
-    let end = insertIdx + 1;
-    while (end < lines.length) {
-      const line = lines[end];
-      if (line.trim() === '') { end += 1; continue; }
-      const indent = line.length - line.trimStart().length;
-      if (indent <= 1) break;
-      end += 1;
-    }
-    // 列表内条目缩进取样（取列表中第一个 "- id:" 前导空格数）
-    let indentSample = 4;
-    for (let i = insertIdx + 1; i < end; i += 1) {
-      const m = lines[i].match(/^(\s+)- id:/);
-      if (m) { indentSample = m[1].length; break; }
-    }
-    const entryLines = indentBlock(entryBlock, indentSample).split('\n');
+  const { lines, insert, end, indent, target } = registerLayout(text);
+  if (target >= 0) return null;
+  if (insert >= 0) {
+    const entryLines = indentBlock(entryBlock, indent).split('\n');
     lines.splice(end, 0, ...entryLines);
     return { text: lines.join('\n'), insertedLines: entryLines.length, mode: 'insert-list' };
   }
@@ -564,40 +674,22 @@ function extractChineseAnchors(text: string): string[] {
 /**
  * S2 反哺：原地替换既有 mcp-swarmops 条目块（--force 热升级路径）。
  * 定位规则与 insertMcpEntryIntoText 的"已存在"判定同源：从 `- id: mcp-swarmops`
- * 行起，回吞紧邻的 swarmops 版本注释行（若有），到下一个同缩进 `- id:` 行、
+ * 行起，回吞紧邻的 swarmops 版本注释行（若有），到下一个同缩进任意序列项行、
  * insert 列表结束（缩进≤1 的顶层行）或 EOF 止——整块替换为新条目。
  * 未命中返回 null（调用方走插入分支）。
  */
 export function replaceMcpEntryInText(text: string, entryBlock: string): { text: string; replacedLines: number } | null {
-  const lines = text.split('\n');
-  const startIdx = lines.findIndex((line) => /^\s*- id: mcp-swarmops\s*$/.test(line));
+  const { lines, target: startIdx, end: regionEnd, indent: entryIndent } = registerLayout(text);
   if (startIdx < 0) return null;
-  const entryIndent = lines[startIdx].length - lines[startIdx].trimStart().length;
-  // 回吞紧邻版本注释行（buildMcpEntryText 首行形态；旧版 0.1.0 条目无注释则不吞）
   let blockStart = startIdx;
   const prev = lines[startIdx - 1];
-  if (prev !== undefined && prev.trim().startsWith('# swarmops v')) {
-    blockStart = startIdx - 1;
+  if (prev !== undefined && prev.trim().startsWith('# swarmops v') && prev.length - prev.trimStart().length === entryIndent) blockStart--;
+  let endIdx = regionEnd;
+  for (let i = startIdx + 1; i < regionEnd; i++) {
+    if (/^ +-\s+\S/.test(lines[i]) && lines[i].length - lines[i].trimStart().length === entryIndent) { endIdx = i; break; }
   }
-  // 条目块结束：下一个"缩进 <= 条目缩进"的 `- id:` 行，或缩进 <=1 的顶层行（insert 列表外），或 EOF
-  let endIdx = lines.length;
-  for (let i = startIdx + 1; i < lines.length; i++) {
-    const line = lines[i];
-    if (line.trim() === '') continue; // 空行属于排版，跳过继续找边界
-    const indent = line.length - line.trimStart().length;
-    const isEntrySibling = /^(\s*)- id:/.test(line) && indent <= entryIndent;
-    const isTopLevel = indent <= 1 && line.trimStart().startsWith('- ');
-    if (isEntrySibling || isTopLevel) {
-      endIdx = i;
-      break;
-    }
-  }
-  const entryIndentSample = ' '.repeat(entryIndent);
+  while (endIdx > startIdx + 1 && (lines[endIdx - 1].trim() === '' || lines[endIdx - 1].trimStart().startsWith('#'))) endIdx--;
   const newLines = indentBlock(entryBlock, entryIndent).split('\n');
-  // 缩进取样兜底：indentBlock 按传入缩进整块缩进，边界行保留（不含在替换块内）
-  if (newLines.length > 0 && entryIndentSample.length === 0) {
-    // entryIndent=0（顶层条目形态）时无需额外处理
-  }
   lines.splice(blockStart, endIdx - blockStart, ...newLines);
   return { text: lines.join('\n'), replacedLines: newLines.length };
 }

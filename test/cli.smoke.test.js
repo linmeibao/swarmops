@@ -9,9 +9,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-import { MockDshServer, writeSyntheticV4Log, makeScratch, spawnCli, PKG_ROOT } from './helpers.mjs';
+import { CLI_JS, MockDshServer, withCleanup, writeSyntheticV4Log, makeScratch, spawnCli, spawnNode, PKG_ROOT } from './helpers.mjs';
 
 const FAKE_TEMPLATES_DIR = join(PKG_ROOT, 'test', 'fixtures', 'templates');
 
@@ -108,7 +109,7 @@ test('CLI status：--cwd 过滤（mock DSH web；默认 cwd 零命中提示）',
   const cwdA = join(scratch, 'projA');
   const cwdB = join(scratch, 'projB');
   await mock.start(cwdA, cwdB);
-  try {
+  await withCleanup(async () => {
     const env = {
       ...process.env,
       APPDATA: join(scratch, 'appdata'),
@@ -131,9 +132,7 @@ test('CLI status：--cwd 过滤（mock DSH web；默认 cwd 零命中提示）',
     const miss = await spawnCli(['status', '--cwd', join(scratch, 'elsewhere')], env);
     assert.equal(miss.code, 0);
     assert.ok(miss.stdout.includes('未发现'), '零命中应有提示');
-  } finally {
-    await mock.stop();
-  }
+  }, [() => mock.stop()]);
 });
 
 test('CLI watch：--once 对合成多帧 zstd 日志输出 watching/MONITOR_READY/RESULT 合同行', async () => {
@@ -664,4 +663,211 @@ test('CLI register --force（S2 热升级）：旧版条目原地替换（版本
   assert.equal(again.code, 0);
   assert.ok(again.stdout.includes('已注册'), '幂等提示应出现');
   assert.equal(readFileSync(patchFile, 'utf8'), afterForce, '幂等模式下文件不变');
+});
+
+const GUIDE_FAILURE_PRELOAD = pathToFileURL(join(PKG_ROOT, 'test', 'fixtures', 'init-guide-failure.mjs')).href;
+function guideFault(root, mode, env) {
+  return spawnNode('--import', [GUIDE_FAILURE_PRELOAD, CLI_JS, 'init', dirname(root), '--guide-to-root'], { ...env, SWARMOPS_GUIDE_FIXTURE_TARGET: root, SWARMOPS_GUIDE_FIXTURE_MODE: mode, SWARMOPS_GUIDE_FIXTURE_TRACE: `${root}.trace.json` }, { timeoutMs: 10_000 });
+}
+
+test('W3: 已有BOM根文件写前拒绝，原始字节不变', async () => {
+  const scratch = makeScratch('guide-bom-refusal');
+  const project = join(scratch, 'project');
+  const root = join(project, 'AGENTS.md');
+  mkdirSync(project, { recursive: true });
+  const before = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('# 用户原文\n', 'utf8')]);
+  writeFileSync(root, before);
+  const run = await spawnCli(['init', project, '--guide-to-root'], { SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR });
+  assert.equal(run.code, 1, run.stderr);
+  assert.match(run.stderr, /BOM/);
+  assert.deepEqual(readFileSync(root), before);
+});
+
+test('W3: 非法或不完整UTF-8在写前拒绝且原字节保持', async () => {
+  for (const [label, bytes] of [['invalid', [0xc3, 0x28]], ['incomplete', [0xe4, 0xb8]]]) {
+    const scratch = makeScratch(`guide-utf8-${label}`);
+    const root = join(scratch, 'project', 'AGENTS.md');
+    mkdirSync(dirname(root), { recursive: true });
+    const before = Buffer.concat([Buffer.from('# 用户原文\n', 'utf8'), Buffer.from(bytes)]);
+    writeFileSync(root, before);
+    const run = await guideFault(root, 'observe-only', { SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR });
+    assert.equal(run.code, 1, run.stderr);
+    assert.match(run.stderr, /不是完整 UTF-8/);
+    assert.deepEqual(readFileSync(root), before);
+    const trace = JSON.parse(readFileSync(`${root}.trace.json`, 'utf8'));
+    assert.equal(trace.rootOpenAttempts, 0);
+    assert.equal(trace.rootWrites, 0);
+    assert.equal(trace.truncateCalls, 0);
+    assert.equal(trace.fired, false, 'observe-only不替产品拒写');
+    assert.equal(trace.liveDescriptors, 0);
+  }
+});
+
+test('W3: r+打开前实际内容/身份变化会拒绝追加并保留外部现场', async () => {
+  for (const mode of ['before-rplus-content', 'before-rplus-identity']) {
+    const scratch = makeScratch(`guide-prewrite-${mode}`);
+    const root = join(scratch, 'project', 'AGENTS.md');
+    mkdirSync(dirname(root), { recursive: true });
+    const before = Buffer.from('# 用户原文\n', 'utf8');
+    writeFileSync(root, before);
+    const run = await guideFault(root, mode, { SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR });
+    assert.equal(run.code, 1, run.stderr);
+    assert.match(run.stderr, /取得写入句柄后根文件已变化，未追加/);
+    assert.equal(readFileSync(root, 'utf8'), 'EXTERNAL_BEFORE_RPLUS\n');
+    if (mode === 'before-rplus-identity') assert.deepEqual(readFileSync(`${root}.owned-evidence`), before);
+    const trace = JSON.parse(readFileSync(`${root}.trace.json`, 'utf8'));
+    assert.equal(trace.fired, true, '必须命中实际文件变化注入');
+    assert.equal(trace.rootOpenAttempts, 1);
+    assert.equal(trace.rootWrites, 0, '真实产品write入口计数不得伪造');
+    assert.equal(trace.truncateCalls, 0);
+    assert.equal(trace.liveDescriptors, 0);
+    assert.ok(trace.closeAttempts >= 1);
+  }
+});
+
+test('W3: 已含节只读根文件零r+跳过，无节不可写仍失败且零改动', async () => {
+  const env = { SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR };
+  for (const hasGuide of [true, false]) {
+    const scratch = makeScratch(`guide-readonly-${hasGuide}`);
+    const project = join(scratch, 'project');
+    const root = join(project, 'AGENTS.md');
+    mkdirSync(project, { recursive: true });
+    const before = hasGuide ? '# 用户原文\n\n## SwarmOps Agent Guide\n既有内容不改。\n' : '# 用户原文\n';
+    writeFileSync(root, before, 'utf8');
+    const run = await guideFault(root, 'deny-rplus', env);
+    assert.equal(run.code, hasGuide ? 0 : 1, run.stderr);
+    assert.match(hasGuide ? run.stdout : run.stderr, hasGuide ? /跳过/ : /EACCES/);
+    assert.equal(readFileSync(root, 'utf8'), before);
+    const trace = JSON.parse(readFileSync(`${root}.trace.json`, 'utf8'));
+    assert.equal(trace.rootOpenAttempts, hasGuide ? 0 : 1);
+    assert.equal(trace.liveDescriptors, 0);
+    assert.equal(trace.fired, !hasGuide);
+  }
+});
+
+test('W3: 部分追加及回读失败只撤回本次suffix，随后正常重入', async () => {
+  const env = { SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR };
+  for (const mode of ['write-partial', 'verify-read', 'verify-content']) {
+    const scratch = makeScratch(`guide-restore-${mode}`);
+    const project = join(scratch, 'project');
+    const root = join(project, 'AGENTS.md');
+    mkdirSync(project, { recursive: true });
+    const before = Buffer.from('# 用户原始内容\n中文保持完整\n', 'utf8');
+    writeFileSync(root, before);
+    const run = await guideFault(root, mode, env);
+    assert.equal(run.code, 1, run.stderr);
+    assert.match(run.stderr, mode === 'verify-content' ? /回读验证失败/ : /GUIDE_PRIMARY/);
+    assert.deepEqual(readFileSync(root), before, mode);
+    const trace = JSON.parse(readFileSync(`${root}.trace.json`, 'utf8'));
+    assert.equal(trace.fired, true);
+    assert.equal(trace.truncateCalls, 1);
+    assert.equal(trace.liveDescriptors, 0);
+    assert.ok(trace.closeAttempts >= 1);
+    const retry = await spawnCli(['init', project, '--guide-to-root'], env);
+    assert.equal(retry.code, 0, retry.stderr);
+    const text = readFileSync(root, 'utf8');
+    assert.ok(text.startsWith(before.toString('utf8')));
+    assert.equal((text.match(/## SwarmOps Agent Guide/g) ?? []).length, 1);
+  }
+});
+
+test('W3: 恢复失败或检测到其他写入/身份替换时保留现场与首错', async () => {
+  const env = { SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR };
+  for (const mode of ['restore-fail', 'concurrent-append', 'path-replaced']) {
+    const scratch = makeScratch(`guide-conflict-${mode}`);
+    const project = join(scratch, 'project');
+    const root = join(project, 'AGENTS.md');
+    mkdirSync(project, { recursive: true });
+    const before = '# 用户原文\n';
+    writeFileSync(root, before, 'utf8');
+    const run = await guideFault(root, mode, env);
+    assert.equal(run.code, 1, run.stderr);
+    assert.match(run.stderr, /GUIDE_PRIMARY/);
+    assert.match(run.stderr, /恢复未完成/);
+    const trace = JSON.parse(readFileSync(`${root}.trace.json`, 'utf8'));
+    assert.equal(trace.fired, true);
+    if (mode === 'restore-fail') {
+      assert.equal(trace.truncateCalls, 1);
+      assert.ok(readFileSync(root, 'utf8').startsWith(before));
+      assert.ok(readFileSync(root, 'utf8').includes('## SwarmOps Agent Guide'));
+    } else {
+      assert.equal(trace.truncateCalls, 0);
+      if (mode === 'path-replaced') { assert.equal(readFileSync(root, 'utf8'), 'EXTERNAL_ROOT\n'); assert.ok(readFileSync(`${root}.owned-evidence`, 'utf8').startsWith(before)); } else { assert.ok(readFileSync(root, 'utf8').startsWith(before)); assert.ok(readFileSync(root, 'utf8').endsWith('EXTERNAL_APPEND\n')); }
+    }
+  }
+});
+
+test('W3: 新根创建竞争不覆盖他人，新建后验证失败不自动删除', async () => {
+  const env = { SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR };
+  for (const mode of ['create-race', 'create-verify']) {
+    const scratch = makeScratch(`guide-create-${mode}`);
+    const project = join(scratch, 'project');
+    const root = join(project, 'AGENTS.md');
+    mkdirSync(project, { recursive: true });
+    const run = await guideFault(root, mode, env);
+    assert.equal(run.code, 1, run.stderr);
+    const trace = JSON.parse(readFileSync(`${root}.trace.json`, 'utf8'));
+    assert.equal(trace.fired, true);
+    if (mode === 'create-race') assert.equal(readFileSync(root, 'utf8'), 'EXTERNAL_ROOT\n');
+    else { assert.equal(existsSync(root), true); assert.ok(readFileSync(root, 'utf8').includes('## SwarmOps Agent Guide')); assert.match(run.stderr, /保留现场/); }
+  }
+});
+
+test('W4: 路径单引号转义/换行拒绝，force保留任意同级序列项及其注释', async () => {
+  const path = "E:\\父目录\\O'Brien\\dist\\mcp\\server.js";
+  const base = ['- insert:', '    - id: mcp-swarmops', '      config:', '        args: []', '    # sibling comment retained', '    - name: retained-without-id', '      config: {}', '- id: connection', ''].join('\n');
+  const code = [
+    "import assert from 'node:assert/strict';",
+    "const exit = process.exit; process.exit = () => {}; process.argv = ['node', 'register-helpers', '--help'];",
+    'try {',
+    `const { buildMcpEntryText: build, insertMcpEntryIntoText: insert, replaceMcpEntryInText: replace } = await import(${JSON.stringify(pathToFileURL(CLI_JS).href)});`,
+    `const path = ${JSON.stringify(path)};`,
+    "const entry = build(path, '0.1.5'); const quoted = path.replace(/'/g, \"''\");",
+    "assert.ok(entry.includes(\"args: [ '\" + quoted + \"' ]\"));",
+    "for (const nl of ['\\n', '\\r']) assert.throws(() => build(path + nl, '0.1.5'), /换行/);",
+    `const sample = ${JSON.stringify(base)};`,
+    "const replaced = replace(sample, entry); assert.ok(replaced.text.includes('    - name: retained-without-id')); assert.ok(replaced.text.includes('    # sibling comment retained')); assert.ok(replaced.text.includes('- id: connection'));",
+    "assert.equal((replaced.text.match(/- id: mcp-swarmops/g) ?? []).length, 1);",
+    "assert.equal(insert('- insert:\\n', entry).mode, 'insert-list');",
+    "console.log('REGISTER_HELPERS_OK');",
+    '} finally { process.exit = exit; }',
+  ].join('\n');
+  const run = await spawnNode('--input-type=module', ['-e', code], {}, { timeoutMs: 10_000 });
+  assert.equal(run.code, 0, run.stderr);
+  assert.ok(run.stdout.includes('REGISTER_HELPERS_OK'));
+});
+
+test('W4: 非列表/多insert/多target/目标层次不明均在备份前拒写', async () => {
+  const duplicate = '- insert:\n    - id: mcp-swarmops\n      config: {}\n    - id: mcp-swarmops\n      config: {}\n';
+  const samples = [
+    '- insert: {}\n',
+    '- insert:\n    mapping: value\n',
+    '- insert:\n    - id: one\n- insert:\n    - id: two\n',
+    duplicate,
+    '- id: mcp-swarmops\n  config: {}\n',
+    '- insert:\n    - id: "mcp-swarmops"\n      config: {}\n',
+    '- insert:\n    - id: owner\n      config:\n        - id: mcp-swarmops\n',
+    '- { insert: [] }\n',
+    '- insert:\n    - "id": mcp-swarmops\n      config: {}\n',
+    "- insert:\n    - 'id': 'mcp-swarmops'\n      config: {}\n",
+    "- insert:\n    - id: 'mcp-swarmops'\n      config: {}\n",
+    '- insert:\n    - name: existing\n      id: mcp-swarmops\n      config: {}\n',
+    "- insert:\n    - name: existing\n      id: 'mcp-swarmops'\n      config: {}\n",
+    '- insert:\n    - { id: mcp-swarmops, config: {} }\n',
+    '- insert:\n    - id: owner\n      config:\n        - "id": mcp-swarmops\n',
+    '- insert:\n    - id: owner\n      config:\n        - name: nested\n          id: mcp-swarmops\n',
+    '- insert:\n    - id: owner\n      config:\n        - { name: nested, id: mcp-swarmops }\n',
+  ];
+  for (const [index, text] of samples.entries()) {
+    const { env, patchFile } = await makeRegisterHost(`register-reject-${index}`);
+    writeFileSync(patchFile, text, 'utf8');
+    const before = readFileSync(patchFile);
+    for (const force of [false, true]) {
+      const run = await spawnCli(['register', '--write', '--yes', ...(force ? ['--force'] : [])], env);
+      assert.equal(run.code, 1, run.stderr);
+      assert.match(run.stderr, /无法安全定位配置编辑区域/);
+      assert.deepEqual(readFileSync(patchFile), before);
+      assert.equal(readdirSync(dirname(patchFile)).filter((name) => name.includes('swarmops-register')).length, 0);
+    }
+  }
 });
