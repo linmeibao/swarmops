@@ -311,8 +311,8 @@ async function resolveWorkspaceForCwd(
 function workspaceResolveError(cwd: string, ctx: ToolContext): ToolOutcome {
   const message =
     `无法解析 workspaceId：cwd = ${cwd}。`
-    + `已尝试两路本地解析均未命中：① 缓存 ${join(ctx.harnessHome, 'workspace-map.json')}（未命中或不存在）；`
-    + `② GUI 排序表桥接 ${join(ctx.profileDir, 'desktop-storage.json')}（未命中或不存在——纯 API 建的会话不进 GUI 排序表）。`
+    + `未找到唯一有效映射（缺失、结构无效或候选有歧义）：① 缓存 ${join(ctx.harnessHome, 'workspace-map.json')}；`
+    + `② GUI 排序表桥接 ${join(ctx.profileDir, 'desktop-storage.json')}（纯 API 建的会话不进 GUI 排序表）。`
     + `修复：确认该工作区对应的 workspace UUID 后，将其写入 workspace-map.json 的 byCwd：`
     + `{ "${cwd.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase()}": "<完整UUID>" }，然后重试。`
     + `server 不猜测、不取默认工作区（错开到别的项目比报错更坏）。`;
@@ -386,6 +386,14 @@ async function tryLookupSession(
   }
 }
 
+/** 仅以实际回读 cwd 晋升桥接映射；不据请求值补造事实。 */
+function rememberVerifiedWorkspace(ctx: ToolContext, cwd: string, workspaceId: string, info: SessionInfo | undefined): void {
+  const actualCwd = sessionCwd(info);
+  const norm = (value: string): string => value.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
+  if (actualCwd !== null && norm(actualCwd) !== '' && norm(actualCwd) === norm(cwd)) {
+    rememberWorkspace(ctx.harnessHome, cwd, workspaceId);
+  }
+}
 /** 反查结果 → 目标摘要块（dry_run 摘要的 target 字段） */
 function describeTarget(info: SessionInfo | undefined): Record<string, unknown> {
   if (info === undefined) {
@@ -1018,8 +1026,10 @@ async function toolSessionCreate(args: Record<string, unknown>, ctx: ToolContext
       workspaceGroup: sanitizeGroupKey(workspaceId),
       exec: async () => {
         const value = await ctx.sessions.sessionCreate(workspaceId);
-        // 建窗成功 → 落缓存（桥接触发的也写：源头是 GUI 排序表 × session/list 实测数据，不是猜）
-        rememberWorkspace(ctx.harnessHome, cwd, workspaceId);
+        if (resolved.source === 'bridge') {
+          const info = await tryLookupSession(ctx, value);
+          rememberVerifiedWorkspace(ctx, cwd, workspaceId, info);
+        }
         return value;
       },
       formatResult: (value) => ({ executed: true, sessionId: typeof value === 'string' ? value : value }),
@@ -1092,8 +1102,6 @@ async function toolSessionOpen(args: Record<string, unknown>, ctx: ToolContext):
         };
         const sessionId = await ctx.sessions.sessionCreate(workspaceId);
         state.completed.push('create');
-        // 建窗成功 → 落缓存（解析来源是缓存或 GUI 实测桥接，均非猜测）
-        rememberWorkspace(ctx.harnessHome, cwd, workspaceId);
         const runStep = async (name: string, fn: () => Promise<unknown>): Promise<void> => {
           if (state.failedAt !== null) return;
           try {
@@ -1117,6 +1125,9 @@ async function toolSessionOpen(args: Record<string, unknown>, ctx: ToolContext):
         // 保留 setPermission 自身的回读；末次 best-effort 快照独立返回，不用 requested 补事实。
         // allStepsCompleted 仍只表示步骤调用未抛错，不代表权限/模型/cwd 已符合请求。
         const info = await tryLookupSession(ctx, sessionId);
+        if (resolved.source === 'bridge') {
+          rememberVerifiedWorkspace(ctx, cwd, workspaceId, info);
+        }
         const values = info?.projections?.values;
         const permission = values?.permissions?.currentValue;
         return {
@@ -1503,7 +1514,7 @@ async function toolSessionList(args: Record<string, unknown>, ctx: ToolContext):
 
 /**
  * 单工具调用分发（含审计与统一出口）。所有出口都记审计（executed/dry_run/rejected/
- * error/invalid_args），审计失败在结果文本追加警示行（护栏失效必须可见）。
+ * error/invalid_args），审计失败追加独立警示块，第一块完整 JSON 保持不变。
  */
 async function handleToolCall(
   request: { params: { name: string; arguments?: Record<string, unknown> } },
@@ -1572,9 +1583,15 @@ async function handleToolCall(
     entry['deliveryState'] = outcome.delivery.deliveryState;
   }
   const auditFailure = audit.write(entry, outcome.groupKey);
-  const text = auditFailure === null ? outcome.text : `${outcome.text}\n[AUDIT_WRITE_FAILED: ${toolName === 'sessionPrompt' ? '审计写入失败；异常详情已脱敏。' : auditFailure}]`;
+  const content: Array<{ type: 'text'; text: string }> = [{ type: 'text', text: outcome.text }];
+  if (auditFailure !== null) {
+    content.push({
+      type: 'text',
+      text: JSON.stringify({ code: 'AUDIT_WRITE_FAILED', message: '审计写入失败；异常详情已脱敏。' }),
+    });
+  }
 
-  return { content: [{ type: 'text', text }], isError: outcome.isError };
+  return { content, isError: outcome.isError };
 }
 
 /** ============ server 组装与入口 ============ */

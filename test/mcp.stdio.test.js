@@ -9,19 +9,19 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 
-import { SERVER_JS, MOCK_TOKEN, MockDshServer, writeDesktopStorage, writeSyntheticV4Log, makeScratch } from './helpers.mjs';
+import { SERVER_JS, MOCK_TOKEN, MockDshServer, withCleanup, withMockProbe, writeDesktopStorage, writeSyntheticV4Log, makeScratch } from './helpers.mjs';
 import { readWorkspaceMap, writeWorkspaceMap } from '../dist/adapters/dsh/workspace.js';
 
 import { McpProbe as StdioProbe } from './mcp-probe.mjs';
 
 /** 默认请求 2s + close 最多 1s，为 IT06 的 10s 总预算留出收尾空间。 */
 class McpProbe extends StdioProbe {
-  constructor(env) {
-    super(spawn(process.execPath, [SERVER_JS], { env, cwd: join(SERVER_JS, '..', '..', '..') }));
+  constructor(env, nodeArgs = []) {
+    super(spawn(process.execPath, [...nodeArgs, SERVER_JS], { env, cwd: join(SERVER_JS, '..', '..', '..') }));
   }
 }
 
@@ -41,7 +41,7 @@ test('stdio 探针多连：initialize → tools/list(十工具) → sessionList(
   mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
 
   const probe = new McpProbe(env);
-  try {
+  await withCleanup(async () => {
     // ① initialize：协议握手 + serverInfo
     const init = await probe.request('initialize', {
       protocolVersion: '2024-11-05',
@@ -145,9 +145,7 @@ test('stdio 探针多连：initialize → tools/list(十工具) → sessionList(
     assert.ok(noPending.result.isError, '无挂起请求应报错（不许静默通过）');
     assert.ok(noPending.result.content[0].text.includes('没有挂起中的 ask_user_question'));
 
-  } finally {
-    await probe.close().finally(() => mock.stop());
-  }
+  }, [() => probe.close(), () => mock.stop()]);
   void port;
 });
 
@@ -198,7 +196,7 @@ test('工具分发异常统一为脱敏 isError 结果并记 error 审计，且�
     assert.ok(!resultText.includes(exceptionMarker));
   };
 
-  try {
+  await withCleanup(async () => {
     const init = await probe.request('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
@@ -269,9 +267,7 @@ test('工具分发异常统一为脱敏 isError 结果并记 error 审计，且�
     assert.ok(!auditText.includes(MOCK_TOKEN), '审计不得泄露 token');
     assert.ok(!auditText.includes('synthetic-cookie'), '审计不得泄露 cookie');
     assert.ok(!auditText.includes(exceptionMarker), '完整审计内容不得泄露异常正文哨兵');
-  } finally {
-    await probe.close().finally(() => mock.stop());
-  }
+  }, [() => probe.close(), () => mock.stop()]);
   void port;
 });
 
@@ -301,7 +297,7 @@ test('sessionOpen：一次调用把窗开到可用；预演不触上游写、真
   };
   const countOf = (path) => mock.requests.filter((request) => request === `POST ${path}`).length;
 
-  try {
+  await withCleanup(async () => {
     const init = await probe.request('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
@@ -352,9 +348,7 @@ test('sessionOpen：一次调用把窗开到可用；预演不触上游写、真
       arguments: { cwd: cwdA, title: '只给了两个参数' },
     });
     assert.ok(bad.result.isError, '缺必传参数应报错');
-  } finally {
-    await probe.close().finally(() => mock.stop());
-  }
+  }, [() => probe.close(), () => mock.stop()]);
   void port;
 });
 
@@ -387,7 +381,7 @@ test('sessionOpen 部分失败保留恢复事实但不泄露哨兵异常正文',
     mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
     writeWorkspaceMap(join(env.APPDATA, 'dsh-desktop', 'harness'), { byCwd: { [cwd.toLowerCase()]: 'workspace-test' } });
     const probe = new McpProbe(env);
-    try {
+    await withCleanup(async () => {
       await probe.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'sentinel-test', version: '0' } });
       probe.notify('notifications/initialized', {});
       const result = await probe.request('tools/call', { name: 'sessionOpen', arguments: { cwd, title: 'sentinel-test', provider: 'modelreply', model: 'm', reasoningEffort: 'max', confirm: true } });
@@ -406,9 +400,7 @@ test('sessionOpen 部分失败保留恢复事实但不泄露哨兵异常正文',
       assert.ok(!text.includes(sentinel));
       const auditText = readdirSync(auditDir, { withFileTypes: true }).filter((e) => e.isDirectory()).flatMap((e) => readdirSync(join(auditDir, e.name)).map((n) => readFileSync(join(auditDir, e.name, n), 'utf8'))).join('\n');
       assert.ok(!auditText.includes(sentinel), '审计不得含哨兵');
-    } finally {
-      await probe.close().finally(() => mock.stop());
-    }
+    }, [() => probe.close(), () => mock.stop()]);
   }
 });
 
@@ -418,6 +410,16 @@ test('workspace 解析三态：缓存命中 / GUI 桥接命中并自动落缓存
   const cwdA = join(scratch, 'projA');
   const port = await mock.start(cwdA, join(scratch, 'projB'));
   mock.rpcOk = true; // 写类 RPC 回成功信封（解析成功后的建窗四步要真跑）
+  const originalHandle = mock.handle.bind(mock);
+  mock.handle = (req, res) => {
+    if (req.method === 'POST' && req.url === '/api/session/create') {
+      req.once('end', () => {
+        const id = 'session-99999999-aaaa-4bbb-8ccc-000000000009';
+        mock.items = [...mock.items.filter((item) => item.sessionId !== id), { sessionId: id, cwd: cwdA }];
+      });
+    }
+    originalHandle(req, res);
+  };
   const appData = join(scratch, 'appdata');
   const harnessHome = join(appData, 'dsh-desktop', 'harness');
   const profileDir = join(harnessHome, 'profiles', 'web');
@@ -437,7 +439,7 @@ test('workspace 解析三态：缓存命中 / GUI 桥接命中并自动落缓存
   };
   const countOf = (path) => mock.requests.filter((request) => request === `POST ${path}`).length;
 
-  try {
+  await withCleanup(async () => {
     const init = await probe.request('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
@@ -469,7 +471,7 @@ test('workspace 解析三态：缓存命中 / GUI 桥接命中并自动落缓存
     const bridgePayload = JSON.parse(bridgeHit.result.content[0].text);
     assert.equal(bridgePayload.executed, true);
     assert.equal(bridgePayload.allStepsCompleted, true);
-    // 桥接触发建窗成功后自动落缓存（下次同 cwd 直接命中，不再依赖 GUI 表）
+    // 建窗后实际回读同一sessionId的cwd匹配，才晋升桥接映射。
     assert.equal(readWorkspaceMap(harnessHome).byCwd[cwdA.toLowerCase()], 'ws-bridge');
 
     // 态③ 两路皆空：删缓存 + 无桥接映射的 cwd → 显式报错带修复指引，且一个上游写都不发生
@@ -485,9 +487,7 @@ test('workspace 解析三态：缓存命中 / GUI 桥接命中并自动落缓存
     assert.ok(missText.includes('workspace-map.json'), '报错应带缓存文件路径');
     assert.ok(missText.includes('desktop-storage.json'), '报错应带桥接文件路径');
     assert.equal(countOf('/api/session/create'), beforeCreate, '解析失败不得触上游建窗');
-  } finally {
-    await probe.close().finally(() => mock.stop());
-  }
+  }, [() => probe.close(), () => mock.stop()]);
   void port;
 });
 
@@ -495,52 +495,52 @@ test('IT01/C03: sessionOpen 只聚合原始权限检查和实际模型，不裁�
   const scratch = makeScratch('mcp-open-integrity');
   const cwd = join(scratch, 'project');
   const mock = new MockDshServer();
-  await mock.start(cwd, join(scratch, 'other'));
-  mock.rpcOk = true;
-  const sessionId = 'session-99999999-aaaa-4bbb-8ccc-000000000009';
-  const route = { provider: 'modelreply', model: 'requested-model', reasoningEffort: 'max' };
-  const actualModel = { lastUsed: null, next: route };
-  const snapshot = (permission, modelSelection = actualModel, actualCwd = cwd) => ({
-    sessionId, cwd: actualCwd,
-    projections: { values: { title: 'actual-title', permissions: { currentValue: permission }, modelSelection } },
-  });
-  let snapshots = [];
-  let listCalls = 0;
-  const originalHandle = mock.handle.bind(mock);
-  mock.handle = (req, res) => {
-    if (req.method !== 'POST' || req.url !== '/api/session/list') return originalHandle(req, res);
-    req.resume();
-    const item = snapshots[listCalls++];
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ type: 'server-response', result: item === 'error'
-      ? { ok: false, error: { code: 'MOCK_LIST_FAILURE', message: 'SENTINEL_LIST_SECRET' } }
-      : { ok: true, value: { items: item === null ? [] : [item] } } }));
-  };
-  const harnessHome = join(scratch, 'harness');
-  const env = {
-    ...process.env, APPDATA: join(scratch, 'appdata'),
-    SWARMOPS_HARNESS_HOME: harnessHome, SWARMOPS_PROFILE_DIR: join(scratch, 'profile'),
-    SWARMOPS_SESSIONS_ROOT: join(scratch, 'sessions'), SWARMOPS_DISABLE_REMOTE_EVENTS: '1',
-    SWARMOPS_HARNESS_LOG: join(scratch, 'harness.log'), SWARMOPS_AUDIT_DIR: join(scratch, 'audit'),
-  };
-  mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
-  writeWorkspaceMap(harnessHome, { byCwd: { [cwd.toLowerCase()]: 'ws-integrity' } });
-  const probe = new McpProbe(env);
-  const cases = [
-    ['normal', snapshot('danger-full-access'), snapshot('danger-full-access')],
-    ['permission mismatch', snapshot('read-only'), snapshot('read-only')],
-    ['permission unknown', snapshot('unknown'), snapshot('unknown')],
-    ['model unchanged', snapshot('danger-full-access'), snapshot('danger-full-access', { lastUsed: route, next: { model: 'old-model' } })],
-    ['model null', snapshot('danger-full-access'), snapshot('danger-full-access', null)],
-    ['model empty', snapshot('danger-full-access'), snapshot('danger-full-access', {})],
-    ['projection absent', { sessionId, cwd }, { sessionId, cwd }],
-    ['session absent', null, null],
-    ['cwd mismatch', snapshot('danger-full-access'), snapshot('danger-full-access', actualModel, join(scratch, 'wrong'))],
-    ['separate readbacks', snapshot('read-only'), snapshot('danger-full-access')],
-    ['final lookup missing', snapshot('danger-full-access'), null],
-    ['final lookup throws', snapshot('danger-full-access'), 'error'],
-  ];
-  try {
+  await withMockProbe(mock, async (useProbe) => {
+    await mock.start(cwd, join(scratch, 'other'));
+    mock.rpcOk = true;
+    const sessionId = 'session-99999999-aaaa-4bbb-8ccc-000000000009';
+    const route = { provider: 'modelreply', model: 'requested-model', reasoningEffort: 'max' };
+    const actualModel = { lastUsed: null, next: route };
+    const snapshot = (permission, modelSelection = actualModel, actualCwd = cwd) => ({
+      sessionId, cwd: actualCwd,
+      projections: { values: { title: 'actual-title', permissions: { currentValue: permission }, modelSelection } },
+    });
+    let snapshots = [];
+    let listCalls = 0;
+    const originalHandle = mock.handle.bind(mock);
+    mock.handle = (req, res) => {
+      if (req.method !== 'POST' || req.url !== '/api/session/list') return originalHandle(req, res);
+      req.resume();
+      const item = snapshots[listCalls++];
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'server-response', result: item === 'error'
+        ? { ok: false, error: { code: 'MOCK_LIST_FAILURE', message: 'SENTINEL_LIST_SECRET' } }
+        : { ok: true, value: { items: item === null ? [] : [item] } } }));
+    };
+    const harnessHome = join(scratch, 'harness');
+    const env = {
+      ...process.env, APPDATA: join(scratch, 'appdata'),
+      SWARMOPS_HARNESS_HOME: harnessHome, SWARMOPS_PROFILE_DIR: join(scratch, 'profile'),
+      SWARMOPS_SESSIONS_ROOT: join(scratch, 'sessions'), SWARMOPS_DISABLE_REMOTE_EVENTS: '1',
+      SWARMOPS_HARNESS_LOG: join(scratch, 'harness.log'), SWARMOPS_AUDIT_DIR: join(scratch, 'audit'),
+    };
+    mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
+    writeWorkspaceMap(harnessHome, { byCwd: { [cwd.toLowerCase()]: 'ws-integrity' } });
+    const probe = useProbe(() => new McpProbe(env));
+    const cases = [
+      ['normal', snapshot('danger-full-access'), snapshot('danger-full-access')],
+      ['permission mismatch', snapshot('read-only'), snapshot('read-only')],
+      ['permission unknown', snapshot('unknown'), snapshot('unknown')],
+      ['model unchanged', snapshot('danger-full-access'), snapshot('danger-full-access', { lastUsed: route, next: { model: 'old-model' } })],
+      ['model null', snapshot('danger-full-access'), snapshot('danger-full-access', null)],
+      ['model empty', snapshot('danger-full-access'), snapshot('danger-full-access', {})],
+      ['projection absent', { sessionId, cwd }, { sessionId, cwd }],
+      ['session absent', null, null],
+      ['cwd mismatch', snapshot('danger-full-access'), snapshot('danger-full-access', actualModel, join(scratch, 'wrong'))],
+      ['separate readbacks', snapshot('read-only'), snapshot('danger-full-access')],
+      ['final lookup missing', snapshot('danger-full-access'), null],
+      ['final lookup throws', snapshot('danger-full-access'), 'error'],
+    ];
     await probe.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'integrity-open', version: '0' } });
     probe.notify('notifications/initialized', {});
     for (const [label, first, final] of cases) {
@@ -575,9 +575,7 @@ test('IT01/C03: sessionOpen 只聚合原始权限检查和实际模型，不裁�
       ], `${label}: 写序列保持不变`);
       assert.ok(!response.result.content[0].text.includes('SENTINEL_LIST_SECRET'));
     }
-  } finally {
-    await probe.close().finally(() => mock.stop());
-  }
+  });
 });
 
 test('IT03/C04: 合成 waterfall 多题完整性——非法零提交、原 pending 随后合法恰好提交一次', async () => {
@@ -686,7 +684,7 @@ test('IT03/C04: 合成 waterfall 多题完整性——非法零提交、原 pend
   mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
   const probe = new McpProbe(env);
   let barrierTimeout;
-  try {
+  await withCleanup(async () => {
     await probe.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'integrity-answer', version: '0' } });
     probe.notify('notifications/initialized', {});
     await Promise.race([ready.promise, new Promise((_, reject) => { barrierTimeout = setTimeout(() => reject(new Error('synthetic waterfall barrier timeout')), 8000); })]);
@@ -719,13 +717,12 @@ test('IT03/C04: 合成 waterfall 多题完整性——非法零提交、原 pend
       assert.equal(replay.result.isError, true, `${label}: 成功后 pending 已消费`);
       assert.equal(submissions.length, before + 1, `${label}: 重复调用不得再次提交`);
     }
-  } finally {
-    clearTimeout(barrierTimeout);
-    await probe.close().finally(async () => {
-      for (const socket of sockets) socket.destroy();
-      await mock.stop();
-    });
-  }
+  }, [
+    () => clearTimeout(barrierTimeout),
+    () => probe.close(),
+    () => withCleanup(async () => {}, sockets.map((socket) => () => socket.destroy())),
+    () => mock.stop(),
+  ]);
 });
 
 /* ============================================================================
@@ -737,7 +734,7 @@ test('IT03/C04: 合成 waterfall 多题完整性——非法零提交、原 pend
  * 不重发原开工令；以后按需增加 requestId 可追踪事实。
  *
  * 本组用例验证投递关联与保守结果合同；显式错误信封也不等于无副作用。
- * 每条用例自带 { timeout: 10_000 }，无固定 sleep：只用响应/条件推进，全部 handle 在 finally 收尾。
+ * 每条用例自带 { timeout: 10_000 }，无固定 sleep：只用响应/条件推进，全部 handle 经 withCleanup 收尾，业务错误优先。
  * ========================================================================== */
 
 /**
@@ -803,7 +800,7 @@ test('IT06/O04-a: 上游已接收但响应丢失 → 明确失败（非成功）
   // 上游「已接收但响应丢失」：读完整请求体（= 已接收）后直接断连，一个字节都不回
   const received = interceptPrompt(mock, (parsed, req, res) => { res.destroy(); });
   const probe = new McpProbe(env);
-  try {
+  await withCleanup(async () => {
     await probe.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'it06-lost', version: '0' } });
     probe.notify('notifications/initialized', {});
     const response = await probe.request('tools/call', {
@@ -852,9 +849,7 @@ test('IT06/O04-a: 上游已接收但响应丢失 → 明确失败（非成功）
     // 说明：paramsDigest.content 按设计保留正文预览（审计用于核现场），不是异常泄露；
     // 恰恰是这条摘要让"未知态"仍可人工核对到底哪份开工令可能已落地。
     assert.ok(String(entries[0].paramsDigest.content).startsWith(sentinel), 'audit 保留正文预览（核现场用）');
-  } finally {
-    await probe.close().finally(() => mock.stop());
-  }
+  }, [() => probe.close(), () => mock.stop()]);
 });
 
 test('IT06/O04-b: 未知态不得伪报"未投递"，本地 requestId 贯穿结果与审计', { timeout: 10_000 }, async () => {
@@ -869,7 +864,7 @@ test('IT06/O04-b: 未知态不得伪报"未投递"，本地 requestId 贯穿结�
   const content = `${sentinel} 开工令正文`;
   const received = interceptPrompt(mock, (parsed, req, res) => { res.destroy(); });
   const probe = new McpProbe(env);
-  try {
+  await withCleanup(async () => {
     await probe.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'it06-unknown', version: '0' } });
     probe.notify('notifications/initialized', {});
     const response = await probe.request('tools/call', {
@@ -909,9 +904,7 @@ test('IT06/O04-b: 未知态不得伪报"未投递"，本地 requestId 贯穿结�
     assert.equal(entry.requestId, payload.requestId);
     assert.equal(entry.deliveryState, payload.deliveryState);
     assert.notEqual(payload.requestId, received[0].rpcId);
-  } finally {
-    await probe.close().finally(() => mock.stop());
-  }
+  }, [() => probe.close(), () => mock.stop()]);
 });
 
 test('IT06/O04-c: queue 延迟——日志目录暂缺时 sessionDir 为 null（不伪造路径），目录到位后可定位回取', { timeout: 10_000 }, async () => {
@@ -926,7 +919,7 @@ test('IT06/O04-c: queue 延迟——日志目录暂缺时 sessionDir 为 null（
   const sessionId = `session-${uuid}`;
   const sessionsRoot = env.SWARMOPS_SESSIONS_ROOT; // 刻意不创建：模拟"投递已受理但日志目录尚未生成"
   const probe = new McpProbe(env);
-  try {
+  await withCleanup(async () => {
     await probe.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'it06-delay', version: '0' } });
     probe.notify('notifications/initialized', {});
 
@@ -978,9 +971,7 @@ test('IT06/O04-c: queue 延迟——日志目录暂缺时 sessionDir 为 null（
     assert.equal(targeted.bodies.count, 1);
     assert.deepEqual(targeted.targeted, { seqFrom: 0, seqTo: 2 });
     assert.equal(targeted.lastTurnEnd.kind, 'completed');
-  } finally {
-    await probe.close().finally(() => mock.stop());
-  }
+  }, [() => probe.close(), () => mock.stop()]);
 });
 
 test('IT06/O04-d: 两次合法投递各自新生成 requestId（幂等键不因重复调用复用）', { timeout: 10_000 }, async () => {
@@ -997,7 +988,7 @@ test('IT06/O04-d: 两次合法投递各自新生成 requestId（幂等键不因�
     res.end(JSON.stringify({ type: 'server-response', rpcId: parsed.rpcId, result: { ok: true, value: {} } }));
   });
   const probe = new McpProbe(env);
-  try {
+  await withCleanup(async () => {
     await probe.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'it06-request-id', version: '0' } });
     probe.notify('notifications/initialized', {});
     const call = () => probe.request('tools/call', {
@@ -1034,9 +1025,7 @@ test('IT06/O04-d: 两次合法投递各自新生成 requestId（幂等键不因�
     assert.deepEqual(received[0].payload.args.request.content, [{ type: 'text', text: content }]);
     assert.equal(received[0].payload.args.request.mode, 'queue');
     assert.equal(received[0].payload.args.request.sessionId, sessionId);
-  } finally {
-    await probe.close().finally(() => mock.stop());
-  }
+  }, [() => probe.close(), () => mock.stop()]);
 });
 
 // 显式拒绝信封对照：没有可信错误码合同时仍 unknown，不猜测无副作用。
@@ -1072,7 +1061,7 @@ for (const scenario of ['explicit-error', 'bad-json', 'body-read', 'http-error',
       }
     });
     const probe = new McpProbe(env);
-    try {
+    await withCleanup(async () => {
       await probe.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'it06-safe', version: '0' } });
       probe.notify('notifications/initialized', {});
       const response = await probe.request('tools/call', {
@@ -1116,9 +1105,7 @@ for (const scenario of ['explicit-error', 'bad-json', 'body-read', 'http-error',
         assert.ok(!output.includes(MOCK_TOKEN));
         assert.ok(!/private\.invalid|cookie=SECRET|SESSION_NOT_FOUND/.test(output));
       }
-    } finally {
-      await probe.close().finally(() => mock.stop());
-    }
+    }, [() => probe.close(), () => mock.stop()]);
   });
 }
 
@@ -1130,7 +1117,7 @@ test('IT06/O04-f: 预演、未确认及非法参数零写入且不伪造投递�
   mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
   const received = interceptPrompt(mock, (_body, _req, res) => { res.destroy(); });
   const probe = new McpProbe(env);
-  try {
+  await withCleanup(async () => {
     await probe.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'it06-zero', version: '0' } });
     probe.notify('notifications/initialized', {});
     const base = { sessionId: 'session-11111111-aaaa-4bbb-8ccc-000000000001', content: 'benign', requestId: 'FORGED', deliveryState: 'accepted' };
@@ -1176,26 +1163,70 @@ test('IT06/O04-f: 预演、未确认及非法参数零写入且不伪造投递�
       assert.equal(entry.paramsDigest[key], '[INVALID]', `${key} 错类型必须记固定占位符`);
     }
     assert.equal(audit.entries[0].paramsDigest.content, base.content, '合法正文保留既有预览合同');
-  } finally {
-    await probe.close().finally(() => mock.stop());
-  }
+  }, [() => probe.close(), () => mock.stop()]);
+});
+
+test('IT06/O04-h: accepted 后结果序列化抛错仍保留同键受理事实；隔离 preload 不污染其他进程', { timeout: 10_000 }, async () => {
+  const scratch = makeScratch('it06-postprocess');
+  const mock = new MockDshServer();
+  await withMockProbe(mock, async (useProbe) => {
+    await mock.start(join(scratch, 'projA'), join(scratch, 'projB'));
+    const env = deliveryEnv(scratch);
+    mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
+    const received = interceptPrompt(mock, (body, _req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: { upstreamAccepted: true } } }));
+    });
+    const preload = new URL('./fixtures/prompt-postprocess-failure.mjs', import.meta.url).href;
+    // --import 只传给本次 child；不设置 NODE_OPTIONS，不修改生产故障开关/共享 dist。
+    const probe = useProbe(() => new McpProbe(env, ['--import', preload]));
+    await probe.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'it06-postprocess', version: '0' } });
+    probe.notify('notifications/initialized', {});
+    const response = await probe.request('tools/call', { name: 'sessionPrompt', arguments: {
+      sessionId: 'session-11111111-aaaa-4bbb-8ccc-000000000001', content: 'benign postprocess content', confirm: true,
+    } });
+    assert.equal(response.error, undefined, '必须落到工具结果 catch，而非协议错误');
+    assert.equal(response.result.isError, true, '人工 toJSON 抛错必须真的触发格式化 catch');
+    assert.equal(received.length, 1, '先经原方法成功写入，且不重发');
+    assert.equal(mock.requests.filter((line) => line === 'POST /api/session/prompt').length, 1);
+    const text = response.result.content[0].text;
+    const payload = JSON.parse(text);
+    const requestId = received[0].payload.args.request.requestId;
+    assert.match(requestId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+    assert.deepEqual(payload, { error: 'MCP 工具执行失败；异常详情已脱敏。', requestId, deliveryState: 'accepted' });
+    assert.equal(payload.executed, undefined, '本地格式化失败不可伪称整条工具成功');
+    const audit = readAudit(env.SWARMOPS_AUDIT_DIR);
+    const entries = audit.entries.filter((entry) => entry.tool === 'sessionPrompt');
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].outcome, 'error');
+    assert.equal(entries[0].ok, false);
+    assert.equal(entries[0].requestId, requestId);
+    assert.equal(entries[0].deliveryState, 'accepted', '本地后处理失败不得降级上游已受理事实');
+    assert.equal(entries[0].auditSchema, 2);
+    assert.equal(entries[0].error, payload.error);
+    for (const output of [text, audit.raw]) {
+      assert.ok(!output.includes('O04_POSTPROCESS_PRIVATE_SENTINEL'));
+      assert.ok(!output.includes('synthetic_cookie=private'));
+      assert.ok(!output.includes(MOCK_TOKEN));
+    }
+  });
 });
 
 test('IT06/O04-g: 审计写失败不丢受理事实、不泄露本地异常路径', { timeout: 10_000 }, async () => {
   const marker = 'PRIVATE_AUDIT_PATH';
   const scratch = makeScratch(marker);
   const mock = new MockDshServer();
-  await mock.start(join(scratch, 'projA'), join(scratch, 'projB'));
-  const env = deliveryEnv(scratch);
-  mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
-  // 现存普通文件不可充作审计目录；只在临时夹具内制造确定的写失败。
-  env.SWARMOPS_AUDIT_DIR = env.SWARMOPS_HARNESS_LOG;
-  const received = interceptPrompt(mock, (body, _req, res) => {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: {} } }));
-  });
-  const probe = new McpProbe(env);
-  try {
+  await withMockProbe(mock, async (useProbe) => {
+    await mock.start(join(scratch, 'projA'), join(scratch, 'projB'));
+    const env = deliveryEnv(scratch);
+    mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
+    // 现存普通文件不可充作审计目录；只在临时夹具内制造确定的写失败。
+    env.SWARMOPS_AUDIT_DIR = env.SWARMOPS_HARNESS_LOG;
+    const received = interceptPrompt(mock, (body, _req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: {} } }));
+    });
+    const probe = useProbe(() => new McpProbe(env));
     await probe.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'it06-audit-fail', version: '0' } });
     probe.notify('notifications/initialized', {});
     const response = await probe.request('tools/call', { name: 'sessionPrompt', arguments: {
@@ -1203,17 +1234,212 @@ test('IT06/O04-g: 审计写失败不丢受理事实、不泄露本地异常路�
     } });
     assert.equal(response.result.isError, false);
     assert.equal(received.length, 1);
-    const text = response.result.content[0].text;
-    const [json, warning] = text.split('\n[AUDIT_WRITE_FAILED: ');
-    const payload = JSON.parse(json);
+    const text = response.result.content.map((part) => part.text).join('\n');
+    assert.equal(response.result.content.length, 2);
+    const payload = JSON.parse(response.result.content[0].text);
     assert.equal(payload.executed, true);
     assert.equal(payload.deliveryState, 'accepted');
     assert.equal(payload.requestId, received[0].payload.args.request.requestId);
-    assert.equal(warning, '审计写入失败；异常详情已脱敏。]');
+    assert.deepEqual(JSON.parse(response.result.content[1].text), { code: 'AUDIT_WRITE_FAILED', message: '审计写入失败；异常详情已脱敏。' });
     assert.ok(!text.includes(marker));
     assert.ok(!text.includes(env.SWARMOPS_AUDIT_DIR));
     assert.ok(!/ENOTDIR|EEXIST|mkdir/.test(text));
-  } finally {
-    await probe.close().finally(() => mock.stop());
+  });
+});
+
+// useProbe来自已在start前建立的withMockProbe作用域，不能在helper外遗漏setup清理。
+async function p2Probe(useProbe, env, body, nodeArgs = []) {
+  const probe = useProbe(() => new McpProbe(env, nodeArgs));
+  await probe.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'p2-static-candidate', version: '0' } });
+  probe.notify('notifications/initialized', {});
+  return await body(probe);
+}
+
+test('IT07/O05: 双候选正反顺序，Create/Open已确认仍零上游写且坏缓存不改', { timeout: 30_000 }, async () => {
+  for (const reverse of [false, true]) {
+    const scratch = makeScratch(`p2-ambiguous-${reverse}`);
+    const mock = new MockDshServer();
+    await withMockProbe(mock, async (useProbe) => {
+      const cwd = join(scratch, 'project');
+      await mock.start(cwd, cwd);
+      mock.rpcOk = true;
+      const env = deliveryEnv(scratch);
+      mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
+      const profile = env.SWARMOPS_PROFILE_DIR;
+      const entries = [['ws-a', [mock.items[0].sessionId]], ['ws-b', [mock.items[1].sessionId]]];
+      writeDesktopStorage(profile, Object.fromEntries(reverse ? entries.reverse() : entries));
+      mkdirSync(env.SWARMOPS_HARNESS_HOME, { recursive: true });
+      const mapFile = join(env.SWARMOPS_HARNESS_HOME, 'workspace-map.json');
+      const raw = '{INVALID_CACHE_MUST_REMAIN';
+      writeFileSync(mapFile, raw, 'utf8');
+      await p2Probe(useProbe, env, async (probe) => {
+        for (const name of ['sessionCreate', 'sessionOpen']) {
+          const response = await probe.request('tools/call', { name, arguments: { cwd, title: 'P2', provider: 'mock', model: 'm', reasoningEffort: 'medium', confirm: true } });
+          assert.equal(response.result.isError, true, name);
+          const payload = JSON.parse(response.result.content[0].text);
+          assert.match(payload.error, /无法解析 workspaceId/);
+          assert.equal(payload.executed, undefined);
+        }
+        assert.deepEqual(mock.requests.filter((line) => line.startsWith('POST ') && line !== 'POST /api/session/list'), []);
+        assert.equal(readFileSync(mapFile, 'utf8'), raw);
+      });
+    });
   }
+});
+
+test('IT07/O05: Create/Open仅实际cwd匹配晋升，缺失/冲突/查询或缓存失败保留已建事实', { timeout: 60_000 }, async () => {
+  const names = ['sessionCreate', 'sessionOpen'];
+  for (const name of names) {
+    for (const mode of ['match', 'wrong', 'missing', 'cwd-absent', 'final-error', 'bad-json', 'bad-shape', 'write-fail', 'stale-cache']) {
+      const scratch = makeScratch(`p2-promote-${name}-${mode}`);
+      const mock = new MockDshServer();
+      await withMockProbe(mock, async (useProbe) => {
+        const cwd = join(scratch, 'project');
+        const wrong = join(scratch, 'different-project');
+        await mock.start(cwd, join(scratch, 'other'));
+        mock.rpcOk = true;
+        const env = deliveryEnv(scratch);
+        mkdirSync(env.SWARMOPS_HARNESS_HOME, { recursive: true });
+        mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
+        writeDesktopStorage(env.SWARMOPS_PROFILE_DIR, { 'ws-bridge': [mock.items[0].sessionId] });
+        const mapFile = join(env.SWARMOPS_HARNESS_HOME, 'workspace-map.json');
+        let before = null;
+        if (mode === 'bad-json' || mode === 'bad-shape') {
+          before = mode === 'bad-json' ? '{PRIVATE_BAD_CACHE' : JSON.stringify({ byCwd: 'PRIVATE_BAD_STRUCTURE' });
+          writeFileSync(mapFile, before, 'utf8');
+        } else if (mode === 'stale-cache') {
+          before = JSON.stringify({ byCwd: { [cwd.toLowerCase()]: 'ws-cached' } });
+          writeFileSync(mapFile, before, 'utf8');
+        }
+        const original = mock.handle.bind(mock);
+        let created = false, afterLists = 0;
+        const received = [];
+        mock.handle = (req, res) => {
+          if (req.method === 'POST' && req.url === '/api/session/create') {
+            let raw = '';
+            req.on('data', (chunk) => { raw += chunk; });
+            req.once('end', () => { received.push(JSON.parse(raw)); created = true; });
+            return original(req, res);
+          }
+          if (req.method === 'POST' && req.url === '/api/session/list') {
+            mock.requests.push('POST /api/session/list');
+            req.resume();
+            if (created) afterLists++;
+            const fail = created && mode === 'final-error' && (name === 'sessionCreate' || afterLists >= 2);
+            const actual = mode === 'wrong' || mode === 'stale-cache' ? wrong : cwd;
+            const item = { sessionId: 'session-99999999-aaaa-4bbb-8ccc-000000000009', cwd: actual, projections: { values: { permissions: { currentValue: 'danger-full-access' } } } };
+            if (mode === 'cwd-absent') delete item.cwd;
+            const items = [...mock.items, ...(created && mode !== 'missing' ? [item] : [])];
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ type: 'server-response', result: fail ? { ok: false, error: { code: 'PRIVATE_LIST_FAILURE', message: 'PRIVATE_LIST_SECRET' } } : { ok: true, value: { items } } }));
+            return;
+          }
+          original(req, res);
+        };
+        const writeMarker = join(scratch, 'cache-write-attempted');
+        const preloadCode = `import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';const original=fs.writeFileSync;fs.writeFileSync=function(file,...args){if(String(file).endsWith('workspace-map.json')){original.call(this,${JSON.stringify(writeMarker)},'attempted','utf8');throw new Error('PRIVATE_CACHE_WRITE_FAILURE');}return original.call(this,file,...args);};syncBuiltinESMExports();`;
+        const nodeArgs = mode === 'write-fail' ? ['--import', 'data:text/javascript,' + encodeURIComponent(preloadCode)] : [];
+        await p2Probe(useProbe, env, async (probe) => {
+          const response = await probe.request('tools/call', { name, arguments: { cwd, title: 'P2', provider: 'mock', model: 'm', reasoningEffort: 'medium', confirm: true } });
+          assert.equal(response.result.isError, false, `${name}/${mode}`);
+          const payload = JSON.parse(response.result.content[0].text);
+          assert.equal(payload.executed, true);
+          assert.equal(payload.sessionId, 'session-99999999-aaaa-4bbb-8ccc-000000000009');
+          assert.equal(received.length, 1, '缓存/查询失败不得自动再建窗');
+          assert.equal(received[0].payload.args.request.workspaceId, mode === 'stale-cache' ? 'ws-cached' : 'ws-bridge');
+          const paths = mock.requests.filter((line) => line.startsWith('POST ') && line !== 'POST /api/session/list');
+          assert.deepEqual(paths, name === 'sessionCreate' ? ['POST /api/session/create'] : ['POST /api/session/create', 'POST /api/session/rename', 'POST /api/session/selectModel', 'POST /api/commands/execute']);
+          if (name === 'sessionOpen') {
+            assert.equal(payload.allStepsCompleted, true, '仍只表达4个步骤未抛错，不裁决cwd可用性');
+            assert.deepEqual(payload.completedSteps, ['create', 'rename', 'selectModel', 'setPermission']);
+            assert.equal(payload.cwd, mode === 'missing' || mode === 'cwd-absent' || mode === 'final-error' ? null : mode === 'wrong' || mode === 'stale-cache' ? wrong : cwd);
+          }
+          if (mode === 'match') {
+            assert.equal(readWorkspaceMap(env.SWARMOPS_HARNESS_HOME).byCwd[cwd.toLowerCase()], 'ws-bridge');
+          } else if (before !== null) {
+            assert.equal(readFileSync(mapFile, 'utf8'), before, '坏缓存和已有可信缓存均不可被覆盖');
+          } else if (mode === 'write-fail') {
+            assert.equal(readFileSync(writeMarker, 'utf8'), 'attempted', '必须确实命中记缓存写失败注入');
+            assert.equal(existsSync(mapFile), false);
+          } else {
+            assert.equal(existsSync(mapFile), false, '缺实际匹配回读时不晋升映射');
+          }
+          assert.ok(!JSON.stringify(response).includes('PRIVATE_LIST_SECRET') && !JSON.stringify(response).includes('PRIVATE_CACHE_WRITE_FAILURE'));
+        }, nodeArgs);
+      });
+    }
+  }
+});
+
+test('B5/P2: 审计失败第一块始终完整JSON，警告独立固定脱敏，业务事实与写次数不变', { timeout: 30_000 }, async () => {
+  const scratch = makeScratch('p2-audit-shape');
+  const mock = new MockDshServer();
+  await withMockProbe(mock, async (useProbe) => {
+    await mock.start(join(scratch, 'project'), join(scratch, 'other'));
+    mock.rpcOk = true;
+    const env = deliveryEnv(scratch);
+    mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
+    const marker = 'PRIVATE_AUDIT_WARNING_MARKER';
+    env.SWARMOPS_AUDIT_DIR = join(scratch, marker);
+    writeFileSync(env.SWARMOPS_AUDIT_DIR, 'not-a-directory', 'utf8');
+    let unknown = false, failList = false, failWrite = false;
+    const received = interceptPrompt(mock, (body, _req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: unknown ? { ok: false, error: { code: 'MOCK_FAILURE', message: 'PRIVATE_UPSTREAM_SECRET' } } : { ok: true, value: {} } }));
+    });
+    const original = mock.handle.bind(mock);
+    mock.handle = (req, res) => {
+      if (req.method === 'POST' && ((req.url === '/api/session/list' && failList) || (req.url === '/api/session/rename' && failWrite))) {
+        mock.requests.push(`POST ${req.url}`);
+        req.resume();
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ type: 'server-response', result: { ok: false, error: { code: 'MOCK_FAILURE', message: 'PRIVATE_UPSTREAM_SECRET' } } }));
+        return;
+      }
+      original(req, res);
+    };
+    const id = 'session-11111111-aaaa-4bbb-8ccc-000000000001';
+    const cases = [
+      ['accepted', 'sessionPrompt', { sessionId: id, content: 'benign', confirm: true }, false, 1],
+      ['unknown', 'sessionPrompt', { sessionId: id, content: 'benign', confirm: true }, true, 1],
+      ['dry', 'sessionPrompt', { sessionId: id, content: 'benign', dry_run: true }, false, 0],
+      ['invalid', 'sessionPrompt', { sessionId: id, content: '', confirm: true }, true, 0],
+      ['read', 'sessionList', {}, false, 0],
+      ['read-error', 'sessionList', {}, true, 0],
+      ['write', 'sessionRename', { sessionId: id, title: 'P2', confirm: true }, false, 1],
+      ['write-error', 'sessionRename', { sessionId: id, title: 'P2', confirm: true }, true, 1],
+    ];
+    await p2Probe(useProbe, env, async (probe) => {
+      for (const [label, name, args, isError, writes] of cases) {
+        unknown = label === 'unknown';
+        failList = label === 'read-error';
+        failWrite = label === 'write-error';
+        const before = mock.requests.length;
+        const promptBefore = received.length;
+        const response = await probe.request('tools/call', { name, arguments: args });
+        assert.equal(response.result.isError, isError, label);
+        assert.equal(response.result.content.length, 2, label);
+        const payload = JSON.parse(response.result.content[0].text);
+        assert.deepEqual(JSON.parse(response.result.content[1].text), { code: 'AUDIT_WRITE_FAILED', message: '审计写入失败；异常详情已脱敏。' });
+        const currentWrites = mock.requests.slice(before).filter((line) => line.startsWith('POST ') && line !== 'POST /api/session/list');
+        assert.equal(currentWrites.length, writes, `${label}: 审计失败不得改变上游写次数`);
+        if (label === 'accepted' || label === 'unknown') {
+          assert.equal(received.length, promptBefore + 1);
+          assert.match(payload.requestId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+          assert.equal(payload.requestId, received[promptBefore].payload.args.request.requestId);
+          assert.equal(payload.deliveryState, label === 'accepted' ? 'accepted' : 'unknown');
+          assert.equal(payload.executed, label === 'accepted' ? true : undefined);
+        } else {
+          assert.equal(received.length, promptBefore);
+          assert.equal(payload.requestId, undefined);
+          assert.equal(payload.deliveryState, undefined);
+          if (label === 'dry') assert.equal(payload.dryRun, true);
+          if (label === 'write') assert.equal(payload.executed, true);
+        }
+        const text = response.result.content.map((part) => part.text).join('\n');
+        for (const secret of [marker, env.SWARMOPS_AUDIT_DIR, 'PRIVATE_UPSTREAM_SECRET']) assert.ok(!text.includes(secret), `${label}: 不泄露本地或上游异常`);
+        assert.ok(!/ENOTDIR|EEXIST|mkdir/.test(response.result.content[1].text));
+      }
+    });
+  });
 });
