@@ -142,7 +142,7 @@ export class DshRemoteEvents {
   /**
    * 回传答案：从挂起缓存取 eventId → POST /api/$events/result。
    * - 缓存未命中抛 DshRemoteEventsError（未连上/已答复/非 ask_user_question 挂起）；
-   * - RPC 层 ok=true 后从缓存移除该挂起（一次性 eventId）；
+   * - RPC 层 ok=true 后仅移除仍与本次 eventId 相同的挂起，不误删后到的新卡；
    * - answers 的 id 必须命中 pending.questions 的 id（防呆在调用方做，这里只透传）。
    */
   async answer(agentId: string, answers: QuestionAnswer[]): Promise<void> {
@@ -160,7 +160,10 @@ export class DshRemoteEvents {
       eventId: hit.eventId,
       outcome: { kind: 'result', value: { answers } },
     });
-    this.pending.delete(agentId);
+    // 等待旧 RPC 时同一会话可能已收到新卡；只消费本次成功答复的 eventId。
+    if (this.pending.get(agentId)?.eventId === hit.eventId) {
+      this.pending.delete(agentId);
+    }
   }
 
   /** 连接 + 失败退避重连（内部循环由 started 标志终止；连续失败到阈值时做一次有界 auth.refresh） */

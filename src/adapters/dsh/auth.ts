@@ -218,7 +218,15 @@ export class DshAuth {
     // 网络层异常（DSH 正在重启/端口已变导致连接拒绝等）统一转 DshAuthError，
     // 与"解析失败"同路径暴露，rpc 层 401 自愈链路只需处理一种鉴权错误。
     try {
+      const allowedOrigin = new URL(url).origin;
       for (let hop = 0; hop < MAX_REDIRECT_HOPS; hop += 1) {
+        const target = new URL(url);
+        if (target.origin !== allowedOrigin || target.username !== '' || target.password !== '') {
+          throw new DshAuthError(
+            '建立 DSH web 会话失败：拒绝非同源或含用户信息的重定向',
+            { logPath: this.harnessLogPath },
+          );
+        }
         const response = await fetch(url, {
           redirect: 'manual', // 手动跟跳：redirect:'follow' 时中间跳的 Set-Cookie 拿不到
           // 跟跳必须回发已收集的 cookie（EN04 诊断实锤：undici follow/裸跟跳不回发 cookie，
@@ -237,15 +245,24 @@ export class DshAuth {
         if (response.status >= 300 && response.status < 400) {
           const location = response.headers.get('location');
           if (location === null) break; // 3xx 但无 Location：异常形态，按失败处理
-          url = new URL(location, url).toString();
+          try {
+            url = new URL(location, url).toString();
+          } catch {
+            throw new DshAuthError(
+              '建立 DSH web 会话失败：重定向地址无效',
+              { logPath: this.harnessLogPath },
+            );
+          }
           continue;
         }
         reachedOk = response.status >= 200 && response.status < 300;
         break;
       }
     } catch (err: unknown) {
-      const cause = err instanceof Error ? err : undefined;
-      const timedOut = cause !== undefined && cause.name === 'TimeoutError';
+      if (err instanceof DshAuthError) throw err;
+      const timedOut = err instanceof Error && err.name === 'TimeoutError';
+      const cause = err instanceof Error ? new Error(timedOut ? 'DSH_AUTH_TIMEOUT' : 'DSH_AUTH_CONNECTION_FAILED') : undefined;
+      if (cause !== undefined && timedOut) cause.name = 'TimeoutError';
       throw new DshAuthError(
         `建立 DSH web 会话失败：GET /?token=<TOKEN> ${timedOut ? '超时（15s）' : '连接异常（DSH 未启动或端口已变）'}`,
         { cause, logPath: this.harnessLogPath },

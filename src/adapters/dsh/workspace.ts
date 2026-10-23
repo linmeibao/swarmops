@@ -38,15 +38,33 @@ function normCwd(value: string): string {
   return value.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
 }
 
-/** 读缓存；文件缺失/损坏时返回空映射（不抛，缓存是优化不是依赖） */
+/** JSON 只接受非数组对象；字段访问必须是自有键。 */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+/** 返回 null 表示坏结构；读取可降级，但记缓存不得借此覆盖原始证据。 */
+function parseWorkspaceMap(value: unknown): WorkspaceMap | null {
+  if (!isRecord(value) || !Object.hasOwn(value, 'byCwd') || !isRecord(value['byCwd'])) return null;
+  const byCwd: Record<string, string> = Object.create(null);
+  for (const [cwd, workspaceId] of Object.entries(value['byCwd'])) {
+    if (!nonEmptyString(cwd) || !nonEmptyString(workspaceId)) return null;
+    byCwd[cwd] = workspaceId;
+  }
+  return { byCwd };
+}
+
+/** 读缓存；文件缺失/损坏时返回空映射（不抛，缓存是优化不是依赖）。 */
 export function readWorkspaceMap(harnessHome: string): WorkspaceMap {
-  const file = join(harnessHome, MAP_FILE);
-  if (!existsSync(file)) return { byCwd: {} };
   try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<WorkspaceMap>;
-    return { byCwd: parsed.byCwd ?? {} };
+    return parseWorkspaceMap(JSON.parse(readFileSync(join(harnessHome, MAP_FILE), 'utf8')))
+      ?? { byCwd: Object.create(null) };
   } catch {
-    return { byCwd: {} };
+    return { byCwd: Object.create(null) };
   }
 }
 
@@ -63,15 +81,31 @@ export function writeWorkspaceMap(harnessHome: string, map: WorkspaceMap): void 
 
 /** 记住一对 cwd → workspaceId（供下次省略 workspaceId 时命中） */
 export function rememberWorkspace(harnessHome: string, cwd: string, workspaceId: string): void {
-  const map = readWorkspaceMap(harnessHome);
-  map.byCwd[normCwd(cwd)] = workspaceId;
-  writeWorkspaceMap(harnessHome, map);
+  try {
+    if (!nonEmptyString(cwd) || !nonEmptyString(workspaceId)) return;
+    const key = normCwd(cwd);
+    if (key === '') return;
+    let map: WorkspaceMap | null;
+    try {
+      map = parseWorkspaceMap(JSON.parse(readFileSync(join(harnessHome, MAP_FILE), 'utf8')));
+      if (map === null) return;
+    } catch (error: unknown) {
+      if (!isRecord(error) || error['code'] !== 'ENOENT') return;
+      map = { byCwd: Object.create(null) };
+    }
+    // 不借降级读取覆盖坏缓存；本次已读见同 key 时保留其有效映射。
+    if (Object.hasOwn(map.byCwd, key)) return;
+    map.byCwd[key] = workspaceId;
+    writeWorkspaceMap(harnessHome, map);
+  } catch {
+    // 缓存是辅助证据；失败不得遮盖已经创建的 sessionId。
+  }
 }
 
 /** 从缓存里按 cwd 查；没有返回 undefined */
 export function lookupCachedWorkspace(harnessHome: string, cwd: string): string | undefined {
   const map = readWorkspaceMap(harnessHome);
-  return map.byCwd[normCwd(cwd)];
+  return Object.hasOwn(map.byCwd, normCwd(cwd)) ? map.byCwd[normCwd(cwd)] : undefined;
 }
 
 export interface StorageBridgeResult {
@@ -88,20 +122,23 @@ export function readStorageBridge(profileDir: string, sessionCwds: Map<string, s
   if (!existsSync(file)) return { workspaces: [] };
   let viewRaw: unknown;
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    const raw: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    if (!isRecord(raw) || !Object.hasOwn(raw, 'dsh.workspace.view.v5')) return { workspaces: [] };
     viewRaw = raw['dsh.workspace.view.v5'];
     if (typeof viewRaw === 'string') viewRaw = JSON.parse(viewRaw);
   } catch {
     return { workspaces: [] };
   }
-  const byAccount = (viewRaw as { sessionOrderByAccount?: Record<string, unknown> } | null)?.sessionOrderByAccount ?? {};
+  if (!isRecord(viewRaw) || !Object.hasOwn(viewRaw, 'sessionOrderByAccount')) return { workspaces: [] };
+  const byAccount = viewRaw['sessionOrderByAccount'];
+  if (!isRecord(byAccount)) return { workspaces: [] };
   const out: StorageBridgeResult['workspaces'] = [];
   for (const [workspaceId, sids] of Object.entries(byAccount)) {
-    if (!workspaceId) continue; // 空串键是 GUI 的"未分组"，不是 workspace
+    if (!nonEmptyString(workspaceId) || !Array.isArray(sids) || !sids.every(nonEmptyString)) continue;
     const cwds = new Set<string>();
-    for (const sid of Array.isArray(sids) ? sids : []) {
-      const cwd = sessionCwds.get(String(sid));
-      if (cwd) cwds.add(cwd);
+    for (const sid of sids) {
+      const cwd = sessionCwds.get(sid);
+      if (nonEmptyString(cwd)) cwds.add(cwd);
     }
     if (cwds.size > 0) out.push({ workspaceId, cwds: [...cwds] });
   }
@@ -110,7 +147,7 @@ export function readStorageBridge(profileDir: string, sessionCwds: Map<string, s
 
 /**
  * 按 cwd 反查 workspaceId。顺序：缓存 → GUI 排序表桥接。
- * 命中返回 workspaceId；两路都没命中返回 undefined（由调用方决定报错还是要求显式传参）。
+ * 有效缓存优先；无缓存时仅接受唯一桥接候选，缺失或歧义均返回 undefined。
  */
 export function resolveWorkspaceIdByCwd(
   harnessHome: string,
@@ -121,8 +158,8 @@ export function resolveWorkspaceIdByCwd(
   const cached = lookupCachedWorkspace(harnessHome, cwd);
   if (cached !== undefined) return cached;
   const target = normCwd(cwd);
-  const hit = readStorageBridge(profileDir, sessionCwds).workspaces.find((w) =>
+  const hits = new Set(readStorageBridge(profileDir, sessionCwds).workspaces.filter((w) =>
     w.cwds.some((c) => normCwd(c) === target),
-  );
-  return hit?.workspaceId;
+  ).map((w) => w.workspaceId));
+  return hits.size === 1 ? [...hits][0] : undefined;
 }

@@ -255,6 +255,63 @@ test('remoteEvents: answer() 信封构造 + 缓存未命中显性报错', async 
   assert.equal(client.getPending('session-target'), undefined, '回传成功后缓存即清（eventId 一次性）');
 });
 
+// IT04/O01：旧 RPC 的完成与下一张卡到达交错；经真实 onText 缓存入口，不直接塞 Map。
+for (const succeeds of [true, false]) {
+  for (const replacement of ['none', 'new-event', 'same-event']) {
+    const replaced = replacement === 'new-event';
+    test(`IT04/O01: deferred RPC ${succeeds ? '成功' : '失败'} / ${replacement}`, async () => {
+      const calls = [];
+      let resolveRpc;
+      let rejectRpc;
+      const deferred = new Promise((resolve, reject) => { resolveRpc = resolve; rejectRpc = reject; });
+      const failure = new Error('controlled RPC failure');
+      const client = new DshRemoteEvents({
+        callOrThrow(method, args) {
+          calls.push({ method, args });
+          return calls.length === 1 ? deferred : Promise.resolve({});
+        },
+      }, makeFakeAuth());
+      const receive = (value) => client.onText(JSON.stringify({ type: 'item', value }));
+      const card = (eventId, agentId = 'session-race') => receive({
+        type: 'waterfall', event: 'user-questions/request', eventId, agentId,
+        request: { questions: [{ id: 'q1', question: '选？', options: [{ label: 'A' }] }] },
+      });
+      receive({ type: 'ready', clientId: 'cid-race' });
+      card('evt-old');
+      card('evt-unrelated', 'session-unrelated');
+      const old = client.getPending('session-race');
+      const unrelated = client.getPending('session-unrelated');
+      const answers = [{ id: 'q1', selected: ['A'] }];
+      const inFlight = client.answer('session-race', answers);
+      // 先登记拒绝观察，避免受控 reject 成为未处理拒绝。
+      const observed = succeeds ? inFlight : assert.rejects(inFlight, (error) => error === failure);
+      assert.equal(calls.length, 1, '旧 RPC 已发出但尚未返回');
+      assert.equal(client.getPending('session-race'), old);
+      if (replacement !== 'none') card(replaced ? 'evt-new' : 'evt-old');
+      const current = client.getPending('session-race');
+      if (replacement !== 'none') assert.notEqual(current, old, 'onText同eventId重发也须生成新快照对象');
+      assert.equal(current.eventId, replaced ? 'evt-new' : 'evt-old');
+      if (succeeds) resolveRpc({});
+      else rejectRpc(failure);
+      await observed;
+      assert.deepEqual(calls[0], { method: '$events/result', args: {
+        clientId: 'cid-race', eventId: 'evt-old', outcome: { kind: 'result', value: { answers } },
+      } });
+      assert.equal(client.getPending('session-unrelated'), unrelated, '不得清其他会话');
+      if (succeeds && !replaced) {
+        assert.equal(client.getPending('session-race'), undefined, '同 event 成功才消费');
+      } else {
+        assert.equal(client.getPending('session-race'), current, '失败或新卡均保留有效快照');
+        await client.answer('session-race', answers);
+        assert.equal(calls[1].args.eventId, replaced ? 'evt-new' : 'evt-old', '保留卡仍可答');
+        assert.equal(client.getPending('session-race'), undefined);
+      }
+      assert.equal(calls.length, succeeds && !replaced ? 1 : 2, '不得偷偷重试旧 RPC');
+      client.stop();
+    });
+  }
+}
+
 /* ================================================================== *
  * IT05 / O03：连接代与端口恢复（纯合成用例，只加测试、不改产品代码）
  * 方案原文（.agents/session/SwarmOps-整体审查与持续QA改造方案-2026-10-19.md，O03 行与 IT05 行）：
