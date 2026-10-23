@@ -3,6 +3,9 @@ export class McpProbe {
   constructor(child, {
     requestTimeoutMs = 2_000, closeGraceMs = 500, killWaitMs = 500,
     maxStdoutLineChars = 4 * 1024 * 1024, maxStderrChars = 4 * 1024 * 1024,
+    // Node ChildProcess 没有公开的 closed 布尔值；exitCode/signalCode/killed 不代表 stdio close。
+    // 仅当调用方在交接 child 前已亲自观察到 close 事件，才可传 true；默认须先构造再等 close。
+    closeObserved = false,
   } = {}) {
     // 上限按 JS 字符串 length（UTF-16 code units）计，不是字节；先校验再登记监听。
     for (const [name, value] of Object.entries({ maxStdoutLineChars, maxStderrChars })) {
@@ -22,8 +25,10 @@ export class McpProbe {
     this.childStderr = '';
     this.failure = null;
     this.exited = child.exitCode != null || child.signalCode != null;
-    this.closed = false;
+    if (typeof closeObserved !== 'boolean') throw new TypeError('closeObserved must be boolean');
+    this.closed = closeObserved;
     this.closedPromise = new Promise((resolve) => { this.resolveClosed = resolve; });
+    if (this.closed) this.resolveClosed();
     child.on('error', (error) => this.fail(error));
     child.on('exit', (code, signal) => {
       this.exited = true;
@@ -47,7 +52,8 @@ export class McpProbe {
       }
       this.childStderr += chunk;
     });
-    if (this.exited) this.fail(new Error('MCP child already exited'));
+    if (this.closed) this.fail(new Error('MCP child already closed'));
+    else if (this.exited) this.fail(new Error('MCP child already exited'));
   }
 
   settle(id, error, value) {
@@ -136,7 +142,7 @@ export class McpProbe {
   }
 
   close() {
-    // 并发/重复 close 共用结果；close 监听从构造时已登记，不会错过先发生的事件。
+    // 并发/重复 close 共用结果；构造后的 close 由常驻监听捕获，构造前的由 closeObserved 合同提供。
     this.closePromise ??= this.finishClose();
     return this.closePromise;
   }

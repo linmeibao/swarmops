@@ -12,7 +12,6 @@ import { createServer } from 'node:http';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { once } from 'node:events';
 import { compress as zstdCompress } from '@mongodb-js/zstd';
 
 /** swarmops 包根（test/helpers.mjs 的上一级） */
@@ -30,10 +29,23 @@ export const MOCK_TOKEN = 'mock-token-0123456789abcdef';
  * - POST /api/session/list → 校验 cookie 后回 DSH 信封 {"type":"server-response","result":{"ok":true,"value":{"items":[…]}}}。
  */
 export class MockDshServer {
-  constructor() {
+  constructor({ stopTimeoutMs = 1_000 } = {}) {
+    if (!Number.isSafeInteger(stopTimeoutMs) || stopTimeoutMs <= 0) {
+      throw new TypeError('stopTimeoutMs must be a positive safe integer');
+    }
+    this.stopTimeoutMs = stopTimeoutMs;
+    this.stopPromise = null;
+    this.closed = false;
+    this.sockets = new Set();
     this.port = 0;
     /** @type {import('node:http').Server} */
     this.server = createServer((req, res) => this.handle(req, res));
+    // 从创建起登记，覆盖 stop 前已发生 close 及升级连接（closeAllConnections 不管 upgrade）。
+    this.server.on('close', () => { this.closed = true; });
+    this.server.on('connection', (socket) => {
+      this.sockets.add(socket);
+      socket.once('close', () => this.sockets.delete(socket));
+    });
     /** @type {Array<Record<string, unknown>>} */
     this.items = [];
     /** 收到的请求行（断言用） */
@@ -86,9 +98,60 @@ export class MockDshServer {
     return this.port;
   }
 
-  async stop() {
-    this.server.close();
-    await once(this.server, 'close');
+  stop() {
+    // 包括失败终态也共用同一个 Promise；不得重复 close 或吞掉第一次清理失败。
+    this.stopPromise ??= Promise.resolve().then(() => this.finishStop());
+    return this.stopPromise;
+  }
+
+  finishStop() {
+    if (this.closed && !this.server.listening && this.sockets.size === 0) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer;
+      const releaseFailedStop = () => {
+        // 所有失败共用一次释放路径；取快照，某个 destroy 抛错或同步触发 close 不能跳过其余连接。
+        // 普通与 upgrade socket 均来自本实例的 connection 登记，不接管其他 server/真实服务。
+        for (const socket of [...this.sockets]) {
+          try { socket.destroy(); } catch { /* 保留最初 close 错误，继续尽力释放 */ }
+          // destroy 自身失败/延迟时也不能让这个测试 socket 继续阻塞进程退出。
+          try { socket.unref?.(); } catch { /* 次错不得覆盖首错 */ }
+        }
+        try { this.server.closeAllConnections?.(); } catch { /* 同上，仍继续处理监听 handle */ }
+        if (this.server.listening) {
+          // 首次 close 可能在停止监听前抛错；只补一次停止尝试，不重开预算或等待回调。
+          try { this.server.close(() => {}); } catch { /* 原错误仍为唯一结论 */ }
+          if (this.server.listening) {
+            try { this.server.unref(); } catch { /* 无界等待不可取；保留原失败并尽力解除引用 */ }
+          }
+        }
+      };
+      const finish = (error) => {
+        if (settled) return;
+        // 先锁终态并移除临时监听，再释放资源；同步 close/次错均不能改判成功。
+        settled = true;
+        clearTimeout(timer);
+        this.server.off('close', onClose);
+        if (error) {
+          releaseFailedStop();
+          reject(error);
+        } else resolve();
+      };
+      const onClose = () => finish();
+      // 必须先监听再 close：同步 close 的测试替身也不能漏事件。
+      this.server.once('close', onClose);
+      timer = setTimeout(() => {
+        finish(new Error(`MockDshServer.stop timeout (${this.stopTimeoutMs}ms)`));
+      }, this.stopTimeoutMs);
+      try {
+        this.server.close((error) => {
+          if (error?.code === 'ERR_SERVER_NOT_RUNNING' && !this.server.listening && this.sockets.size === 0) finish();
+          else finish(error);
+        });
+      } catch (error) {
+        finish(error);
+      }
+    });
   }
 
   /** 假 harness.log（dsh web: 行 = auth.ts 解析源），写入指定路径 */
@@ -149,6 +212,46 @@ export class MockDshServer {
     res.writeHead(404);
     res.end('not found');
   }
+}
+
+/**
+ * 测试资源作用域：所有 cleanup 均尝试；业务异常（包括 throw undefined）保持原值。
+ * 无业务异常时清理错误显性拒绝；双错时不修改/覆盖业务异常对象。
+ */
+export async function withCleanup(body, cleanups) {
+  let value;
+  let bodyFailed = false;
+  let bodyError;
+  try {
+    value = await body();
+  } catch (error) {
+    bodyFailed = true;
+    bodyError = error;
+  }
+  const errors = [];
+  for (const cleanup of cleanups) {
+    try { await cleanup(); } catch (error) { errors.push(error); }
+  }
+  if (bodyFailed) throw bodyError;
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, 'Multiple test cleanup failures');
+  return value;
+}
+
+/**
+ * stdio 测试窄作用域：先登记 close→stop，再进入包含 start/setup 的 body。
+ * body 必须通过 useProbe(factory) 延迟构造唯一 probe；构造抛错仍会 stop mock。
+ * 所有首错/附错规则交给 withCleanup，不修改业务异常（含 undefined/冻结 Error）。
+ */
+export async function withMockProbe(mock, body) {
+  let probe = null;
+  let attempted = false;
+  return await withCleanup(() => body((factory) => {
+    if (attempted) throw new Error('withMockProbe only permits one probe');
+    attempted = true;
+    probe = factory();
+    return probe;
+  }), [() => probe?.close(), () => mock.stop()]);
 }
 
 /**

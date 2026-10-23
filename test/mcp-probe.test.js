@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { McpProbe } from './mcp-probe.mjs';
 
 // 全受控的进程与时钟：不 spawn、不依赖 dist、不等待墙钟，也不会留下真实 handle。
-function fixture(t, options = {}) {
+function fixture(t, options = {}, beforeConstruct = () => {}) {
   const timers = new Map();
   let nextTimer = 0;
   t.mock.method(globalThis, 'setTimeout', (callback, ms) => {
@@ -26,6 +26,7 @@ function fixture(t, options = {}) {
   });
   child.stdin.write = (payload, callback) => { child.writes.push(payload); callback(); return true; };
   child.stdin.end = () => { child.ends++; child.emit('exit', 0, null); child.emit('close', 0, null); };
+  beforeConstruct(child);
   const probe = new McpProbe(child, options);
   const tick = async () => {
     const entry = timers.entries().next().value;
@@ -327,6 +328,65 @@ test('McpProbe: close 拒绝在途请求，优雅关闭并清理 timer', async (
   await probe.close();
   await rejected;
   assert.equal(child.ends, 1);
+  assert.deepEqual(child.kills, []);
+  assertClean(probe, timers);
+});
+
+test('McpProbe: 构造前已观察 close，通过显式合同立即识别且不再 end/kill', async (t) => {
+  const options = {};
+  const { child, probe, timers } = fixture(t, options, (child) => {
+    // 调用方必须先监听并观察 close；不是从 exitCode 猜测。
+    child.once('close', () => { options.closeObserved = true; });
+    child.exitCode = 0;
+    child.emit('exit', 0, null);
+    child.emit('close', 0, null);
+  });
+  assert.equal(probe.closed, true);
+  const failure = probe.failure;
+  assert.match(failure.message, /already closed/);
+  await assert.rejects(probe.request('too-late', {}), (error) => error === failure);
+  const closing = probe.close();
+  assert.equal(probe.close(), closing);
+  await closing;
+  assert.equal(probe.failure, failure, '收尾不覆盖首错');
+  assert.equal(child.ends, 0);
+  assert.deepEqual(child.kills, []);
+  for (const name of ['stdin', 'stdout', 'stderr']) assert.equal(child[name].destroyed, false);
+  assertClean(probe, timers);
+});
+
+test('McpProbe: 构造前只有 exitCode，绝不假定 close；等待晚到 close 并保持首错', async (t) => {
+  const { child, probe, timers } = fixture(t, {}, (child) => {
+    child.exitCode = 0;
+    child.emit('exit', 0, null);
+  });
+  assert.equal(probe.exited, true);
+  assert.equal(probe.closed, false, 'exitCode 存在不代表 stdio 已 close');
+  const failure = probe.failure;
+  assert.match(failure.message, /already exited/);
+  const closing = probe.close();
+  assert.equal(child.ends, 0);
+  assert.equal(timers.size, 1, '必须真正等待 close，不能直接伪报成功');
+  child.emit('close', 0, null);
+  await closing;
+  assert.equal(probe.closed, true);
+  assert.equal(probe.failure, failure);
+  assert.deepEqual(child.kills, []);
+  assertClean(probe, timers);
+});
+
+test('McpProbe: 正常 EOF 后 exit 先到、close 晚到，收到 close 才收尾', async (t) => {
+  const { child, probe, timers } = fixture(t);
+  child.stdin.end = () => { child.ends++; child.emit('exit', 0, null); };
+  const closing = probe.close();
+  const failure = probe.failure;
+  assert.match(failure.message, /closing/);
+  assert.equal(probe.closed, false);
+  assert.equal(child.ends, 1);
+  assert.equal(timers.size, 1);
+  child.emit('close', 0, null);
+  await closing;
+  assert.equal(probe.failure, failure);
   assert.deepEqual(child.kills, []);
   assertClean(probe, timers);
 });
