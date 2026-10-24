@@ -1,8 +1,8 @@
 /**
  * SwarmOps · DSH 适配器 · 日志看守（阶段 2 实现）
  *
- * 权威规格：Python 原型 watch_session.py（274 行，C:\Users\getan\.agents\skills\session-log-watch-dsh\），
- * 本文件逐函数对照移植，函数后注释标注 Python 对应行号。职责：
+ * 公共合同：解析 DSH 会话日志、判定状态并维护冻结游标；边界见 docs/PLAYBOOK.md 与 docs/DESIGN-DECISIONS.md（D25–D27、D37）。
+ * 本文件包含历史原型移植；后续原型行号注释仅作历史线索，不要求获取私有原型。职责：
  * 1. 解析 <DSH_HOME>\harness\sessions\--<cwd化名>--\session-<id>\session.v4.jsonl.zstd（v3 兼容可选保留）；
  * 2. 七态判定：TURN_END completed/aborted、RUNNING、WAITING_START、WAITING_INPUT（D37 挂起等外部输入）、IDLE_STALL(240s)、READ_ERROR；
  *    附加收敛底盘（2026-10-20 QA-R5 实证修复）：STALLED——非终态、非挂起等人（WAITING_INPUT）且无任何未闭环 tool/call（= 无合法静默理由）时，事件停滞超 --stall（默认 180s）即收敛。不依赖事件类型枚举，对 harness 新增事件类型天然免疫；语义七态降级为诊断信息。

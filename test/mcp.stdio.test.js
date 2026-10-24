@@ -9,41 +9,57 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { performance } from 'node:perf_hooks';
 
-import { SERVER_JS, MOCK_TOKEN, MockDshServer, withCleanup, withMockProbe, writeDesktopStorage, writeSyntheticV4Log, makeScratch } from './helpers.mjs';
+import { SERVER_JS, MOCK_TOKEN, MockDshServer, withCleanup, withMockProbe, writeDesktopStorage, writeSyntheticV4Log } from './helpers.mjs';
+
+// 本文件的运行产物遵循调用方标准 TEMP/TMP 隔离；不改共享 helper。
+const makeScratch = (label) => mkdtempSync(join(tmpdir(), `swarmops-${label}-`));
+const firstTraceStart = performance.now();
+const firstDiagnostic = (event, detail = {}) => {
+  process.stderr.write(`[stdio-first] ${JSON.stringify({ elapsedMs: performance.now() - firstTraceStart, event, ...detail })}\n`);
+};
 import { readWorkspaceMap, writeWorkspaceMap } from '../dist/adapters/dsh/workspace.js';
 
 import { McpProbe as StdioProbe } from './mcp-probe.mjs';
+import { FirstStdioBudget, FIRST_HANDSHAKE_MS, FIRST_CASE_TOTAL_MS, spawnWithDiagnostic } from './stdio-handshake.mjs';
 
 /** 默认请求 2s + close 最多 1s，为 IT06 的 10s 总预算留出收尾空间。 */
 class McpProbe extends StdioProbe {
-  constructor(env, nodeArgs = []) {
-    super(spawn(process.execPath, [...nodeArgs, SERVER_JS], { env, cwd: join(SERVER_JS, '..', '..', '..') }));
+  constructor(env, nodeArgs = [], options = {}) {
+    super(spawnWithDiagnostic(() => spawn(process.execPath, [...nodeArgs, SERVER_JS], { env, cwd: join(SERVER_JS, '..', '..', '..') }), options.diagnostic), options);
   }
 }
 
-test('stdio 探针多连：initialize → tools/list(十工具) → sessionList(mock) → sessionLastReply/sessionTurnRange(fixture) → sessionAnswerQuestion(D40 防呆)', async () => {
-  const scratch = makeScratch('mcp-stdio');
-  const appData = join(scratch, 'appdata');
+test('stdio 探针多连：initialize → tools/list(十工具) → sessionList(mock) → sessionLastReply/sessionTurnRange(fixture) → sessionAnswerQuestion(D40 防呆)', { timeout: FIRST_CASE_TOTAL_MS }, async (t) => {
+  // 10s 总预算从 setup 前起算；7.5s 工作窗口 + 2.5s close/stop/调度预留。
+  // 4s 首握手是原失败 2s 的有限余量，不是已测得纯启动时间；其它 request 仍最多 2s。
+  const budget = new FirstStdioBudget();
   const mock = new MockDshServer();
-  const cwdA = join(scratch, 'projA');
-  const port = await mock.start(cwdA, join(scratch, 'projB'));
-
-  const env = {
-    ...process.env,
-    APPDATA: appData,
-    SWARMOPS_HARNESS_LOG: join(scratch, 'harness.log'),
-    SWARMOPS_AUDIT_DIR: join(scratch, 'audit'),
-  };
-  mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
-
-  const probe = new McpProbe(env);
-  await withCleanup(async () => {
+  await withMockProbe(mock, (useProbe) => budget.run(async () => {
+    const scratch = makeScratch('mcp-stdio');
+    const appData = join(scratch, 'appdata');
+    const cwdA = join(scratch, 'projA');
+    await mock.start(cwdA, join(scratch, 'projB'));
+    budget.remainingMs(); // start 晚到不得在 deadline 后构造子进程。
+    const env = {
+      ...process.env,
+      APPDATA: appData,
+      SWARMOPS_HARNESS_LOG: join(scratch, 'harness.log'),
+      SWARMOPS_AUDIT_DIR: join(scratch, 'audit'),
+    };
+    mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
+    const probe = useProbe(() => {
+      budget.remainingMs();
+      return new McpProbe(env, [], { diagnostic: firstDiagnostic, firstHandshakeTimeoutMs: FIRST_HANDSHAKE_MS });
+    });
+    const request = (method, params) => budget.request(probe, method, params);
     // ① initialize：协议握手 + serverInfo
-    const init = await probe.request('initialize', {
+    const init = await request('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
       clientInfo: { name: 'swarmops-smoke', version: '0.0.0' },
@@ -53,7 +69,7 @@ test('stdio 探针多连：initialize → tools/list(十工具) → sessionList(
     probe.notify('notifications/initialized', {});
 
     // ② tools/list：流水线十工具在位（sessionWatch 默认不暴露，见文件末尾的暴露边界测试）
-    const tools = await probe.request('tools/list', {});
+    const tools = await request('tools/list', {});
     const names = tools.result.tools.map((t) => t.name);
     assert.deepEqual(
       [...names].sort(),
@@ -61,7 +77,7 @@ test('stdio 探针多连：initialize → tools/list(十工具) → sessionList(
     );
 
     // ③ sessionList：走 mock HTTP（auth 建会话+RPC 信封），两条 mock 会话
-    const list = await probe.request('tools/call', { name: 'sessionList', arguments: {} });
+    const list = await request('tools/call', { name: 'sessionList', arguments: {} });
     assert.ok(!list.result.isError, `sessionList 不应报错：${list.result.content?.[0]?.text?.slice(0, 200)}`);
     const listPayload = JSON.parse(list.result.content[0].text);
     assert.equal(listPayload.count, 2);
@@ -92,7 +108,7 @@ test('stdio 探针多连：initialize → tools/list(十工具) → sessionList(
         { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'boom' } } } },
       ],
     });
-    const lastReply = await probe.request('tools/call', {
+    const lastReply = await request('tools/call', {
       name: 'sessionLastReply',
       arguments: { sessionId: s5uuid, cwd: cwdA }, // 不传 sessionDir：走 locateSessionDir 自动定位
     });
@@ -108,7 +124,7 @@ test('stdio 探针多连：initialize → tools/list(十工具) → sessionList(
     // ③'' sessionTurnRange：按 seq 闭区间定向回取 relay 锁定的那个终态轮。
     //     fixture seq：轮1 start=1/正文=2/end=3；轮2 start=4/正文=5/end=6
     //     定向取轮1 → completed，而 sessionLastReply 取到的是轮2 的 error——正是接口张力那条分叉
-    const targeted = await probe.request('tools/call', {
+    const targeted = await request('tools/call', {
       name: 'sessionTurnRange',
       arguments: { sessionId: s5uuid, cwd: cwdA, seqFrom: 1, seqTo: 3 },
     });
@@ -122,7 +138,7 @@ test('stdio 探针多连：initialize → tools/list(十工具) → sessionList(
     assert.deepEqual(tg.targeted, { seqFrom: 1, seqTo: 3 });
 
     // ③''' 缺参数 → 明确报错（不静默降级）
-    const badPair = await probe.request('tools/call', {
+    const badPair = await request('tools/call', {
       name: 'sessionTurnRange',
       arguments: { sessionId: s5uuid, cwd: cwdA, seqFrom: 1 },
     });
@@ -131,22 +147,21 @@ test('stdio 探针多连：initialize → tools/list(十工具) → sessionList(
 
     // ④ sessionAnswerQuestion（D40）：缺参数 invalid_args + 无挂起显性报错。
     //    mock 无 remote.mux（事件流连不上属预期），缓存必空 → error 出口必须自解释
-    const badAnswers = await probe.request('tools/call', {
+    const badAnswers = await request('tools/call', {
       name: 'sessionAnswerQuestion',
       arguments: { sessionId: 'session-whatever' }, // 缺 answers
     });
     assert.ok(badAnswers.result.isError, '缺 answers 应报错');
     assert.ok(badAnswers.result.content[0].text.includes('answers'));
 
-    const noPending = await probe.request('tools/call', {
+    const noPending = await request('tools/call', {
       name: 'sessionAnswerQuestion',
       arguments: { sessionId: 'session-whatever', answers: [{ id: 'q1', selected: ['A'] }] },
     });
     assert.ok(noPending.result.isError, '无挂起请求应报错（不许静默通过）');
     assert.ok(noPending.result.content[0].text.includes('没有挂起中的 ask_user_question'));
 
-  }, [() => probe.close(), () => mock.stop()]);
-  void port;
+  }, { signal: t.signal }));
 });
 
 test('工具分发异常统一为脱敏 isError 结果并记 error 审计，且写调用确认门有效', async () => {

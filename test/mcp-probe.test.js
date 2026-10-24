@@ -2,14 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { McpProbe } from './mcp-probe.mjs';
+import { FirstStdioBudget, FIRST_HANDSHAKE_MS, FIRST_CASE_TOTAL_MS, FIRST_CASE_CLEANUP_MS, spawnWithDiagnostic } from './stdio-handshake.mjs';
+import { withMockProbe } from './helpers.mjs';
 
 // 全受控的进程与时钟：不 spawn、不依赖 dist、不等待墙钟，也不会留下真实 handle。
 function fixture(t, options = {}, beforeConstruct = () => {}) {
   const timers = new Map();
+  let clock = 0;
   let nextTimer = 0;
   t.mock.method(globalThis, 'setTimeout', (callback, ms) => {
     const id = ++nextTimer;
-    timers.set(id, { callback, ms });
+    timers.set(id, { callback, ms, due: clock + ms });
     return id;
   });
   t.mock.method(globalThis, 'clearTimeout', (id) => timers.delete(id));
@@ -28,15 +31,26 @@ function fixture(t, options = {}, beforeConstruct = () => {}) {
   child.stdin.end = () => { child.ends++; child.emit('exit', 0, null); child.emit('close', 0, null); };
   beforeConstruct(child);
   const probe = new McpProbe(child, options);
+  const flush = async () => { for (let i = 0; i < 24; i++) await Promise.resolve(); };
   const tick = async () => {
-    const entry = timers.entries().next().value;
+    const entry = [...timers.entries()].sort((a, b) => a[1].due - b[1].due)[0];
     assert.ok(entry, '应有待触发的 timer');
+    clock = entry[1].due;
     timers.delete(entry[0]);
     entry[1].callback();
-    // 推进 Promise.race / waitClosed / finishClose 的微任务，不靠 sleep。
-    for (let i = 0; i < 8; i++) await Promise.resolve();
+    await flush(); // 仅微任务，不靠 sleep。
   };
-  return { child, probe, timers, tick };
+  const elapse = (ms) => {
+    assert.ok(ms >= 0 && [...timers.values()].every((entry) => entry.due > clock + ms), '不能跳过已到期 timer');
+    clock += ms;
+  };
+  return { child, probe, timers, tick, flush, elapse, now: () => clock };
+}
+
+function firstScope(f, body, mock = { async stop() {} }, options = {}) {
+  const budget = new FirstStdioBudget({ now: f.now });
+  const result = withMockProbe(mock, (useProbe) => budget.run(() => body(budget, useProbe), options));
+  return { budget, result };
 }
 
 function assertClean(probe, timers) {
@@ -437,6 +451,222 @@ test('McpProbe: 默认 close 两段预算各 500ms，超时后无残留 timer', 
   assertClean(probe, timers);
 });
 
+for (const value of [0, -1, 4_001, Infinity, NaN, 1.5, '4000', null]) {
+  test(`McpProbe: 首握手专用上限拒绝 ${String(value)}`, (t) => {
+    assert.throws(() => fixture(t, { firstHandshakeTimeoutMs: value }), /positive safe integer <= 4000/);
+  });
+}
+
+for (const value of [0, -1, Infinity, NaN, 1.5]) {
+  test(`McpProbe: 非法剩余预算 ${String(value)} 在登记/写入前拒绝`, async (t) => {
+    const f = fixture(t);
+    await assert.rejects(f.probe.request('initialize', {}, { remainingMs: value }), /remainingMs/);
+    assert.equal(f.child.writes.length, 0);
+    assertClean(f.probe, f.timers);
+    await f.probe.close();
+  });
+}
+
+test('首握手预算: 合法3000ms晚到成功；后续initialize/普通请求仍2s且不重发', async (t) => {
+  const events = [];
+  const f = fixture(t, { firstHandshakeTimeoutMs: FIRST_HANDSHAKE_MS, diagnostic: (event, detail) => events.push({ event, ...detail }) });
+  let stops = 0;
+  const { result } = firstScope(f, async (budget, useProbe) => {
+    useProbe(() => f.probe);
+    await budget.request(f.probe, 'initialize', { secret: 'do-not-record' });
+    await budget.request(f.probe, 'initialize', {});
+    return await budget.request(f.probe, 'tools/list', {});
+  }, { async stop() { stops++; } });
+  await f.flush();
+  assert.equal(f.probe.requestTimeoutMs, 2_000);
+  assert.ok([...f.timers.values()].some((entry) => entry.ms === 4_000));
+  f.elapse(3_000);
+  f.child.stdout.emit('data', '{"id":1,"result":{}}\n');
+  await f.flush();
+  assert.ok([...f.timers.values()].some((entry) => entry.ms === 2_000));
+  f.child.stdout.emit('data', '{"id":2,"result":{}}\n');
+  await f.flush();
+  assert.ok([...f.timers.values()].some((entry) => entry.ms === 2_000));
+  f.child.stdout.emit('data', '{"id":3,"result":"ok"}\n');
+  assert.equal((await result).result, 'ok');
+  assert.equal(f.child.writes.length, 3);
+  assert.equal(stops, 1);
+  assert.equal(events.filter((e) => e.event === 'first-parsed-response').length, 1);
+  assert.ok(!JSON.stringify(events).includes('do-not-record'));
+  assertClean(f.probe, f.timers);
+});
+
+test('首握手预算: 首请求不是initialize就不放宽，剩余总预算不能扩大普通2s', async (t) => {
+  const f = fixture(t, { firstHandshakeTimeoutMs: FIRST_HANDSHAKE_MS });
+  const first = f.probe.request('tools/list', {}, { remainingMs: 7_500 });
+  assert.equal([...f.timers.values()][0].ms, 2_000);
+  f.child.stdout.emit('data', '{"id":1,"result":{}}\n');
+  await first;
+  const second = f.probe.request('initialize', {});
+  assert.equal([...f.timers.values()][0].ms, 2_000);
+  f.child.stdout.emit('data', '{"id":2,"result":{}}\n');
+  await second;
+  await f.probe.close();
+  assertClean(f.probe, f.timers);
+});
+
+test('首握手预算: 剩余deadline裁剪请求，预留触底及deadline之后拒绝且零写入', async (t) => {
+  const f = fixture(t, { firstHandshakeTimeoutMs: FIRST_HANDSHAKE_MS });
+  const budget = new FirstStdioBudget({ now: f.now });
+  assert.equal(budget.deadline, FIRST_CASE_TOTAL_MS);
+  assert.equal(budget.workDeadline, FIRST_CASE_TOTAL_MS - FIRST_CASE_CLEANUP_MS);
+  f.elapse(7_490);
+  const response = budget.request(f.probe, 'initialize', {});
+  assert.equal([...f.timers.values()][0].ms, 10);
+  f.child.stdout.emit('data', '{"id":1,"result":{}}\n');
+  await response;
+  f.elapse(10);
+  assert.throws(() => budget.remainingMs(), /cleanup reserve/);
+  const failure = budget.failure;
+  await assert.rejects(budget.request(f.probe, 'tools/list', {}), (error) => error === failure);
+  f.elapse(2_500);
+  assert.throws(() => budget.remainingMs(), (error) => error === failure);
+  assert.equal(f.child.writes.length, 1);
+  await f.probe.close();
+  assert.equal(f.probe.failure, failure);
+  assertClean(f.probe, f.timers);
+});
+
+for (const mode of ['silent', 'exit', 'error', 'write', 'invalid-json']) {
+  test(`首握手预算: ${mode} 保首错，close/stop均尝试、晚到不重发`, async (t) => {
+    const f = fixture(t, { firstHandshakeTimeoutMs: FIRST_HANDSHAKE_MS });
+    let stops = 0;
+    if (mode === 'write') f.child.stdin.write = () => { throw new Error('first write failure'); };
+    const { budget, result } = firstScope(f, async (budget, useProbe) => {
+      useProbe(() => f.probe);
+      return await budget.request(f.probe, 'initialize', {});
+    }, { async stop() { stops++; throw new Error('secondary mock stop'); } });
+    let primary;
+    const rejected = assert.rejects(result, (error) => {
+      primary = error;
+      assert.match(error.message, /4000ms|exit|first .*failure|非 JSON/);
+      return true;
+    });
+    await f.flush();
+    if (mode === 'silent') await f.tick();
+    if (mode === 'exit') {
+      f.child.emit('exit', 7, null);
+      await f.flush();
+      f.child.emit('close', 7, null);
+    }
+    if (mode === 'error') f.child.emit('error', new Error('first child failure'));
+    if (mode === 'invalid-json') f.child.stdout.emit('data', 'not-json\n');
+    await rejected;
+    assert.equal(budget.failure, primary);
+    assert.equal(f.probe.failure, primary);
+    assert.equal(stops, 1);
+    assert.equal(f.child.ends, mode === 'exit' ? 0 : 1);
+    const writes = f.child.writes.length;
+    f.child.stdout.emit('data', '{"id":1,"result":"late"}\n');
+    await assert.rejects(budget.request(f.probe, 'initialize', {}), (error) => error === primary);
+    assert.equal(f.child.writes.length, writes);
+    assert.ok(writes <= 1);
+    assertClean(f.probe, f.timers);
+  });
+}
+
+for (const phase of ['setup', 'construct']) {
+  test(`首例作用域: ${phase}抛冻结首错仍stop，不以次错替换`, async (t) => {
+    const f = fixture(t);
+    let stops = 0;
+    const primary = Object.freeze(new Error('setup/construct primary'));
+    const { result } = firstScope(f, async (_budget, useProbe) => {
+      if (phase === 'setup') throw primary;
+      useProbe(() => { throw primary; });
+    }, { async stop() { stops++; throw new Error('secondary stop'); } });
+    await assert.rejects(result, (error) => error === primary);
+    assert.equal(stops, 1);
+    assert.equal(f.child.ends, 0);
+    assertClean(f.probe, f.timers);
+    await f.probe.close();
+  });
+}
+
+test('首例绝对deadline: start悬挂也进入stop，晚到setup不能再构造probe', async (t) => {
+  const f = fixture(t);
+  let releaseStart;
+  let stops = 0;
+  let constructs = 0;
+  const starting = new Promise((resolve) => { releaseStart = resolve; });
+  const { budget, result } = firstScope(f, async (budget, useProbe) => {
+    await starting;
+    budget.remainingMs();
+    useProbe(() => { constructs++; return f.probe; });
+  }, { async stop() { stops++; } });
+  const rejected = assert.rejects(result, /work deadline exceeded/);
+  await f.flush();
+  assert.equal([...f.timers.values()][0].ms, 7_500);
+  await f.tick();
+  await rejected;
+  assert.equal(stops, 1);
+  releaseStart();
+  await f.flush();
+  assert.equal(constructs, 0);
+  assert.equal(f.now(), budget.workDeadline);
+  assertClean(f.probe, f.timers);
+  await f.probe.close();
+});
+
+test('首例绝对deadline: body卡住仍预留500+500+1000收尾，保原错并清timer', async (t) => {
+  const f = fixture(t, { firstHandshakeTimeoutMs: FIRST_HANDSHAKE_MS });
+  f.child.stdin.end = () => { f.child.ends++; };
+  let stops = 0;
+  const { budget, result } = firstScope(f, async (budget, useProbe) => {
+    useProbe(() => f.probe);
+    await budget.request(f.probe, 'initialize', {});
+    await new Promise(() => {}); // 受控悬挂；无真实handle，工作deadline必须接管。
+  }, { stop() {
+    stops++;
+    return new Promise((_, reject) => setTimeout(() => reject(new Error('secondary stop timeout')), 1_000));
+  } });
+  const rejected = assert.rejects(result, /work deadline exceeded/);
+  await f.flush();
+  f.child.stdout.emit('data', '{"id":1,"result":{}}\n');
+  await f.flush();
+  await f.tick(); // 7500: 工作deadline，而不是 node:test 取消。
+  const primary = budget.failure;
+  assert.equal(f.child.ends, 1);
+  assert.equal([...f.timers.values()][0].ms, 500);
+  await f.tick();
+  assert.deepEqual(f.child.kills, ['SIGKILL']);
+  assert.equal([...f.timers.values()][0].ms, 500);
+  await f.tick();
+  assert.equal(stops, 1);
+  assert.equal([...f.timers.values()][0].ms, 1_000);
+  await f.tick();
+  await rejected;
+  assert.equal(budget.failure, primary);
+  assert.equal(f.probe.failure, primary);
+  assert.equal(f.now(), 9_500);
+  assert.ok(f.now() < budget.deadline);
+  for (const stream of ['stdin', 'stdout', 'stderr']) assert.equal(f.child[stream].destroyed, true);
+  assert.equal(f.child.unrefs, 1);
+  assert.equal(f.child.writes.length, 1);
+  assertClean(f.probe, f.timers);
+});
+
+test('首例绝对deadline: 取消也驱动清理，不只取消node:test；诊断观察者抛错不干扰', async (t) => {
+  const f = fixture(t, { firstHandshakeTimeoutMs: FIRST_HANDSHAKE_MS, diagnostic() { throw new Error('observer failure'); } });
+  const controller = new AbortController();
+  let stops = 0;
+  const { result } = firstScope(f, async (budget, useProbe) => {
+    useProbe(() => f.probe);
+    await budget.request(f.probe, 'initialize', {});
+  }, { async stop() { stops++; } }, { signal: controller.signal });
+  const rejected = assert.rejects(result, /cancelled/);
+  await f.flush();
+  controller.abort();
+  await rejected;
+  assert.equal(stops, 1);
+  assert.equal(f.child.ends, 1);
+  assertClean(f.probe, f.timers);
+});
+
 for (const mode of ['ignored', 'throws']) {
   test(`McpProbe: EOF 和 kill 均不完成（${mode}）时有界失败并释放流`, async (t) => {
     const { child, probe, timers, tick } = fixture(t, { closeGraceMs: 11, killWaitMs: 13 });
@@ -453,5 +683,36 @@ for (const mode of ['ignored', 'throws']) {
     for (const name of ['stdin', 'stdout', 'stderr']) assert.equal(child[name].destroyed, true);
     assert.equal(child.unrefs, 1, '强杀失败也不能留下阻塞测试退出的 child handle');
     assertClean(probe, timers);
+  });
+}
+
+// 与真实 stdio 构造器共用窄函数；不导入会注册整组集成测试的模块。
+for (const mode of ['absent', 'normal', 'throws']) {
+  test(`stdio spawn 诊断隔离: ${mode} 仍恰好 spawn 一次并返回原 child`, () => {
+    const child = {};
+    const events = [];
+    const diagnostic = mode === 'absent' ? undefined : (event) => {
+      events.push(event);
+      if (mode === 'throws') throw new Error('observer failure');
+    };
+    let spawns = 0;
+    const result = spawnWithDiagnostic(() => { spawns++; events.push('spawn'); return child; }, diagnostic);
+    assert.equal(result, child);
+    assert.equal(spawns, 1);
+    assert.deepEqual(events, mode === 'absent' ? ['spawn'] : ['spawn-call', 'spawn']);
+  });
+
+  test(`stdio spawn 诊断隔离: ${mode} 不替换或吞掉 spawn 原始错误`, () => {
+    const spawnError = new Error('spawn failure');
+    const observerError = new Error('observer failure');
+    const events = [];
+    const diagnostic = mode === 'absent' ? undefined : (event) => {
+      events.push(event);
+      if (mode === 'throws') throw observerError;
+    };
+    let spawns = 0;
+    assert.throws(() => spawnWithDiagnostic(() => { spawns++; events.push('spawn'); throw spawnError; }, diagnostic), (error) => error === spawnError);
+    assert.equal(spawns, 1);
+    assert.deepEqual(events, mode === 'absent' ? ['spawn'] : ['spawn-call', 'spawn']);
   });
 }

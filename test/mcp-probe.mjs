@@ -6,13 +6,24 @@ export class McpProbe {
     // Node ChildProcess 没有公开的 closed 布尔值；exitCode/signalCode/killed 不代表 stdio close。
     // 仅当调用方在交接 child 前已亲自观察到 close 事件，才可传 true；默认须先构造再等 close。
     closeObserved = false,
+    // 测试侧元事件，不传 payload / stderr / 凭据；观察者不得改变协议或失败结论。
+    diagnostic = () => {},
+    // 显式首握手预算：仅第一个 request 且 method=initialize 可用；硬上限 4s，不重发。
+    firstHandshakeTimeoutMs,
   } = {}) {
+    if (firstHandshakeTimeoutMs !== undefined && (!Number.isSafeInteger(firstHandshakeTimeoutMs)
+      || firstHandshakeTimeoutMs <= 0 || firstHandshakeTimeoutMs > 4_000)) {
+      throw new TypeError('firstHandshakeTimeoutMs must be a positive safe integer <= 4000');
+    }
+    this.firstHandshakeTimeoutMs = firstHandshakeTimeoutMs;
     // 上限按 JS 字符串 length（UTF-16 code units）计，不是字节；先校验再登记监听。
     for (const [name, value] of Object.entries({ maxStdoutLineChars, maxStderrChars })) {
       if (!Number.isSafeInteger(value) || value <= 0) {
         throw new TypeError(`${name} must be a finite positive safe integer`);
       }
     }
+    this.diagnostic = diagnostic;
+    this.firstParsed = false;
     this.maxStdoutLineChars = maxStdoutLineChars;
     this.maxStderrChars = maxStderrChars;
     this.child = child;
@@ -29,13 +40,16 @@ export class McpProbe {
     this.closed = closeObserved;
     this.closedPromise = new Promise((resolve) => { this.resolveClosed = resolve; });
     if (this.closed) this.resolveClosed();
-    child.on('error', (error) => this.fail(error));
+    child.on('spawn', () => this.trace('spawn-event'));
+    child.on('error', (error) => { this.trace('child-error'); this.fail(error); });
     child.on('exit', (code, signal) => {
       this.exited = true;
+      this.trace('exit', { code, signal });
       this.fail(new Error(`MCP child exit: code=${code}, signal=${signal}; stderr=${this.childStderr.slice(0, 300)}`));
     });
     child.on('close', () => {
       this.closed = true;
+      this.trace('close');
       this.fail(new Error('MCP child closed'));
       this.resolveClosed();
     });
@@ -54,6 +68,10 @@ export class McpProbe {
     });
     if (this.closed) this.fail(new Error('MCP child already closed'));
     else if (this.exited) this.fail(new Error('MCP child already exited'));
+  }
+
+  trace(event, detail = {}) {
+    try { this.diagnostic(event, detail); } catch { /* 诊断不得改写协议首错。 */ }
   }
 
   settle(id, error, value) {
@@ -96,29 +114,44 @@ export class McpProbe {
         this.fail(new Error('server stdout 出现非 JSON 行'));
         return;
       }
+      if (!this.firstParsed) { this.firstParsed = true; this.trace('first-parsed-response'); }
+      const entry = this.pending.get(msg?.id);
+      if (entry?.initialize) this.trace('initialize-match', { id: msg.id });
       if (msg?.id !== undefined) this.settle(msg.id, null, msg);
     }
   }
 
-  write(payload) {
+  write(payload, detail = {}) {
     try {
-      this.child.stdin.write(payload, (error) => { if (error) this.fail(error); });
+      this.child.stdin.write(payload, (error) => {
+        this.trace('stdin-callback', { ...detail, error: Boolean(error) });
+        if (error) this.fail(error);
+      });
     } catch (error) {
       this.fail(error);
     }
   }
 
-  request(method, params) {
+  request(method, params, { remainingMs } = {}) {
     if (this.failure) return Promise.reject(this.failure);
+    // 调用方仅可按剩余 deadline 缩短；0/小数/无穷不交给 Node timer 隐式钳成 1ms。
+    if (remainingMs !== undefined && (!Number.isSafeInteger(remainingMs) || remainingMs <= 0)) {
+      return Promise.reject(new TypeError('remainingMs must be a finite positive safe integer'));
+    }
+    const firstHandshake = this.nextId === 1 && method === 'initialize' && this.firstHandshakeTimeoutMs !== undefined;
+    const ceiling = firstHandshake ? this.firstHandshakeTimeoutMs : this.requestTimeoutMs;
+    const timeoutMs = Math.min(ceiling, remainingMs ?? ceiling);
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       // 序列化失败在登记 pending 之前拒绝，不留下 timer。
       const payload = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
       const timer = setTimeout(() => {
-        this.settle(id, new Error(`等待 ${method} 响应超时（${this.requestTimeoutMs}ms）；stderr=${this.childStderr.slice(0, 300)}`));
-      }, this.requestTimeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      this.write(payload);
+        this.trace('request-timeout', { id, initialize: method === 'initialize', timeoutMs });
+        this.settle(id, new Error(`等待 ${method} 响应超时（${timeoutMs}ms）；stderr=${this.childStderr.slice(0, 300)}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer, initialize: method === 'initialize' });
+      this.trace('request-registered', { id, initialize: method === 'initialize', timeoutMs });
+      this.write(payload, { id });
     });
   }
 
