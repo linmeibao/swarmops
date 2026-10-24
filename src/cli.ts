@@ -2,7 +2,7 @@
 /**
  * SwarmOps · CLI 入口（阶段 3 实现；3.5b 增补 register + init 模板接入 + watch 分级）
  *
- * 四命令（bin=swarmops，npx 零安装试用）：
+ * 四命令（bin=swarmops；0.1.5 仅 GitHub 源码开发预览，尚未发布 npm/npx 分发）：
  * - swarmops init [目录]     项目内建 .agents/ 骨架 + 模板填充（3.5b：优先复制包内 templates/*.tmpl
  *                            并填充 {{PROJECT_NAME}} 等占位符；templates 缺失时退回内置模板。幂等：已存在不覆盖。
  *                            3.5c：--guide-to-root 把 AGENT_GUIDE 自动写入项目根 AGENTS.md——根无则创建、
@@ -12,18 +12,21 @@
  *                            watching → MONITOR_READY → RESULT 行逐字同构；--once 等价 MCP sessionWatch；
  *                            3.5b：deadline 分级 (0,900]，280 短查/600 常规/900 长任务，默认仍 280）
  * - swarmops register [--write] [--yes]
- *                            生成 DSH MCP 注册配置片段+粘贴指引+新机器五步（3.5b 新增）；
+ *                            生成 DSH MCP 注册预览+人工核对指引（实验性写入；不承诺可靠回滚）；
  *                            --write 直写宿主 cordis.patch.yml（写前卡片确认/TTY 问答 y/n、自动备份、
  *                            UTF-8 无 BOM、写后回读验证中文完好；agent 场景经用户确认后加 --yes。
  *                            3.5c：TTY 确认改问答式 y/n，语义不变——y 写入、n 拒绝）
  *
- * 退出码：0 成功/turn-end completed|aborted；1 运行错误或 relay 读取失败；2 用法错误；
- * 3 relay 达到总墙钟或显式 idle-stall，任务仍未观察到 turn/end（非收口，需总调度决策）。
- * 传播承诺（第一小时体验）：npx swarmops init → 2~5 分钟出 .agents 骨架 → 对 Agent 说"按流水线跑任务1"。
+ * 退出码不是业务验收：relay exit 0 含 completed/aborted/WAITING_INPUT/STALLED；
+ * 1 运行/error/读取失败；2 用法错误；3 总墙钟/idle-stall/代码变化等非终态停报。
+ * 执行合同以三 skill 为准，PLAYBOOK 只作原理参考；源码构建、技能部署/加载、工作区识别、
+ * 注册预览与宿主加载分立核对，无耗时保证。完全控制不是安全沙箱，上下文不隔离文件或进程。
  */
 
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import type { BigIntStats } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
@@ -65,27 +68,35 @@ function sessionCwdOf(session: SessionInfo): string | null {
 
 function usage(): string {
   return [
-    'swarmops — 多会话 Agent 流水线的运维与治理层（v1 仅 DSH）',
+    'swarmops — 多会话 Agent 流水线的运维与治理层（0.1.5 源码开发预览；证据主要为 Windows 桌面 DSH）',
+    '执行合同：batch-dispatch-dsh / session-log-watch-dsh / session-handoff；PLAYBOOK 只作原理参考。',
+    '接入须分别核对：源码构建、技能手工部署/加载、DSH 真实 cwd 工作区识别、注册预览与宿主加载。',
+    '完全控制不是安全沙箱；上下文独立不等于文件/进程隔离；confirm/--yes 不证明人类授权。',
     '',
     '用法:',
     '  swarmops init [目录] [--guide-to-root]  项目内建 .agents/ 骨架 + 模板填充（默认当前目录；幂等不覆盖）',
     '                             --guide-to-root：AGENT_GUIDE 内容自动写入项目根 AGENTS.md',
     '                             （根无则创建；已有则追加独立二级节，同名节存在则跳过不重复写）',
     '  swarmops status [--cwd X]   列工作区会话状态（--cwd 默认当前目录）',
-    '  swarmops watch [参数...]    会话日志看守（参数对齐 watch_session.py，见下）',
-    '  swarmops register           生成 DSH MCP 注册配置片段+新机器五步指引（--write 直写宿主配置）',
+    '  swarmops watch [参数...]    会话日志看守（流水线由独立 watcher 跑 --relay；--once 仅可选诊断）',
+    '  swarmops register           注册预览（零写入）+源码接入指引；先预览、人工核对，自动写入属实验性',
     '',
     'watch 参数（与 Python 原型 watch_session.py 一致；3.5b 分级扩展）:',
     '  --session-dir <目录>   会话日志目录（…\\sessions\\--<cwd化名>--\\session-<id>\\）【必填】',
     '  --session-id <uuid>    会话 UUID【必填】（与日志头 id 一致，DSH 实测为 session-<uuid> 全形态）',
     '  --cwd <目录>           锁定工作区 cwd【必填】',
-    '  --after-seq <n>        轮次起点游标（持续看守必填；--once 缺省 -1）',
-    '  --once                 立时巡检一次即返回（等价 MCP sessionWatch）',
+    '  --after-seq <n>        冻结轮次起点（持续看守必填；新空窗=-1，续轮=上轮正式 lastSeq）',
+    '                         投递前冻结，同轮接力及答卡不前移；缺游标停报，不猜值',
+    '  --once                 单次诊断（缺省 after-seq=-1），不是流水线必经步骤',
+    '                         relay 锁定轮用 sessionTurnRange：seqFrom=冻结值+1、seqTo=turn_end_seq；',
+    '                         sessionLastReply 只取最新轮，不替代锁定轮核验',
     '  --deadline <s>         总时长上限秒（(0,900]，默认 280）',
     '                         分级表：≤280 短查 / ≤600 常规批次 / ≤900 长任务',
-    '                         （>280 建议仅用于长任务看守，并压低 --interval；默认档不变）',
+    '                         参数域仅供参考；流水线 watcher 按技能使用默认值，不自行改参',
     '  --interval <s>         轮询间隔秒（(0,20]，默认 20）',
-    '  --idle-stall <s>       无新事件判定阈值秒（默认 240；0=关闭；须 ∈(0,870] 且 < deadline）',
+    '  --idle-stall <s>       无新事件阈值（普通默认 240，relay 默认 0；0=关闭，否则 (0,870] 且短于本段）',
+    '  --stall <s>            无未闭环 tool/call 时的停滞收敛（默认 180；0=关闭，否则 (0,870]）',
+    '                         STALLED 与 IDLE_STALL 不同；未闭环工具调用豁免 STALLED',
     '  --seq-from <n>         正文回查闭区间起点（S1 反哺；与 --seq-to 成对，仅 --once 形态）',
     '                         输出 BODY_DUMP 单行 JSON（区间内 assistant 轮次正文）+ RESULT 状态行',
     '  --relay                子代理内自动接力：每棒到期仍 RUNNING/WAITING_START 时沿用原游标续棒',
@@ -95,10 +106,12 @@ function usage(): string {
     '',
     'register 参数:',
     '  --write                把 MCP 注册条目直写进宿主 cordis.patch.yml（默认只输出片段到 stdout）',
-    '                         写入前需确认（TTY 问答 y/n；非交互走用户卡片确认后加 --yes）；',
-    '                         写入自动备份原文件、UTF-8 无 BOM、写后回读验证中文完好，失败自动还原',
+    '                         写入前需真实用户授权（TTY 问答 y/n；非交互取得授权后才加 --yes）；',
+    '                         B 源码/测试候选已写，未独立审查/未运行验收/未部署生效；有限布局、严格 UTF-8/保字节、唯一 wx 备份关闭回读；',
+    '                         同 fd 定位短写循环+truncate+全文/身份核验；仅全写及 truncate 成功、普通后验读失败，续核同身份/元信息与完整 pending（有可信 post 还比 post）才准一次条件恢复，成功仍 exit 1；',
+    '                         预览/skip/拒绝不要求 server 可用，真正需写必须校验 server；部分写/截断异常、冲突/不稳/消失/身份不明不恢复，不补关重开；TOCTOU/ABA/恶意换链仍在，不保证可靠回滚或 fsync/断电安全，详见 SECURITY.md / docs/VALIDATION.md',
     '  --yes                  跳过交互确认（仅在用户已明确确认后使用）',
-    '  --force                热升级写入（S2）：条目已存在时原地替换（带版本注释）并备份/回读；',
+    '  --force                替换注册条目（非运行时热加载）：原地替换既有条目，带版本注释并备份/回读；',
     '                         注意：实测宿主不会因既有条目替换自动重拉 server，MCP 进程需重启 DSH 才加载新 server；',
     '                         无 --force 保持幂等不写',
     '',
@@ -107,8 +120,15 @@ function usage(): string {
     '                         根无 AGENTS.md → 创建并写入；已有 → 追加独立二级节',
     '                         （## SwarmOps Agent Guide，同名节存在则跳过不重复写）；',
     '                         写入 UTF-8 无 BOM，写后回读验证中文完好；不带参数时默认行为不变',
+    '                         子目录指引不保证自动加载；已有生成文件不覆盖，未知业务占位保留待手填',
+    '                         .agents/ 默认本机留存、不入库；init 不自动修改接入项目 .gitignore',
     '',
-    '退出码: 0 成功/turn-end completed|aborted / 1 运行错误 / 2 用法错误 / 3 relay 到期但未收口',
+    '目标状态：TURN_END completed|aborted|error / RUNNING / WAITING_START / WAITING_INPUT；',
+    '停滞/读取结果另层：STALLED / IDLE_STALL / READ_ERROR；看守失败不等于会话失败，终态未知。',
+    'completed 后先分读档待命 / 需决策 / 候选交付；只有候选交付核本轮新交接与文件。',
+    '退出码不是业务成功：relay 0 含 completed/aborted/WAITING_INPUT/STALLED（后两者非终态）；',
+    '  1 error/读取或元数据失败等运行错误；2 用法错误；3 总墙钟/idle-stall/代码变化停报。',
+    '尚未发布 npm/npx 分发，无耗时保证；当前候选运行验证 not-run，跨平台/最低版本/冷安装未验证。',
   ].join('\n');
 }
 
@@ -117,7 +137,9 @@ function usage(): string {
 /** .agents/README.md：目录职责说明 */
 const AGENTS_README = `# .agents/（swarmops init 生成）
 
-多会话流水线的工作区骨架（建议整体入库，audit/ 除外）：
+多会话流水线的本机工作区骨架：.agents/ 默认本机留存、不入库。
+init 不自动修改接入项目 .gitignore；请人工核对跟踪与忽略策略，不整体提交交接、审计或会话材料。
+执行合同以已部署并加载的 batch-dispatch-dsh / session-log-watch-dsh / session-handoff 为准；PLAYBOOK 只作原理参考。
 
 | 路径 | 职责 |
 | --- | --- |
@@ -125,16 +147,22 @@ const AGENTS_README = `# .agents/（swarmops init 生成）
 | session/ | 会话交接档（收口产物；session-handoff 规程落这里） |
 | plans/ | 批次计划与中间决策记录 |
 | sessions/ | 会话登记（可选；.gitkeep 占位） |
-| audit/ | 本机审计产物（建议 .gitignore，不入库） |
+| audit/ | 本机审计产物（可能敏感，不入库） |
 
-下一步：填 PLAN.md 的空，然后对 Agent 说"按流水线跑任务1"。
+接入前分别核对：源码构建、技能手工部署/加载、DSH 真实 cwd 工作区识别、注册预览与宿主加载。
+init 不装技能、不注册 MCP；子目录指引不保证自动加载，须核对根指引与实际加载。
+完全控制不是安全沙箱，上下文独立不等于文件/进程隔离；confirm/--yes 不证明人类授权。
+下一步：手填 PLAN.md 的业务范围/门/验收判据，取得对应动作授权后按角色技能执行；无耗时保证。
 `;
 
 /** .agents/PLAN.md：填空式计划文档模板 */
 const PLAN_TEMPLATE = `# <项目名> · 多会话流水线计划
 
 > swarmops init 生成。把 <尖括号> 占位替换成实际值；每开一个批次在登记表加一行。
-> 方法论（L1）见 SwarmOps README；本文档是项目侧规程入口（L2）。
+> 执行合同以已部署并加载的 batch-dispatch-dsh / session-log-watch-dsh / session-handoff 为准；PLAYBOOK 只作原理参考。
+> 本文只管批次范围与门，不替代真实用户授权；未知业务占位保留待手填，不猜值。
+> 接入前分别核对技能手工部署/加载、DSH 真实 cwd 工作区识别、注册预览与宿主加载；子目录指引不保证自动加载。
+> .agents/ 默认本机留存、不入库；init 不自动修改接入项目 .gitignore。完全控制不是安全沙箱，上下文不隔离文件/进程。
 
 ## 项目信息
 
@@ -151,25 +179,34 @@ const PLAN_TEMPLATE = `# <项目名> · 多会话流水线计划
 
 ## 开窗纪律（每批冷启动词必含）
 
-1. 窗口 UUID、总调度会话、窗口模型与权限、职责边界（禁 goal 工具/开仓建会话/git 提交）。
-2. 只执行本窗任务，不是总调度；读档待命（材料清单+SHA 核对+职责复述+等开工令）。
-3. 语义标题：<项目>-<批次>-<主题>。
+1. 窗口 UUID、总调度会话、窗口模型与权限、职责边界（禁 goal 工具/开窗建会话/git 提交）。
+2. 只执行本窗任务，不是总调度；读档待命（材料清单+按提示词核对指纹+职责复述+等开工令）。
+3. 语义标题：<项目>-<批次>-<主题>；sessionOpen 后逐值核对 sessionId/cwd/permission/modelSelection.next，运行后核 lastUsed。
+4. 冷启动提示词末句逐字为：读完交接材料和以上提示词后，先什么都不要操作，等我发话。
+   执行窗读档回报末行是「等待开工令」，不是提示词末句；新业务问题正文列原问题与选项后停轮，不弹卡。
 
 ## 看守纪律
 
-1. 持续看守走独立子代理（第三方证词原则），主对话/本 CLI 只做 --once 巡检；
-2. 收口双条件：turn/end + 本轮新交接，二者齐备才算收口；旧交接不算本轮收口；
-3. 发送本轮指令前 --once 冻结旧尾游标（--after-seq），同轮接力沿用原起点不前移。
+1. 持续看守由独立 watcher 按 session-log-watch-dsh 跑 watch --relay；--once 只是可选诊断，不是必经步骤；
+2. 新空窗 afterSeq=-1；续轮用上轮正式取得的 lastSeq，发令前冻结，同轮接力及答卡不前移，缺值停报；
+3. relay 锁定轮以 sessionTurnRange 回取 seqFrom=冻结值+1、seqTo=turn_end_seq，不用 latest 的 sessionLastReply 替代；
+4. completed 后先分读档待命 / 需决策 / 候选交付；只有候选交付核本轮新交接与文件，读档或决策轮不伪造交接；
+5. 目标状态与 STALLED/IDLE_STALL/READ_ERROR 分层；exit 0 可为 WAITING_INPUT 或 STALLED，非业务成功；看守失败时目标终态未知；
+6. --stall 默认 180、无未闭环 tool/call 才收敛；--idle-stall 普通默认 240、relay 默认 0，两者不同。
 
 ## 护栏（不可省略）
 
 1. 破坏类/删除类操作必须先列清单走用户确认，绝不先斩后奏；
-2. 写类 MCP 工具默认 dry_run=true 返回待确认摘要，confirm=true 才真发；
-3. 审计日志按 workspace 分组落盘（位置见 SwarmOps 收口报告）。
+2. 六个写类 MCP 工具默认预演，confirm=true 才执行（显式 dry_run=true 仍只预演）；confirm/--yes 不证明人类授权；
+3. sessionAnswerQuestion 无确认门：主窗口先取得用户真实选择再回投；不得代选或重复回投；
+4. 注册先预览、人工核对；B 源码/测试候选已写，未独立审查/未运行验收/未部署生效；预览/skip/拒绝不要求 server 可用，真正需写必须校验 server；仅完整写入且 truncate 成功、普通后验读失败，续核同身份/元信息与完整 pending（有可信 post 还比 post）才准一次条件恢复，成功仍 exit 1；部分写/截断异常、冲突/不稳/消失/身份不明不恢复，不补关重开；不是锁/CAS/事务或 fsync/断电保证，TOCTOU/ABA/恶意换链局限仍在，不保证可靠回滚；
+5. 审计/交接可能敏感；不公开原始日志，不把静态候选写成运行通过。共享写入须单写者或错峰。
 
 ## 验收
 
 - <本批次验收判据，逐条来自需求原文，不用猜测值冒充已完成>
+- 候选交付核对任务单指定路径、本轮写入证据、内容一致及本轮新交接；completed 不等于验收。
+- 仅按获准范围验证；未获测试/构建授权填 not-run，不为模板要求绕门执行。
 `;
 
 /** 一次写文件的错误包装（目录权限等异常 → 中文可读信息） */
@@ -485,7 +522,7 @@ async function cmdInit(args: string[]): Promise<number> {
   console.log(`已生成 .agents/ 骨架于 ${agentsDir}`);
   console.log(`  .agents/PLAN.md     流水线计划（${templates.some((t) => t.dest === 'PLAN.md') ? 'templates/PLAN.md.tmpl 填充' : '内置模板，先填空'}）`);
   if (written.includes('PLAYBOOK.md')) {
-    console.log('  .agents/PLAYBOOK.md 方法论主文档（docs/PLAYBOOK.md 落盘副本）');
+    console.log('  .agents/PLAYBOOK.md 原理参考（docs/PLAYBOOK.md 副本；执行合同以已加载三 skill 为准）');
   } else if (!existsSync(join(agentsDir, 'PLAYBOOK.md'))) {
     console.log(`  ! 未发现 ${playbookSource}——.agents/ 无方法论副本，AGENT_GUIDE 指针待手指向`);
   }
@@ -493,7 +530,7 @@ async function cmdInit(args: string[]): Promise<number> {
     console.log(`  .agents/${name.padEnd(19)} templates/${name}.tmpl 填充`);
   }
   if (written.includes('AGENTS.md')) {
-    console.log('  .agents/AGENTS.md   新会话第一读指引（AGENT_GUIDE 模板填充；项目根尚无 AGENTS.md，直接生效）');
+    console.log('  .agents/AGENTS.md   本地指引（根尚无 AGENTS.md；子目录指引不保证自动加载，须人工核对根指引及加载）');
   } else if (written.includes('AGENT_GUIDE.md')) {
     console.log(
       guideToRoot
@@ -508,15 +545,16 @@ async function cmdInit(args: string[]): Promise<number> {
   console.log('  .agents/session/    交接档目录（收口产物）');
   console.log('  .agents/plans/      批次计划与决策记录');
   console.log('  .agents/sessions/   会话登记');
-  console.log('  .agents/audit/      本机审计产物（建议 .gitignore）');
+  console.log('  .agents/audit/      本机审计产物（可能敏感）；.agents/ 默认本机留存、不入库，init 不自动修改接入项目 .gitignore');
   if (templates.length === 0) {
-    console.log(`  （未发现模板目录 ${templatesDir}——PLAN.md 用内置模板；装好 SwarmOps 包后 templates/ 随包分发）`);
+    console.log(`  （未发现模板目录 ${templatesDir}——PLAN.md 用内置模板；无 AGENT_GUIDE，不生成指引，即使指定 --guide-to-root 也不补造；请核源码 templates/）`);
   }
   console.log('');
-  console.log('下一步（第一小时体验路径）：');
-  console.log('  1. 填 PLAN.md 的 <尖括号>/{{占位符}}；');
-  console.log('  2. 对 Agent 说："按流水线跑任务1"→ 自动开窗/待命/开工/看守；');
-  console.log('  3. 第一个批次收口后，交接档落 .agents/session/。');
+  console.log('下一步（接入前提分别核对，无耗时保证）：');
+  console.log('  1. 手工部署并按角色加载 batch-dispatch-dsh / session-log-watch-dsh / session-handoff；init 不装技能、不注册 MCP；');
+  console.log('  2. 确认 DSH 已识别真实 cwd 工作区，注册先预览、人工核对并另获宿主改动授权，确认宿主加载；');
+  console.log('  3. 填 PLAN.md 的 <尖括号>/{{占位符}}，保留未知业务值待手填；根指引与子目录加载须人工核对；');
+  console.log('  4. 授权范围内按技能执行；PLAYBOOK 只作原理参考，完全控制不是安全沙箱，上下文不隔离文件/进程。');
   return 0;
 }
 
@@ -575,6 +613,27 @@ function indentBlock(block: string, spaces: number): string {
     .split('\n')
     .map((line) => (line === '' ? line : pad + line))
     .join('\n');
+}
+
+/** 只拼接编辑范围，不重写原行尾；混合 LF/CRLF 取编辑起点行、再取最近前行的行尾。 */
+function editRegisterLines(text: string, start: number, count: number, replacement: string[]): string {
+  const lines = text.split('\n');
+  const offsetOf = (index: number): number => {
+    let offset = 0;
+    for (let i = 0; i < index && i < lines.length; i++) offset += lines[i].length + (i < lines.length - 1 ? 1 : 0);
+    return offset;
+  };
+  let eol = '\n';
+  // 优先使用编辑边界这一行已有的换行；EOF 则向前找最近的换行。
+  const nearby = Math.min(start, lines.length - 2);
+  if (nearby >= 0) eol = lines[nearby].endsWith('\r') ? '\r\n' : '\n';
+  const begin = offsetOf(start);
+  const end = offsetOf(start + count);
+  const prefix = text.slice(0, begin);
+  const suffix = text.slice(end);
+  const separator = start >= lines.length && prefix !== '' && !prefix.endsWith('\n') ? eol : '';
+  const trailing = start + count < lines.length ? eol : '';
+  return prefix + separator + replacement.join(eol) + trailing + suffix;
 }
 
 /** 有限 block-insert 文本检查；不等于通用 YAML 语义解析。 */
@@ -646,8 +705,7 @@ export function insertMcpEntryIntoText(text: string, entryBlock: string): { text
   if (target >= 0) return null;
   if (insert >= 0) {
     const entryLines = indentBlock(entryBlock, indent).split('\n');
-    lines.splice(end, 0, ...entryLines);
-    return { text: lines.join('\n'), insertedLines: entryLines.length, mode: 'insert-list' };
+    return { text: editRegisterLines(text, end, 0, entryLines), insertedLines: entryLines.length, mode: 'insert-list' };
   }
 
   // 无 insert 条目：在首个顶层条目（非注释的 "- " 行）之前插入完整 insert 块；全文只有注释/空行时追加末尾
@@ -655,8 +713,7 @@ export function insertMcpEntryIntoText(text: string, entryBlock: string): { text
   if (anchor < 0) anchor = lines.length;
   const insertBlock = [`- insert:`, indentBlock(entryBlock, 4)].join('\n');
   const entryLines = insertBlock.split('\n');
-  lines.splice(anchor, 0, ...entryLines);
-  return { text: lines.join('\n'), insertedLines: entryLines.length, mode: 'new-insert' };
+  return { text: editRegisterLines(text, anchor, 0, entryLines), insertedLines: entryLines.length, mode: 'new-insert' };
 }
 
 /** 中文锚点提取（写后回读验证用）：含非 ASCII 字符的行截片段，最多 8 条 */
@@ -690,39 +747,156 @@ export function replaceMcpEntryInText(text: string, entryBlock: string): { text:
   }
   while (endIdx > startIdx + 1 && (lines[endIdx - 1].trim() === '' || lines[endIdx - 1].trimStart().startsWith('#'))) endIdx--;
   const newLines = indentBlock(entryBlock, entryIndent).split('\n');
-  lines.splice(blockStart, endIdx - blockStart, ...newLines);
-  return { text: lines.join('\n'), replacedLines: newLines.length };
+  return { text: editRegisterLines(text, blockStart, endIdx - blockStart, newLines), replacedLines: newLines.length };
 }
 
-/**
- * 写入后回读验证（配置文件编码铁律落地）：字节级 UTF-8 无 BOM + 中文锚点完好 + 新条目在位。
- * 任一失败返回失败原因（调用方用备份还原）。
- * S2：expectGrowth=false 用于 --force 原地替换（条目行数可减，字节不保证增长），
- * 只验证 BOM/锚点/条目在位；默认 true 保持首装插入的严格增长检查。
- */
-function verifyWrittenFile(filePath: string, beforeBytes: number, anchors: string[], expectGrowth = true): string | null {
-  let buf: Buffer;
+/** register 私有快照；不与 init/W3 的尾部撤回逻辑共用。 */
+interface RegisterSnapshot {
+  stat: BigIntStats;
+  bytes: Buffer;
+}
+
+/** 已观察到变化/不稳定时，禁止把一次重读当作恢复授权。 */
+class RegisterConflictError extends Error {}
+
+function registerError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+function sameRegisterIdentity(a: BigIntStats, b: BigIntStats): boolean {
+  return a.isFile() && b.isFile() && a.dev === b.dev && a.ino === b.ino
+    && a.birthtimeNs === b.birthtimeNs && a.mode === b.mode
+    && a.uid === b.uid && a.gid === b.gid && a.nlink === b.nlink;
+}
+
+function sameRegisterStat(a: BigIntStats, b: BigIntStats): boolean {
+  // 读取可能改变 atime，故不比较它；时间精度仍受文件系统限制，不能证明不存在 ABA。
+  return sameRegisterIdentity(a, b) && a.size === b.size
+    && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+function registerPathStat(filePath: string): BigIntStats {
+  let stat: BigIntStats;
+  try { stat = lstatSync(filePath, { bigint: true }); } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP') {
+      throw new RegisterConflictError(`路径已消失/不可定位，保留现场：${filePath}；${registerError(err).message}`, { cause: err });
+    }
+    throw err;
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new RegisterConflictError(`不是可编辑的普通文件（拒绝末级 symlink/目录）：${filePath}`);
+  return stat;
+}
+
+/** 显式 position 读取，避免 readFileSync(fd) 的共享游标副作用；读取前后交叉核对路径/句柄。 */
+function readRegisterFdSnapshot(filePath: string, fd: number): RegisterSnapshot {
+  const pathBefore = registerPathStat(filePath);
+  const before = fstatSync(fd, { bigint: true });
+  if (!sameRegisterStat(pathBefore, before)) throw new RegisterConflictError(`路径/句柄身份或元信息不一致：${filePath}`);
+  const length = Number(before.size);
+  if (!Number.isSafeInteger(length) || length < 0) throw new Error(`文件长度超出可精确读取范围：${filePath}`);
+  const bytes = Buffer.alloc(length);
+  let offset = 0;
+  while (offset < length) {
+    const n = readSync(fd, bytes, offset, length - offset, offset);
+    if (!Number.isInteger(n) || n <= 0 || n > length - offset) throw new RegisterConflictError(`读取未完成或进展异常：${filePath}`);
+    offset += n;
+  }
+  if (readSync(fd, Buffer.alloc(1), 0, 1, length) !== 0) throw new RegisterConflictError(`读取期间文件长度变化：${filePath}`);
+  const after = fstatSync(fd, { bigint: true });
+  const pathAfter = registerPathStat(filePath);
+  if (!sameRegisterStat(before, after) || !sameRegisterStat(after, pathAfter)) throw new RegisterConflictError(`读取期间文件身份/元信息变化：${filePath}`);
+  return { stat: after, bytes };
+}
+
+/** 只读打开；close 仅尝试一次，失败时不重关可能已被复用的 fd。 */
+function readRegisterSnapshot(filePath: string): RegisterSnapshot {
+  const before = registerPathStat(filePath);
+  const fd = openSync(filePath, 'r');
+  let snapshot: RegisterSnapshot | undefined;
+  let failure: Error | undefined;
   try {
-    buf = readFileSync(filePath);
+    snapshot = readRegisterFdSnapshot(filePath, fd);
+    if (!sameRegisterStat(before, snapshot.stat)) throw new RegisterConflictError(`打开期间文件变化：${filePath}`);
   } catch (err) {
-    return `回读失败：${err instanceof Error ? err.message : String(err)}`;
-  }
-  if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
-    return '回读验证失败：文件带 UTF-8 BOM（要求无 BOM）';
-  }
-  const text = buf.toString('utf8');
-  for (const anchor of anchors) {
-    if (!text.includes(anchor)) {
-      return `回读验证失败：中文锚点丢失「${anchor.slice(0, 15)}…」`;
+    failure = registerError(err);
+  } finally {
+    try { closeSync(fd); } catch (err) {
+      failure = failure === undefined ? registerError(err)
+        : new Error(`${failure.message}；只读句柄关闭失败：${registerError(err).message}`, { cause: failure });
     }
   }
-  if (!text.includes('- id: mcp-swarmops')) {
-    return '回读验证失败：mcp-swarmops 条目未在写入后文件中找到';
+  if (failure !== undefined) throw failure;
+  return snapshot!;
+}
+
+function assertRegisterSnapshot(actual: RegisterSnapshot, expected: RegisterSnapshot): void {
+  if (!sameRegisterStat(actual.stat, expected.stat) || !actual.bytes.equals(expected.bytes)) {
+    throw new RegisterConflictError('原快照已变化，原预览已失效；不刷新基线、不覆盖外部更新。');
   }
-  if (expectGrowth && buf.length <= beforeBytes) {
-    return `回读验证失败：文件字节数未增长（写入前 ${beforeBytes}，写入后 ${buf.length}）`;
+}
+
+/** 严格接受无 BOM/NUL 的 UTF-8 字节，不猜测或转码；合法 U+FFFD 可往返，不误拒。 */
+function decodeRegisterBytes(bytes: Buffer): string {
+  if ((bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
+    || (bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff)) {
+    throw new Error('输入带 UTF-8/UTF-16 BOM；要求无 BOM 的严格 UTF-8，拒绝自动转码。');
   }
-  return null;
+  if (bytes.includes(0)) throw new Error('输入含 NUL（可能是 UTF-16 等编码），拒绝写入；请人工核对编码。');
+  const text = bytes.toString('utf8');
+  if (!Buffer.from(text, 'utf8').equals(bytes)) throw new Error('输入不是合法完整的 UTF-8（含非法/截断序列），拒绝自动转码。');
+  return text;
+}
+
+/** 只证明普通文件可完整读取，不执行/import，也不证明构建新鲜度。 */
+function requireRegisterServerFile(serverPath: string): void {
+  try { readRegisterSnapshot(serverPath); } catch (err) {
+    throw new Error(`server 不是稳定可读的普通文件：${serverPath}；请人工核对构建产物（不证明为最新构建）：${registerError(err).message}`, { cause: err });
+  }
+}
+
+/** 正常短写继续，异常/零进展立即失败；所有写均为显式位置，不以 w 模式截断目标。 */
+function writeRegisterBytes(fd: number, bytes: Buffer): void {
+  let offset = 0;
+  while (offset < bytes.length) {
+    const n = writeSync(fd, bytes, offset, bytes.length - offset, offset);
+    if (!Number.isInteger(n) || n <= 0 || n > bytes.length - offset) throw new Error(`写入零进展或非法返回值（已完成 ${offset}/${bytes.length} 字节）`);
+    offset += n;
+  }
+}
+
+/** 唯一名由调用方生成；wx 碰撞不重试，不覆盖/删除任何备份。 */
+function createRegisterBackup(backupFile: string, originalBytes: Buffer): void {
+  let fd: number | undefined;
+  let created = false;
+  let writtenStat: BigIntStats | undefined;
+  let failure: Error | undefined;
+  try {
+    fd = openSync(backupFile, 'wx', 0o600);
+    created = true;
+    writeRegisterBytes(fd, originalBytes);
+    writtenStat = fstatSync(fd, { bigint: true });
+  } catch (err) {
+    failure = registerError(err);
+  } finally {
+    if (fd !== undefined) {
+      const closingFd = fd;
+      fd = undefined;
+      try { closeSync(closingFd); } catch (err) {
+        failure = failure === undefined ? registerError(err)
+          : new Error(`${failure.message}；备份关闭失败：${registerError(err).message}`, { cause: failure });
+      }
+    }
+  }
+  if (failure === undefined) {
+    try {
+      const backup = readRegisterSnapshot(backupFile);
+      if (!sameRegisterStat(writtenStat!, backup.stat) || !backup.bytes.equals(originalBytes)) throw new Error('备份关闭后回读身份/元信息/完整字节不一致');
+    } catch (err) { failure = registerError(err); }
+  }
+  if (failure !== undefined) {
+    throw new Error(`备份失败：${failure.message}；${created ? '本次备份无效，残留保留、不可据此恢复' : '未成功创建本次备份，碰撞时既有文件未覆盖'}：${backupFile}`, { cause: failure });
+  }
 }
 
 /** TTY 交互确认输入源（测试注入口；生产环境未设置时走 process.stdin，行为零变化） */
@@ -764,10 +938,10 @@ async function confirmViaTTY(prompt: string): Promise<boolean> {
 }
 
 /**
- * cmdRegister：生成 DSH MCP 注册配置片段 + 粘贴指引 + 新机器五步摘要（3.5b 新增）。
- * 默认只输出到 stdout（零写入）；--write 直写宿主 cordis.patch.yml：
- * 确认门（TTY 交互 / agent 场景用户确认后 --yes）→ 自动备份 → UTF-8 无 BOM 写入 →
- * 回读验证（BOM/中文锚点/条目在位/字节增长），任一失败用备份自动还原并报错。
+ * cmdRegister：默认输出注册预览与源码接入指引（零写入）；先预览、人工核对。
+ * B 源码/测试候选已写、未独立审查/未运行验收/未部署生效：确认 → server校验 → 唯一wx备份关闭回读 → 同fd定位写/truncate/全文身份核验。
+ * 仅全写及truncate成功、普通后验读失败，续核同身份/元信息与完整pending（有可信post还比post）才准一次恢复，成功仍exit1；异常/冲突/不稳/消失/身份不明不恢复，不补关重开。
+ * 预览/skip/拒绝不要求server可用；有限布局不是锁/CAS/事务/无条件回滚或fsync/断电保证，TOCTOU/ABA/恶意换链局限仍在；C只同步说明、不改算法。
  */
 async function cmdRegister(args: string[]): Promise<number> {
   let write = false;
@@ -806,14 +980,18 @@ async function cmdRegister(args: string[]): Promise<number> {
   console.log('粘贴指引：条目插入 `- insert:` 之后、下一个顶层 `- id:` 之前，缩进与既有 mcp- 条目对齐');
   console.log('         （4 空格起，config 内层再缩 2）；serverName 即会话内工具前缀（mcp__swarmops__*）。');
   console.log('');
-  console.log('新机器五步（装包后即可跑流水线）：');
-  console.log('  1. 装 Node >= 20.19（https://nodejs.org；node -v 核对）；');
-  console.log('  2. 安装 SwarmOps：npm i -g swarmops（或 npx swarmops 零安装试用）；');
-  console.log('  3. 注册 MCP：swarmops register → 把上面条目贴进宿主配置的 insert: 列表；');
-  console.log('     或 swarmops register --write 自动写入（写前自动备份，写后回读验证中文）；');
-  console.log('  4. 重启 DSH（桌面端完全退出再启动，patch 层重新生效）；');
-  console.log('  5. 新会话验证：swarmops status 能列会话 → swarmops init 建项目骨架 →');
-  console.log('     对 Agent 说"按流水线跑任务1"。');
+  console.log('源码接入指引（0.1.5 仅 GitHub 开发预览，无耗时保证）：');
+  console.log('  1. 源码安装：git clone https://github.com/linmeibao/swarmops.git → npm install → npm run build → npm link；');
+  console.log('     尚未发布 npm/npx 分发；Node 声明 >=20.19，最低版本/冷安装/跨平台未验证，证据主要为 Windows 桌面 DSH；');
+  console.log('  2. 手工部署并按角色加载 batch-dispatch-dsh / session-log-watch-dsh / session-handoff；PLAYBOOK 只作原理参考；');
+  console.log('  3. 在 DSH 识别真实项目根 cwd 工作区，不猜 workspace UUID，不假定任意子目录自动映射；');
+  console.log('  4. 注册先预览、人工核对：检查 server 产物、宿主路径和 YAML；注册与宿主加载分立确认，宿主改动/重启另获授权；');
+  console.log('     B 源码/测试候选已写，未独立审查/未运行验收/未部署生效；有限布局、稳定普通文件/严格 UTF-8（保留合法 U+FFFD）/局部换行与未改区保字节、唯一 wx 备份关闭回读；');
+  console.log('     同 fd 定位短写循环+truncate+全文/身份核验；仅完整写入且 truncate 成功、普通后验读失败，续核同身份/元信息与完整 pending（有可信 post 还比 post）才准一次条件恢复，成功仍 exit 1；部分写/截断异常、冲突/不稳/消失/身份不明不恢复，不补关重开；');
+  console.log('     预览/skip/拒绝不要求 server 可用，真正需写必须校验 server；不是锁/CAS/事务/无条件回滚或 fsync/断电保证，TOCTOU/ABA/恶意换链仍在，不保证可靠回滚；失败先核现场与备份，不能凭预览/成功字样证明可运行；详见 SECURITY.md / docs/VALIDATION.md；');
+  console.log('  5. 在项目根 init 并审阅 PLAN/根指引、status 按 cwd 核对，再按技能及真实授权执行；init 不装技能、不注册 MCP；');
+  console.log('     子目录指引不保证自动加载；.agents/ 默认本机留存、不入库，init 不自动修改接入项目 .gitignore；');
+  console.log('     完全控制不是安全沙箱，上下文独立不等于文件/进程隔离；confirm/--yes 不证明人类授权。');
 
   if (!write) {
     console.log('');
@@ -827,24 +1005,31 @@ async function cmdRegister(args: string[]): Promise<number> {
     return 1;
   }
 
-  const originalBytes = readFileSync(patchFile);
-  const originalText = originalBytes.toString('utf8');
-  // S2 配置升级：条目已存在时 --force 原地替换并写入新版本注释；
-  // 它更新宿主配置但不保证现有 server 进程重拉（需 DSH 重启），无 --force 保持幂等不写。
-  const insertResult = insertMcpEntryIntoText(originalText, entryBlock);
-  const replaceResult = insertResult === null && force ? replaceMcpEntryInText(originalText, entryBlock) : null;
-  if (insertResult === null && replaceResult === null) {
-    if (force) {
-      console.error('register --write --force：条目替换失败（既有条目块定位不到边界）——不动宿主文件，请人工核对 patch 结构。');
-      return 1;
+  let original: RegisterSnapshot;
+  let pendingBytes: Buffer;
+  let pendingMode: 'insert-list' | 'new-insert' | 'replace';
+  let pendingLines: number;
+  try {
+    original = readRegisterSnapshot(patchFile);
+    const originalText = decodeRegisterBytes(original.bytes);
+    // 仍复用有限布局及路径转义守卫；无 --force 幂等分支不要求 server、不备份、不开 r+。
+    const insertResult = insertMcpEntryIntoText(originalText, entryBlock);
+    const replaceResult = insertResult === null && force ? replaceMcpEntryInText(originalText, entryBlock) : null;
+    if (insertResult === null && replaceResult === null) {
+      if (force) throw new Error('条目替换失败（既有条目块定位不到边界），请人工核对 patch 结构。');
+      console.log(`已注册：${patchFile} 中已存在 mcp-swarmops 条目——register 幂等，不重复写入。`);
+      console.log('  （升级部署请加 --force：原地替换条目并更新版本注释；要加载新版 MCP server 需重启 DSH）');
+      return 0;
     }
-    console.log(`已注册：${patchFile} 中已存在 mcp-swarmops 条目——register 幂等，不重复写入。`);
-    console.log(`  （升级部署请加 --force：原地替换条目并更新版本注释；要加载新版 MCP server 需重启 DSH）`);
-    return 0;
+    const result = insertResult ?? replaceResult!;
+    pendingBytes = Buffer.from(result.text, 'utf8');
+    decodeRegisterBytes(pendingBytes);
+    pendingMode = insertResult !== null ? insertResult.mode : 'replace';
+    pendingLines = insertResult !== null ? insertResult.insertedLines : replaceResult!.replacedLines;
+  } catch (err) {
+    console.error(`register --write：写前检查失败，未写配置：${registerError(err).message}`);
+    return 1;
   }
-  const pendingText = insertResult !== null ? insertResult.text : (replaceResult as { text: string }).text;
-  const pendingMode: 'insert-list' | 'new-insert' | 'replace' = insertResult !== null ? insertResult.mode : 'replace';
-  const pendingLines = insertResult !== null ? insertResult.insertedLines : (replaceResult as { replacedLines: number }).replacedLines;
 
   // 确认门：TTY 问答式确认（3.5c：y/n）；非交互（agent 场景）必须显式 --yes（表示用户已走卡片确认）
   if (!yes) {
@@ -855,7 +1040,7 @@ async function cmdRegister(args: string[]): Promise<number> {
     console.log('');
     console.log(`即将写入：${patchFile}`);
     console.log(`写入方式：${pendingMode === 'replace' ? `原地替换既有条目块为 ${pendingLines} 行（--force 更新版本注释）` : `在 ${pendingMode === 'insert-list' ? '既有 insert: 列表尾部' : '文件首部新建 insert: 块'}追加 ${pendingLines} 行（mcp-swarmops 条目）`}`);
-    console.log(`自动备份：${patchFile}.bak-<时间戳>-swarmops-register`);
+    console.log(`自动备份：${patchFile}.bak-<时间戳>-<UUID>-swarmops-register（排他创建，关闭后全文核对）`);
     const confirmed = await confirmViaTTY('检测到 DSH 配置（cordis.patch.yml），写入 SwarmOps 条目？(y/n)：');
     if (!confirmed) {
       console.log('已放弃写入（未做任何修改）。');
@@ -863,48 +1048,110 @@ async function cmdRegister(args: string[]): Promise<number> {
     }
   }
 
-  // 写前自动备份（字节级复制原文件）
-  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-  const backupFile = `${patchFile}.bak-${stamp}-swarmops-register`;
+  let backupFile: string | undefined;
+  let backupVerified = false;
+  let fd: number | undefined;
+  let stage = '确认后重核';
+  let writeStarted = false;
+  let fullWriteCompleted = false;
+  let postWriteSnapshot: RegisterSnapshot | undefined;
+  let failure: Error | undefined;
+  let failedStage = '';
+  const secondary: string[] = [];
+  let recovery = '未尝试恢复（配置未写）';
+  let restored = false;
+  let closeFailed = false;
   try {
-    writeFileSync(backupFile, originalBytes);
-  } catch (err) {
-    console.error(`register --write：备份失败（${backupFile}）——${err instanceof Error ? err.message : String(err)}，已中止写入。`);
-    return 1;
-  }
-
-  // UTF-8 无 BOM 写入（Node utf8 编码默认无 BOM）
-  const newText = pendingText;
-  try {
-    writeFileSync(patchFile, newText, { encoding: 'utf8' });
-  } catch (err) {
-    writeFileSync(patchFile, originalBytes); // 写失败即还原
-    console.error(`register --write：写入失败并已还原原文件——${err instanceof Error ? err.message : String(err)}`);
-    return 1;
-  }
-
-  // 写后回读验证（中文锚点/BOM/条目在位）；失败自动还原。
-  // replace 模式不要求字节增长（条目行数可减）；insert 模式保持严格增长检查。
-  const anchors = extractChineseAnchors(originalText);
-  const failure = verifyWrittenFile(patchFile, originalBytes.length, anchors, pendingMode !== 'replace');
-  if (failure !== null) {
-    try {
-      writeFileSync(patchFile, originalBytes);
-      console.error(`register --write：${failure}——已用备份还原原文件（${backupFile}）。`);
-    } catch (restoreErr) {
-      console.error(`register --write：${failure}——且还原失败，请手工用备份恢复：${backupFile}（${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}）`);
+    // 确认期间变化不能变成新的预览基线。拒绝/noTTY 已先返回2，server 检查只属于真正写路径。
+    assertRegisterSnapshot(readRegisterSnapshot(patchFile), original);
+    requireRegisterServerFile(server.path);
+    stage = '排他备份';
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').replace(/\..*$/, '');
+    backupFile = `${patchFile}.bak-${stamp}-${randomUUID()}-swarmops-register`;
+    createRegisterBackup(backupFile, original.bytes);
+    backupVerified = true;
+    stage = '备份后写前重核';
+    requireRegisterServerFile(server.path);
+    assertRegisterSnapshot(readRegisterSnapshot(patchFile), original);
+    fd = openSync(patchFile, 'r+'); // 绝不以 w 模式预截断
+    assertRegisterSnapshot(readRegisterFdSnapshot(patchFile, fd), original);
+    // 最后一次路径/句柄核对到 write 之间仍有 TOCTOU；没有 OS 锁/无锁 CAS/祖先路径沙箱保证。
+    stage = '目标写入/截断';
+    writeStarted = true; // writeSync 即使抛错也可能已部分写入
+    recovery = '未自动恢复：写入/截断未确认完整，保留现场和有效备份，请人工核对可能不完整的配置';
+    writeRegisterBytes(fd, pendingBytes);
+    ftruncateSync(fd, pendingBytes.length);
+    fullWriteCompleted = true; // 仅两者都正常返回，才能进入条件恢复候选
+    stage = '全文/身份后验';
+    postWriteSnapshot = readRegisterFdSnapshot(patchFile, fd);
+    if (!sameRegisterIdentity(original.stat, postWriteSnapshot.stat) || !postWriteSnapshot.bytes.equals(pendingBytes)) {
+      throw new RegisterConflictError('后验失败：身份/元信息或全文与本次预期不符，保留现场，不覆盖可能的外部更新。');
     }
+    // 保留可信后验基线；若接下来的重核读取失败，恢复还必须满足此基线的元信息和全文。
+    assertRegisterSnapshot(readRegisterFdSnapshot(patchFile, fd), postWriteSnapshot);
+  } catch (err) {
+    failure = registerError(err);
+    failedStage = stage;
+    if (fullWriteCompleted && fd !== undefined) {
+      recovery = '未自动恢复：已观察到变化/不稳定，保留现场和备份';
+      if (!(err instanceof RegisterConflictError)) {
+        // 只为完整写+truncate 成功后的读取错误开放一次条件恢复；检查失败绝不写回。
+        let restoreStarted = false;
+        try {
+          const current = readRegisterFdSnapshot(patchFile, fd);
+          if (!sameRegisterIdentity(original.stat, current.stat) || !current.bytes.equals(pendingBytes)) {
+            throw new RegisterConflictError('无法确认安全恢复：同一目标当前并非本次完整预期字节。');
+          }
+          if (postWriteSnapshot !== undefined) assertRegisterSnapshot(current, postWriteSnapshot);
+          // 实际恢复写前再次完整核对；仍不是原子比较写，未知 ABA/并发写仍可能发生。
+          assertRegisterSnapshot(readRegisterFdSnapshot(patchFile, fd), current);
+          restoreStarted = true;
+          writeRegisterBytes(fd, original.bytes);
+          ftruncateSync(fd, original.bytes.length);
+          const recovered = readRegisterFdSnapshot(patchFile, fd);
+          if (!sameRegisterIdentity(original.stat, recovered.stat) || !recovered.bytes.equals(original.bytes)) {
+            throw new RegisterConflictError('恢复后身份/全文核对失败');
+          }
+          restored = true;
+          recovery = '已条件恢复原始字节及长度并全文核对；原操作仍失败（exit 1），备份保留';
+        } catch (restoreErr) {
+          recovery = restoreStarted ? '一次条件恢复失败，不再重试；保留现场及备份，请人工核对' : '无法确认安全恢复，未写回原字节；保留现场及备份';
+          secondary.push(`恢复${restoreStarted ? '写入/截断/后验' : '检查'}失败：${registerError(restoreErr).message}`);
+        }
+      }
+    }
+  } finally {
+    if (fd !== undefined) {
+      const closingFd = fd;
+      fd = undefined; // close 抛错后也不补关、不重新打开目标，避免关闭未知复用 fd
+      try { closeSync(closingFd); } catch (err) {
+        closeFailed = true;
+        const closeError = registerError(err);
+        if (failure === undefined) {
+          failure = closeError;
+          failedStage = '目标关闭';
+          recovery = '未自动恢复：仅关闭失败不构成恢复授权；配置写入及全文后验已返回成功，但关闭状态无法确认';
+        } else secondary.push(`目标关闭失败：${closeError.message}`);
+      }
+    }
+  }
+  if (failure !== undefined) {
+    console.error(`register --write：${failedStage}失败：${failure.message}`);
+    console.error(`  现场：${writeStarted ? '目标可能已修改，禁止盲目覆盖' : '未发起目标写入'}；${restored && closeFailed ? '恢复写回及全文核对已完成，但关闭失败，仍需人工核对' : recovery}。`);
+    for (const detail of secondary) console.error(`  次错误：${detail}`);
+    if (backupFile !== undefined) console.error(`  备份${backupVerified ? '（已关闭回读核对，仍须人工核对当前现场）' : '（未获有效性确认，不可据此恢复）'}：${backupFile}`);
     return 1;
   }
 
   console.log('');
   console.log(`写入完成：${patchFile}`);
   console.log(`  备份：${backupFile}`);
-  console.log(`  验证：UTF-8 无 BOM ✓ 中文锚点完好 ✓ mcp-swarmops 条目在位 ✓（v${SWARMOPS_VERSION}）`);
+  console.log(`  验证：UTF-8 无 BOM ✓ 完整预期字节及身份后验 ✓ 目标关闭成功 ✓（v${SWARMOPS_VERSION}）`);
+  console.log('  范围：仅完成配置写入，不证明 DSH 已加载或技能已同步；没有 OS 锁/事务/可靠回滚保证。');
   if (pendingMode === 'replace') {
     console.log('  生效：宿主配置已更新并备份；已实测现有 MCP server 不会自动重拉，需重启 DSH 加载新版。');
   } else {
-    console.log('  生效：重启 DSH 后 patch 层重新加载，会话内工具前缀 mcp__swarmops__*。');
+    console.log('  生效：重启 DSH 后仍须另行核对 patch 加载，会话内工具前缀 mcp__swarmops__*。');
   }
   return 0;
 }
