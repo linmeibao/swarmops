@@ -18,6 +18,10 @@
 
 </details>
 
+![一个批次的一轮漫画流程图：授权→调度→执行→看守→分态→核验→归档→下一批](<docs/assets/flow-comic-round.png>)
+
+*一个批次的一轮全貌：看守只读，总调度核验，人做授权。 / One batch round end to end: the watcher reads, the chief verifies, the human authorizes.*
+
 <details><summary>mermaid 源码（github.com 上可渲染）/ mermaid source</summary>
 
 ```mermaid

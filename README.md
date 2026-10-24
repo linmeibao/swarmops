@@ -18,6 +18,10 @@ English | [简体中文](<README.zh-CN.md>)
 
 </details>
 
+![One batch round as a comic flowchart: authorize → dispatch → execute → watch → classify → verify → archive → next batch](<docs/assets/flow-comic-round.png>)
+
+*One batch round end to end. The watcher reads, the chief verifies, the human authorizes. / 一个批次的一轮全貌：看守只读，总调度核验，人做授权。*
+
 <details><summary>mermaid source（renders on github.com）/ mermaid 源码</summary>
 
 ```mermaid
