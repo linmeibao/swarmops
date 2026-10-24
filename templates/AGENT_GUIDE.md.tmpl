@@ -1,8 +1,8 @@
 <!--
 【填写说明】（本注释块供接入人阅读，init 拼接时保留，用户阅读版可删）
-1. 用途：本片段是新会话的「第一读」指引，由 `swarmops init`（阶段 3.5b 交付）拼接进项目
-   AGENTS.md（无则创建 `.agents/AGENTS.md` 并在项目说明中指路）；也可手工粘贴到项目
-   AGENTS.md 末尾。它回答一个问题：新会话进来，本项目流水线怎么跑、用什么工具、去哪读规程。
+1. 用途：本片段是新会话的「第一读」指引。默认 init 在根无 AGENTS.md 时生成本地
+   `.agents/AGENTS.md`，根已有则生成 `.agents/AGENT_GUIDE.md` 供手工合并；
+   仅 --guide-to-root 额外创建/追加根指引，同名节跳过。生成文件不证明 DSH 已加载指令。
 2. 占位符约定：双花括号 `{{…}}`，接入时逐个替换；常用占位符：
    {{PROJECT_NAME}}=项目名、{{PLAN_PATH}}=批次计划路径（默认 .agents/PLAN.md）、
    {{PLAYBOOK_PATH}}=方法论主文档路径（默认 .agents/PLAYBOOK.md）、
@@ -10,8 +10,8 @@
    {{FORBIDDEN_PATHS}}=执行窗禁改清单、{{CLI_NAME}}=CLI 命令名（默认 swarmops）。
 3. 拼接位置建议：放在项目 AGENTS.md 的「协作约定」之后、「禁止事项」之前，作为独立二级节；
    若项目 AGENTS.md 已有同名节，合并而非覆盖。
-4. 本片段是「指针」不是「规程」：细则全部指向 PLAYBOOK 与 PLAN，避免两处漂移；改动规程只改
-   PLAYBOOK，本片段只维护路径与一句话摘要。
+4. 本片段是「指针」不是「规程」：执行合同以已部署并加载的三 skill 为准，PLAN 管本批范围，
+   PLAYBOOK 只作原理参考。init 不部署技能、不注册 MCP，也不保证子目录指引被 DSH 自动加载。
 -->
 ## {{PROJECT_NAME}} 多会话流水线（SwarmOps）
 
@@ -21,22 +21,22 @@
 
 一个批次的生命周期（详见 [PLAYBOOK §2]({{PLAYBOOK_PATH}})）：
 
-1. **执行窗冷启动**：只读材料 → 逐份实算 SHA256 与开工材料对照 → 复述职责边界 → 末句"先什么都不要操作，等我发话"，停住待命（读档轮只读不写；调度者随后在同一会话补发开工令）；
+1. **执行窗冷启动**：只读材料 → 按提示词逐份核对要求的 SHA256 → 复述职责边界 → 读档回报末行「等待开工令」，停住待命。冷启动提示词末句由调度者逐字写为「读完交接材料和以上提示词后，先什么都不要操作，等我发话。」；两处末句不混用，读档轮只读不写；
 2. **调度者发开工令**（范围/边界/收口格式/证据要求四要素齐备）→ 执行窗两段式执行（前置必测不过即停）；
-3. **收口报告**：结尾单独一行语义标记 `<批次>-<阶段> 收口完成`，并按 [交接档模板]({{HANDOFF_PATH}}) 落盘交接档；
-4. **总调度一手复核**（重跑抽查，不采信自报）→ 存档。
+3. **候选交付报告**：按任务单声明实际改动、验证层与 not-run 项，并按 [交接档模板]({{HANDOFF_PATH}}) 落盘本轮交接档；读档待命和决策中间轮不强制生成交接；
+4. **总调度一手复核**：按获准验证范围核对，不采信自报；未获测试/构建授权不得绕门重跑 → 本机存档。
 
-判定协议速记：七态判定看 [PLAYBOOK §3]({{PLAYBOOK_PATH}})；新轮发送前先冻结尾游标、同轮接力不前移（§4）；收口双条件 = turn/end completed + 本轮新交接，旧交接不算（§5）。
+判定协议速记：新空窗 afterSeq=-1；续轮用上轮正式取得的 lastSeq，发令前冻结，同轮接力及答卡不前移。relay 锁定轮以 sessionTurnRange 回取 seqFrom=冻结值+1、seqTo=turn_end_seq，不用 latest 的 sessionLastReply 替代。completed 后先分读档待命 / 需决策 / 候选交付；只有候选交付进入文件与本轮新交接核对，读档或决策轮不伪造交接。目标状态与 STALLED/IDLE_STALL/READ_ERROR 分层，exit 0 可为 WAITING_INPUT 或 STALLED，非业务成功。
 
 ### 工具清单
 
-- **MCP 工具**（DSH 宿主注册后可用，默认暴露九个）：`sessionOpen`（一次开窗到可用：开窗+改名+设模型+设权限） / create / selectModel / rename / permission / prompt（返回含 sessionDir） / list（可带 cwd 等过滤） / lastReply（只取最后一轮） / turnRange（只取指定 seq 区间）；`sessionWatch` **默认不暴露**（持续看守走 CLI，需要时设 `SWARMOPS_MCP_EXTRA_TOOLS=sessionWatch`）；
-- **CLI**：`{{CLI_NAME}}`（init / status / watch）；
-- 看守参数域：普通形态 `--deadline` ∈(0,900] 秒（默认 280），`--idle-stall` 为 0（关闭）或 (0,870] 且须小于 deadline；持续看守走 `--relay`（默认单棒 300 秒 / 总墙钟 2400 秒），与 `--deadline` 互斥（[PLAYBOOK §6]({{PLAYBOOK_PATH}})）。
+- **MCP 工具**（DSH 宿主注册后可用，默认暴露十个）：`sessionOpen` / `sessionCreate` / `sessionSelectModel` / `sessionRename` / `sessionSetPermission` / `sessionPrompt`（返回含 sessionDir） / `sessionAnswerQuestion`（先由主窗口取得用户真实选择，成功看 answered，不代选或重复回投） / `sessionList`（按 cwd/sessionId 等过滤） / `sessionLastReply`（只取最新轮） / `sessionTurnRange`（指定 seq 区间）；`sessionWatch` 默认不暴露，不是流水线必经步骤；持续看守走独立 watcher 的 CLI `watch --relay`；
+- **CLI**：`{{CLI_NAME}}`（init / status / watch / register）；
+- 看守参数事实：`--stall` 默认 180，无未闭环 tool/call 才收敛 STALLED；`--idle-stall` 普通默认 240、relay 默认 0，两者不同。普通 `--deadline` ∈(0,900] 秒（默认 280）；idle-stall 为 0 关闭或 (0,870] 且短于本段；`--relay` 默认单棒 300 秒 / 总墙钟 2400 秒，与 deadline/once 互斥。参数事实不授权 watcher 改参（[PLAYBOOK §6]({{PLAYBOOK_PATH}})）。
 
 ### 规程指针（先加载现行入口）
 
-执行时先加载 `skills/` 三件套：`batch-dispatch-dsh`（总调度）、`session-log-watch-dsh`（看守）与 `session-handoff`（交接）。以下 PLAYBOOK 是原理参考，不替代技能可执行合同。
+先确认手工部署的 `skills/` 三件套同修订并核对 SHA-256，各角色加载对应技能：`batch-dispatch-dsh`（总调度）、`session-log-watch-dsh`（看守）与 `session-handoff`（交接）。执行窗不因读到调度技能就取得调度权。以下 PLAYBOOK 是原理参考，不替代技能可执行合同。
 
 | 读什么 | 路径 | 什么时候读 |
 | --- | --- | --- |
@@ -44,8 +44,13 @@
 | 批次计划（唯一批次权威） | [{{PLAN_PATH}}]({{PLAN_PATH}}) | 开工前查本批范围、门与验收判据 |
 | 交接档模板 | [{{HANDOFF_PATH}}]({{HANDOFF_PATH}}) | 每个收口轮落盘交接档时套用 |
 
+接入前须分别核对：技能手工部署及加载、DSH 已识别真实 cwd 工作区、MCP 注册预览和宿主加载。子目录指引不保证自动生效；根指引合并须保留用户内容。`.agents/` 默认本机留存、不入库，init 不自动修改接入项目 .gitignore。完全控制不是安全沙箱，上下文独立不等于文件/进程隔离；confirm 不证明人类授权。
+
 ### 窗位纪律
 
-- 执行窗只干本批：不改 {{FORBIDDEN_PATHS}}；越界、前置必测不过、发现口径缺口 → 停机报告等拍板，不自行越权；
+- 执行窗只干本批：不改 {{FORBIDDEN_PATHS}}；越界、前置条件失败、发现口径缺口 → 正文列原问题与选项后停轮，不弹卡、不自行越权，不开窗/派 watcher/建 goal；
+- 正常开窗用 sessionOpen 预演后确认，逐值核对 sessionId/cwd/permission/modelSelection.next，运行后核 lastUsed；缺值或冲突停报，不另开窗掩盖；
+- 候选交付独立核文件：任务单指定路径、本轮写入证据、内容一致；看守失败须标目标会话终态未知；
+- 注册先预览、人工核对；B 源码/测试候选已写，未独立审查/未运行验收/未部署生效；预览/skip/拒绝不要求 server 可用，真正需写必须校验 server；仅完整写入且 truncate 成功、普通后验读失败，续核同身份/元信息与完整 pending（有可信 post 还比 post）才准一次条件恢复，成功仍 exit 1；部分写/截断异常、冲突/不稳/消失/身份不明不恢复，不补关重开；不是锁/CAS/事务或 fsync/断电保证，TOCTOU/ABA/恶意换链局限仍在，不保证可靠回滚；审计与交接可能敏感，不公开原始材料；
 - 调度决策（收口判定/批次验收/任务书拟写）归主对话；业务口径拍板归人，机器不代拍；
 - 交接靠文档不靠聊天历史：换会话前先落盘交接档与决策记录（双件套，PLAYBOOK §8）。
