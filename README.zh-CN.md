@@ -124,7 +124,7 @@ RELAY_END
 | **10 个 MCP 工具** | `sessionOpen`、`sessionCreate`、`sessionSelectModel`、`sessionRename`、`sessionSetPermission`、`sessionPrompt`、`sessionAnswerQuestion`、`sessionList`、`sessionLastReply`、`sessionTurnRange`（另有默认隐藏的 `sessionWatch`） |
 | **4 条 CLI 命令** | `init`、`status`、`watch`、`register` |
 | **3 个 skill（源本）** | [batch-dispatch-dsh](<skills/batch-dispatch-dsh/SKILL.md>) · [session-log-watch-dsh](<skills/session-log-watch-dsh/SKILL.md>) · [session-handoff](<skills/session-handoff/SKILL.md>) |
-| **文档** | [PLAYBOOK](<docs/PLAYBOOK.md>) 原理 · [投递合同](<docs/SESSION-PROMPT-DELIVERY.md>) · [验证摘要](<docs/VALIDATION.md>) · [安全说明](<SECURITY.md>) · [架构](<docs/ARCHITECTURE.md>) · [快速开始](<docs/QUICKSTART.md>) · [术语表](<docs/GLOSSARY.md>) · [FAQ](<docs/FAQ.md>) |
+| **文档** | [PLAYBOOK](<docs/PLAYBOOK.md>) 原理 · [投递合同](<docs/SESSION-PROMPT-DELIVERY.md>) · [验证摘要](<docs/VALIDATION.md>) · [安全说明](<SECURITY.md>) · [架构](<docs/ARCHITECTURE.md>) · [快速开始](<docs/QUICKSTART.md>) · [演示录屏](<docs/DEMO-RECORDING.md>) · [术语表](<docs/GLOSSARY.md>) · [FAQ](<docs/FAQ.md>) |
 
 **运行状态：** 获准全量（含 `tsc`）为 **315 项 = 313 pass / 0 fail / 2 skip，exit 0**；两项 skip 是环境不支持 symlink 创建（EPERM），不是通过。本预览中未取得运行证据的能力一律记 **not-run**。注册安全候选已写入并经全量测试，但这不是全分支或真实宿主验收，也未部署：被准入的条件恢复成功后仍 exit 1，且绝不补关重开。更早的 283 项首跑（280 pass / 1 fail / 2 skip，exit 1）保留为历史证据；其超时根因从未查明，后续通过不宣称修复了它。证据基线是 Windows 桌面 DSH——冷安装、最低 Node 版本与其他平台**均未验证**。见[公共验证摘要](<docs/VALIDATION.md>)。
 
