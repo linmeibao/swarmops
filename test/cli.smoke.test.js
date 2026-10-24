@@ -16,6 +16,60 @@ import { CLI_JS, MockDshServer, withCleanup, writeSyntheticV4Log, makeScratch, s
 
 const FAKE_TEMPLATES_DIR = join(PKG_ROOT, 'test', 'fixtures', 'templates');
 
+/** PUBA2：只检查生成内容的合同语义；不把文案断言当作运行/宿主安全验收。 */
+function assertEntryContract(text, label) {
+  for (const skill of ['batch-dispatch-dsh', 'session-log-watch-dsh', 'session-handoff']) {
+    assert.ok(text.includes(skill), `${label} 应指向 ${skill}`);
+  }
+  for (const rule of [
+    /PLAYBOOK.*原理参考/,
+    /新空窗 afterSeq=-1/,
+    /上轮正式取得的 lastSeq/,
+    /同轮接力及答卡不前移/,
+    /sessionTurnRange.*seqFrom=冻结值\+1.*seqTo=turn_end_seq/,
+    /不用 latest 的 sessionLastReply 替代/,
+    /读档待命 \/ 需决策 \/ 候选交付/,
+    /读档或决策轮不伪造交接/,
+    /任务单指定路径、本轮写入证据、内容一致/,
+    /STALLED\/IDLE_STALL\/READ_ERROR 分层/,
+    /exit 0.*WAITING_INPUT.*STALLED.*非业务成功/,
+    /--stall`? 默认 180/,
+    /--idle-stall`? 普通默认 240、relay 默认 0/,
+    /不是流水线必经步骤|不是必经步骤/,
+    /sessionId\/cwd\/permission\/modelSelection.next/,
+    /lastUsed/,
+    /等待开工令/,
+    /读完交接材料和以上提示词后，先什么都不要操作，等我发话。/,
+    /完全控制不是安全沙箱/,
+    /\.agents\/.*不入库/,
+    /init 不自动修改接入项目 .gitignore/,
+    /不保证.*自动加载|不保证自动生效/,
+    /confirm.*不证明人类授权/,
+    /not-run/,
+    /B 源码\/测试候选已写/,
+    /未独立审查\/未运行验收\/未部署生效/,
+    /完整写入且 truncate 成功.*普通后验读失败.*同身份\/元信息.*完整 pending.*可信 post.*一次条件恢复.*成功仍 exit 1/,
+    /部分写\/截断异常、冲突\/不稳\/消失\/身份不明不恢复.*不补关重开/,
+  ]) assert.match(text, rule, `${label} 缺少合同语义：${rule}`);
+  assert.doesNotMatch(text, /建议整体入库|失败自动还原|npx 零安装试用|装包后即可跑流水线/);
+}
+
+test('CLI help：三 skill 权威、游标/分态/退出码与注册风险文案', async () => {
+  const run = await spawnCli(['--help']);
+  assert.equal(run.code, 0, run.stderr);
+  for (const token of ['batch-dispatch-dsh', 'session-log-watch-dsh', 'session-handoff',
+    '上轮正式 lastSeq', 'sessionTurnRange', 'turn_end_seq', 'sessionLastReply',
+    '读档待命 / 需决策 / 候选交付', '--stall <s>', '默认 180', '普通默认 240，relay 默认 0',
+    'STALLED / IDLE_STALL / READ_ERROR', 'WAITING_INPUT/STALLED',
+    '完全控制不是安全沙箱', '不证明人类授权', '不自动修改接入项目 .gitignore',
+    '先预览、人工核对', 'B 源码/测试候选已写', '未独立审查/未运行验收/未部署生效',
+    '唯一 wx 备份关闭回读', '一次条件恢复', '成功仍 exit 1',
+    '预览/skip/拒绝不要求 server 可用，真正需写必须校验 server', '不补关重开', 'not-run']) {
+    assert.ok(run.stdout.includes(token), `help 应包含 ${token}`);
+  }
+  assert.doesNotMatch(run.stdout, /失败自动还原|60 秒|npx 零安装试用|装包后即可跑流水线/);
+});
+
 test('CLI init：假模板填充 + 未知占位符保留 + 幂等 + 无模板回退内置', async () => {
   const scratch = makeScratch('cli-init');
   const env = { ...process.env, SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR };
@@ -55,6 +109,22 @@ test('CLI init：假模板填充 + 未知占位符保留 + 幂等 + 无模板回
   assert.ok(planB.includes('多会话流水线计划'), '内置模板应生成 PLAN.md');
   assert.equal(existsSync(join(projB, '.agents', 'AGENT_GUIDE.md')), false, '无模板时不应产生额外模板文件');
   assert.equal(existsSync(join(projB, '.agents', 'AGENTS.md')), false, '回退路径不产 AGENTS.md（内置模板无该件）');
+  assertEntryContract(planB, 'fallback PLAN');
+  assert.ok(planB.includes('<本批次验收判据'), 'fallback 必须保留待手填的业务验收占位');
+  const localReadme = readFileSync(join(projB, '.agents', 'README.md'), 'utf8');
+  assert.match(localReadme, /\.agents\/ 默认本机留存、不入库/);
+  assert.match(localReadme, /init 不自动修改接入项目 .gitignore/);
+  assert.doesNotMatch(localReadme, /建议整体入库/);
+  assert.equal(existsSync(join(projB, '.gitignore')), false, 'fallback 不得擅建接入项目 gitignore');
+  assert.equal(existsSync(join(projB, 'AGENTS.md')), false, '无真实 guide 时不伪造根指引');
+  const fallbackAgain = await spawnCli(['init', projB], { ...env, SWARMOPS_TEMPLATES_DIR: join(scratch, 'no-such-templates') });
+  assert.equal(fallbackAgain.code, 0, fallbackAgain.stderr);
+  assert.equal(readFileSync(join(projB, '.agents', 'PLAN.md'), 'utf8'), planB, 'fallback 重入不覆盖 PLAN');
+  const fallbackGuide = await spawnCli(['init', projB, '--guide-to-root'], { ...env, SWARMOPS_TEMPLATES_DIR: join(scratch, 'no-such-templates') });
+  assert.equal(fallbackGuide.code, 0, fallbackGuide.stderr);
+  assert.match(fallbackGuide.stdout, /无 AGENT_GUIDE，不生成指引/);
+  assert.equal(existsSync(join(projB, 'AGENTS.md')), false, 'fallback 即使请求根指引也不补造 guide');
+  assert.equal(readFileSync(join(projB, '.agents', 'PLAN.md'), 'utf8'), planB, 'fallback guide 请求不覆盖已有 PLAN');
 });
 
 test('CLI init 幂等重入：补缺不覆盖、guide-to-root 独立兑现', async () => {
@@ -385,7 +455,7 @@ test('CLI register：默认只输出片段零写入；--write --yes 写伪造宿
     '- id: connection',
     '  config:',
     '    trustedHosts:',
-    '      - 100.105.146.72',
+    '      - 203.0.113.10', // 合成样本：TEST-NET-3 文档保留地址（RFC 5737），非真实主机
     '',
   ].join('\n');
   writeFileSync(patchFile, original, 'utf8');
@@ -396,7 +466,17 @@ test('CLI register：默认只输出片段零写入；--write --yes 写伪造宿
   assert.equal(dry.code, 0);
   assert.ok(dry.stdout.includes('- id: mcp-swarmops'), '片段应输出条目');
   assert.ok(dry.stdout.includes('cordis.patch.yml'), '应给出宿主路径');
-  assert.ok(dry.stdout.includes('新机器五步'), '五步指引应输出');
+  assert.ok(dry.stdout.includes('源码接入指引'), '应输出源码接入，不承诺未发布安装');
+  for (const token of ['git clone', 'npm install', 'npm run build', 'npm link',
+    '尚未发布 npm/npx 分发', '手工部署并按角色加载', 'DSH 识别真实项目根 cwd 工作区',
+    '先预览、人工核对', 'B 源码/测试候选已写', '未独立审查/未运行验收/未部署生效',
+    '唯一 wx 备份关闭回读', '完整写入且 truncate 成功、普通后验读失败', '同身份/元信息与完整 pending',
+    '有可信 post 还比 post', '一次条件恢复', '成功仍 exit 1', '部分写/截断异常',
+    '预览/skip/拒绝不要求 server 可用，真正需写必须校验 server', '不补关重开', '不保证可靠回滚', '不保证自动加载',
+    'init 不自动修改接入项目 .gitignore', '不证明人类授权']) {
+    assert.ok(dry.stdout.includes(token), `register 预览应包含 ${token}`);
+  }
+  assert.doesNotMatch(dry.stdout, /npm i -g swarmops|npx swarmops 零安装试用|装包后即可跑流水线|失败自动还原/);
   assert.ok(dry.stdout.includes('node '), '启动形态应说明 node <dist>/mcp/server.js');
   assert.equal(readFileSync(patchFile, 'utf8'), original, '默认模式不得改写宿主文件');
 
@@ -450,6 +530,27 @@ test('CLI init（真实模板联测）：3.5a 交付模板填充 + PLAYBOOK 随�
   const plan = readFileSync(join(agents, 'PLAN.md'), 'utf8');
   assert.ok(plan.includes(playbook), 'PLAN 的 {{PLAYBOOK_PATH}} 应替换');
   assert.ok(plan.includes('{{B1_SCOPE}}'), 'PLAN 业务占位符应保留待手填');
+  assert.ok(plan.includes('{{REQUIREMENT_AUTHORITY}}'), '不为真实 PLAN 猜需求权威');
+  assert.ok(guide.includes('{{FORBIDDEN_PATHS}}'), '真实 guide 禁改白名单保留待手填');
+  assertEntryContract(guide, '真实 AGENT_GUIDE');
+  assertEntryContract(plan, '真实 PLAN');
+  for (const tool of ['sessionOpen', 'sessionCreate', 'sessionSelectModel', 'sessionRename',
+    'sessionSetPermission', 'sessionPrompt', 'sessionAnswerQuestion', 'sessionList', 'sessionLastReply', 'sessionTurnRange']) {
+    assert.ok(guide.includes(tool), `真实 guide 应列默认工具 ${tool}`);
+  }
+  assert.match(guide, /init \/ status \/ watch \/ register/);
+  assert.match(run.stdout, /子目录指引不保证自动加载/);
+  assert.doesNotMatch(run.stdout, /直接生效|第一小时体验路径|自动开窗\/待命\/开工\/看守/);
+  assert.equal(existsSync(join(proj, 'AGENTS.md')), false, '默认真实模板 init 不创建根指引');
+  assert.equal(existsSync(join(proj, '.gitignore')), false, '不擅建 gitignore');
+  const generatedBefore = ['PLAN.md', 'AGENTS.md', 'HANDOFF.md', 'PLAYBOOK.md', 'README.md']
+    .map((name) => [name, readFileSync(join(agents, name))]);
+  const again = await spawnCli(['init', proj], { ...process.env, SWARMOPS_TEMPLATES_DIR: join(PKG_ROOT, 'templates') });
+  assert.equal(again.code, 0, again.stderr);
+  for (const [name, bytes] of generatedBefore) {
+    assert.deepEqual(readFileSync(join(agents, name)), bytes, `真实模板重入不覆盖 ${name}`);
+    assert.equal(bytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), false, `${name} 无 BOM`);
+  }
   const handoff = readFileSync(join(agents, 'HANDOFF.md'), 'utf8');
   assert.ok(handoff.includes('{{BATCH_ID}}'), 'HANDOFF 批次占位符应保留（逐批手填）');
   assert.ok(handoff.includes(proj.split('\\').pop()) || handoff.includes('proj-real'), 'HANDOFF 项目名应填充');
@@ -458,11 +559,25 @@ test('CLI init（真实模板联测）：3.5a 交付模板填充 + PLAYBOOK 随�
   const proj2 = join(scratch, 'proj-with-agents');
   mkdirSync(proj2, { recursive: true });
   writeFileSync(join(proj2, 'AGENTS.md'), '# 项目根既有 AGENTS.md（用户资产，init 不得改动）\n', 'utf8');
+  const ignoreSentinel = '# user-owned ignore\nprivate-data/\n';
+  writeFileSync(join(proj2, '.gitignore'), ignoreSentinel, 'utf8');
   const run2 = await spawnCli(['init', proj2], { ...process.env, SWARMOPS_TEMPLATES_DIR: join(PKG_ROOT, 'templates') });
   assert.equal(run2.code, 0);
   assert.equal(existsSync(join(proj2, '.agents', 'AGENT_GUIDE.md')), true, '根有 AGENTS.md 时应落独立片段');
   assert.equal(existsSync(join(proj2, '.agents', 'AGENTS.md')), false, '根已有 AGENTS.md 时不得另建覆盖形态');
   assert.equal(readFileSync(join(proj2, 'AGENTS.md'), 'utf8'), '# 项目根既有 AGENTS.md（用户资产，init 不得改动）\n', '用户根 AGENTS.md 不得被改动');
+  assert.equal(readFileSync(join(proj2, '.gitignore'), 'utf8'), ignoreSentinel, '真实模板 init 不修改用户 gitignore');
+  assertEntryContract(readFileSync(join(proj2, '.agents', 'AGENT_GUIDE.md'), 'utf8'), '真实独立 guide 片段');
+  const rootRun = await spawnCli(['init', proj2, '--guide-to-root'], { ...process.env, SWARMOPS_TEMPLATES_DIR: join(PKG_ROOT, 'templates') });
+  assert.equal(rootRun.code, 0, rootRun.stderr);
+  const rootText = readFileSync(join(proj2, 'AGENTS.md'), 'utf8');
+  assert.ok(rootText.startsWith('# 项目根既有 AGENTS.md（用户资产，init 不得改动）\n'), '真实根指引合并保留用户内容');
+  assertEntryContract(rootText, '真实根指引');
+  assert.equal((rootText.match(/## SwarmOps Agent Guide/g) ?? []).length, 1);
+  const rootAgain = await spawnCli(['init', proj2, '--guide-to-root'], { ...process.env, SWARMOPS_TEMPLATES_DIR: join(PKG_ROOT, 'templates') });
+  assert.equal(rootAgain.code, 0, rootAgain.stderr);
+  assert.equal(readFileSync(join(proj2, 'AGENTS.md'), 'utf8'), rootText, '真实模板根指引同名节幂等');
+  assert.equal(readFileSync(join(proj2, '.gitignore'), 'utf8'), ignoreSentinel, '根指引选项也不改 gitignore');
 });
 
 test('CLI register --write：非交互且未确认时拒绝（退出 2，不写宿主）', async () => {
@@ -473,13 +588,45 @@ test('CLI register --write：非交互且未确认时拒绝（退出 2，不写�
   mkdirSync(profilesDir, { recursive: true });
   const patchFile = join(profilesDir, 'cordis.patch.yml');
   writeFileSync(patchFile, '# 伪造宿主（空 patch 层）\n', 'utf8');
-  const env = { ...process.env, APPDATA: appData };
+  // PUBF R01：helper 会删除 undefined 键，noTTY 不得继承父环境的模拟 TTY 输入。
+  const env = { ...process.env, APPDATA: appData, SWARMOPS_TTY_INPUT: undefined };
 
   const refused = await spawnCli(['register', '--write'], env, { timeoutMs: 15_000 });
   assert.equal(refused.code, 2, '非交互未确认必须拒绝');
   assert.ok(refused.stderr.includes('--yes'), '应提示确认路径');
+  assert.doesNotMatch(refused.stdout, /写入 SwarmOps 条目？\(y\/n\)/, 'noTTY 不得进入模拟问答');
   assert.equal(readFileSync(patchFile, 'utf8'), '# 伪造宿主（空 patch 层）\n', '未确认不得写入');
+  assert.equal(readdirSync(profilesDir).filter((name) => name.includes('swarmops-register')).length, 0, '拒绝前不得创建备份');
 });
+
+// PUBF R01 回归候选：只污染隔离父进程，不赋值/删除主测试进程的 process.env。
+for (const inheritedTTY of ['y', 'yes', 'n', 'q']) {
+  test(`PUBF R01: 污染父环境 ${inheritedTTY}，noTTY 子进程仍拒绝且零写`, async () => {
+    const { env, patchFile, original } = await makeRegisterHost(`cli-register-noTTY-parent-${inheritedTTY}`);
+    const parentSource = [
+      "import assert from 'node:assert/strict';",
+      `import { spawnCli } from ${JSON.stringify(pathToFileURL(join(PKG_ROOT, 'test', 'helpers.mjs')).href)};`,
+      `assert.equal(process.env.SWARMOPS_TTY_INPUT, ${JSON.stringify(inheritedTTY)}, '隔离父进程必须确有污染');`,
+      "const child = await spawnCli(['register', '--write'], { SWARMOPS_TTY_INPUT: undefined }, { timeoutMs: 15_000 });",
+      `assert.equal(process.env.SWARMOPS_TTY_INPUT, ${JSON.stringify(inheritedTTY)}, '子进程覆盖不得修改父进程环境');`,
+      "console.log('PUBF_R01_RESULT ' + JSON.stringify({ inheritedTTY: process.env.SWARMOPS_TTY_INPUT, child }));",
+    ].join('\n');
+    const parent = await spawnNode('--input-type=module', ['--eval', parentSource],
+      { ...env, SWARMOPS_TTY_INPUT: inheritedTTY }, { timeoutMs: 20_000 });
+    assert.equal(parent.timedOut, false, '隔离父进程不得超时');
+    assert.equal(parent.code, 0, parent.stderr);
+    const resultLine = parent.stdout.split('\n').find((line) => line.startsWith('PUBF_R01_RESULT '));
+    assert.ok(resultLine, '必须取得隔离父进程真实返回，不能填预期结果');
+    const result = JSON.parse(resultLine.slice('PUBF_R01_RESULT '.length));
+    assert.equal(result.inheritedTTY, inheritedTTY);
+    assert.equal(result.child.timedOut, false, 'noTTY 子进程不得超时');
+    assert.equal(result.child.code, 2, result.child.stderr);
+    assert.ok(result.child.stderr.includes('--yes'), '必须命中 noTTY 诊断而非 n/q 拒绝');
+    assert.doesNotMatch(result.child.stdout, /写入 SwarmOps 条目？\(y\/n\)/);
+    assert.deepEqual(readFileSync(patchFile), Buffer.from(original, 'utf8'), '污染父环境下原始字节必须不变');
+    assert.equal(readdirSync(dirname(patchFile)).filter((name) => name.includes('swarmops-register')).length, 0, '不得产生备份');
+  });
+}
 
 test('CLI init --guide-to-root：三态幂等（无根创建/有追加/同名节跳过）+ 默认行为不变 + 无 BOM', async () => {
   const scratch = makeScratch('cli-init-guide-root');
