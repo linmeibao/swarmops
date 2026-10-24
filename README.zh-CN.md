@@ -10,6 +10,14 @@
 
 *六格看懂一个批次：授权→开窗→执行→看守→核验→验收。 / The batch round in six panels: authorize → open window → execute → watch → verify → accept.*
 
+<details><summary>▶ 观看动态演示（30 秒）/ Watch it run (30s demo)</summary>
+
+![批次闭环演示](<docs/assets/demo-batch-loop.gif>)
+
+*一次批次调度的动态模拟：开窗→冻结游标→投递→看守→回取→归档。 / Live simulation of one batch round: open window → freeze cursor → deliver → watch → retrieve → archive.*
+
+</details>
+
 <details><summary>mermaid 源码（github.com 上可渲染）/ mermaid source</summary>
 
 ```mermaid
@@ -35,7 +43,7 @@ flowchart LR
 
 Agent 集群的失败方式是可以预期的：执行窗跑偏、"completed" 被当成验收通过、证据只存在于聊天记录里。SwarmOps 把这些失败模式变成**显式可查的门**：
 
-- **授权门** —— 写入前先预演；`confirm`/`--yes` 只是调用方参数，永远不等于人类批准。
+- **授权门** —— 写入前先预演；`confirm`/`--yes` 只是调用方参数，永远不等于人类批准。决策卡片可程序化应答，流水线不停：![卡片应答演示](<docs/assets/demo-card-answer.gif>)
 - **冻结游标** —— 每次投递锚定轮次游标，日志回取可复现。
 - **独立看守** —— 单独的只读代理报告终态，不给产物打分。
 - **停机规则** —— 非终态、读取失败、未知投递一律停线，不做掩盖。
@@ -96,6 +104,14 @@ RELAY_BEGIN
 RESULT: waited=...s TURN_END kind=completed at=... seq=N
 RELAY_END
 ```
+
+<details><summary>▶ 观看动图演示 / See it move (CLI demo)</summary>
+
+![CLI 看守演示](<docs/assets/demo-cli-watch.gif>)
+
+*真实 `swarmops watch --once` 的输出节奏，数据为模拟。 / Real `swarmops watch --once` output rhythm, simulated data.*
+
+</details>
 
 ## 当前执行入口
 

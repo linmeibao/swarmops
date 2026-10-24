@@ -10,6 +10,14 @@ English | [简体中文](<README.zh-CN.md>)
 
 *The batch round in six panels: authorize → open window → execute → watch → verify → accept. / 六格看懂一个批次：授权→开窗→执行→看守→核验→验收。*
 
+<details><summary>▶ Watch it run (30s demo) / 观看动态演示（30 秒）</summary>
+
+![Batch loop demo](<docs/assets/demo-batch-loop.gif>)
+
+*Live simulation of one batch round: open window → freeze cursor → deliver → watch → retrieve → archive. / 一次批次调度的动态模拟：开窗→冻结游标→投递→看守→回取→归档。*
+
+</details>
+
 <details><summary>mermaid source（renders on github.com）/ mermaid 源码</summary>
 
 ```mermaid
@@ -35,7 +43,7 @@ flowchart LR
 
 Agent swarms fail in predictable ways: a window drifts off-scope, a "completed" turn is treated as acceptance, evidence lives only in a chat log. SwarmOps is the **governance layer** that makes those failure modes explicit and checkable:
 
-- **Authorization gates** — previews before writes; `confirm`/`--yes` flags are caller controls, never proof a human approved.
+- **Authorization gates** — previews before writes; `confirm`/`--yes` flags are caller controls, never proof a human approved. A decision card can be answered programmatically without stopping the pipeline: ![Card answer demo](<docs/assets/demo-card-answer.gif>)
 - **Frozen cursors** — every delivery is anchored to a round cursor so log retrieval is reproducible.
 - **Independent watchers** — a separate read-only agent reports terminal state; it does not grade deliverables.
 - **Stop-the-line rules** — nonterminal states, read failures and unknown deliveries halt the pipeline instead of being papered over.
@@ -96,6 +104,14 @@ RELAY_BEGIN
 RESULT: waited=...s TURN_END kind=completed at=... seq=N
 RELAY_END
 ```
+
+<details><summary>▶ See it move (CLI demo) / 观看动图演示</summary>
+
+![CLI watch demo](<docs/assets/demo-cli-watch.gif>)
+
+*Real `swarmops watch --once` output rhythm, simulated data. / 真实 `swarmops watch --once` 的输出节奏，数据为模拟。*
+
+</details>
 
 ## Current execution entry
 
