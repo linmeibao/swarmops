@@ -10,13 +10,9 @@
 
 *六格看懂一个批次：授权→开窗→执行→看守→核验→验收。 / The batch round in six panels: authorize → open window → execute → watch → verify → accept.*
 
-<details><summary>▶ 观看动态演示（真机界面，28 秒）/ Watch it run (real DSH UI, 28s)</summary>
+![真机 DSH 界面：总调度会话开执行窗、冻结游标、投递任务单、派看守，并在不停流水线的前提下应答决策卡](<docs/assets/demo-real-s2.gif>)
 
-![真机 DSH 界面：总调度会话开执行窗、冻结游标、投递任务单、派看守](<docs/assets/demo-real-s2.gif>)
-
-*真机录屏，非仿制：总调度会话解析工作区 → 开执行窗 → 冻结 `afterSeq=-1` → 投递任务单 → 派独立看守。侧边栏其他项目组已打码，画面 8 倍速播放。 / Recorded from the live DSH interface, not a mockup: a dispatcher session resolves the workspace, opens a worker window, freezes `afterSeq=-1`, delivers the task order, and hands off to an independent watcher. Other project groups in the sidebar are blurred. Playback is sped up 8×.*
-
-</details>
+*真机录屏，非仿制。三个真实会话同屏可见：**总调度**（主区域——解析工作区、开执行窗、冻结 `afterSeq=-1`、投递任务单、派看守）、**看守**（子代理下拉——只读执行日志并报 `RELAY_WAITING_INPUT`）、**worker**（子会话——挂在决策卡上，应答后才落盘）。侧边栏其他项目组已打码，画面 6 倍速播放。 / Recorded from the live DSH interface, not a mockup. Three real sessions are visible at once: the dispatcher (main pane), the watcher (the subagent dropdown — reads the execution log and reports `RELAY_WAITING_INPUT`), and the worker (the child session — parks on a decision card, then writes the chosen file once answered). Other project groups in the sidebar are blurred. Playback is sped up 6×.*
 
 ![一个批次的一轮漫画流程图：授权→调度→执行→看守→分态→核验→归档→下一批](<docs/assets/flow-comic-round.png>)
 
