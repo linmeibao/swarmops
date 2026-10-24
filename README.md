@@ -10,11 +10,11 @@ English | [简体中文](<README.zh-CN.md>)
 
 *The batch round in six panels: authorize → open window → execute → watch → verify → accept. / 六格看懂一个批次：授权→开窗→执行→看守→核验→验收。*
 
-<details><summary>▶ Watch it run (30s demo) / 观看动态演示（30 秒）</summary>
+<details><summary>▶ Watch it run (real DSH UI, 28s) / 观看动态演示（真机界面，28 秒）</summary>
 
-![Batch loop demo](<docs/assets/demo-batch-loop.gif>)
+![Real DSH UI: a dispatcher session opens a worker window, freezes the cursor, delivers the task order, and dispatches a watcher](<docs/assets/demo-real-s2.gif>)
 
-*Live simulation of one batch round: open window → freeze cursor → deliver → watch → retrieve → archive. / 一次批次调度的动态模拟：开窗→冻结游标→投递→看守→回取→归档。*
+*Recorded from the live DSH interface, not a mockup: a dispatcher session resolves the workspace, opens a worker window, freezes `afterSeq=-1`, delivers the task order, and hands off to an independent watcher. Other project groups in the sidebar are blurred. Playback is sped up 8×. / 真机录屏，非仿制：总调度会话解析工作区 → 开执行窗 → 冻结 `afterSeq=-1` → 投递任务单 → 派独立看守。侧边栏其他项目组已打码，画面 8 倍速播放。*
 
 </details>
 
