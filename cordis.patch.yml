@@ -1,0 +1,38 @@
+# SwarmOps DSH bundle patch.
+#
+# Installing this bundle registers the SwarmOps MCP server with the host. The
+# host's `@deepseek-ai/dsh-mcp-client` connects to it over stdio and bridges its
+# tools into the native tool surface, exactly as a hand-written profile patch
+# entry would.
+#
+# Two things here are load-bearing and easy to get wrong:
+#
+#   1. `args` must resolve to THIS package's own dist/, wherever the bundle is
+#      installed. `baseUrl` in a bundle patch is the *profile* directory, not
+#      this package, so it is used only as an anchor for module resolution:
+#      createRequire(baseUrl).resolve('swarmops/package.json') finds the
+#      installed package, and the path is built from there.
+#
+#   2. `env.DSH_HOME` must be passed explicitly. The host's subprocess runtime
+#      scrubs every DSH_* variable (and anything matching KEY|PASSWORD|SECRET|
+#      TOKEN) from the inherited environment, so a child process would otherwise
+#      start without DSH_HOME and fail to locate the session store.
+#
+# `!!js` expressions are evaluated against the patch row's context, which
+# provides `baseUrl` plus the Node globals. There is no `require`, `__dirname`
+# or `import.meta` there, hence the process.getBuiltinModule calls.
+
+- insert:
+    - id: mcp-swarmops
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        transport: stdio
+        serverName: swarmops
+        command: node
+        args:
+          - !!js process.getBuiltinModule('node:path').join(
+              process.getBuiltinModule('node:path').dirname(
+                process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('swarmops/package.json')
+              ), 'dist', 'mcp', 'server.js')
+        env:
+          DSH_HOME: !!js process.env.DSH_HOME

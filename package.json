@@ -13,7 +13,10 @@
   "files": [
     "dist/",
     "docs/",
+    "lib/",
+    "skills/",
     "templates/",
+    "cordis.patch.yml",
     "README.md",
     "README.zh-CN.md",
     "LICENSE"
@@ -22,7 +25,17 @@
   "bin": {
     "swarmops": "./dist/cli.js"
   },
-  "main": "./dist/index.js",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./dist/index.js",
+    "./dsh": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "engines": {
     "node": ">=20.19.0"
   },
