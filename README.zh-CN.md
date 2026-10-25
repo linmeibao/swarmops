@@ -60,7 +60,7 @@ to the result. Do not overwrite anything; state permissions and write targets fi
 
 **这套合同已经写定并有单元测试；闭环在作者本机跑通过唯一一次（2026-10-25，见下方录屏）。** 一次单机运行不等于"已验证可用"，也不等于跨机可用；本 README 不会把单次运行写成稳定性承诺。
 
-`/swarmops check` 与 `/swarmops guide` 就是为这条首次体验流程实现的，有定向测试覆盖，但该命令**尚未在真实宿主里被点到**，且当前检出的 `dist/` 里没有编译产物 —— 所以从当前源码树跑起来时，命令会以降级形态注册并返回一段说明。上面那条自然语言路径才是写定的入口；斜杠命令请当候选看待。
+`/swarmops check` 与 `/swarmops guide` 就是为这条首次体验流程实现的，有定向测试覆盖，且 `dist/host/commands.js` 在当前检出里**确实已构建**。缺的是真机演练：该命令**尚未在真实宿主里被点到**，所以请当候选看待。上面那条自然语言路径才是写定的入口。
 
 ## 还没装？两条路，顺序很重要
 
@@ -176,7 +176,7 @@ flowchart LR
 
 **文档** —— [快速开始](<docs/QUICKSTART.md>) · [FAQ](<docs/FAQ.md>) · [架构](<docs/ARCHITECTURE.md>) · [PLAYBOOK](<docs/PLAYBOOK.md>) · [投递合同](<docs/SESSION-PROMPT-DELIVERY.md>) · [术语表](<docs/GLOSSARY.md>) · [验证摘要](<docs/VALIDATION.md>) · [安全说明](<SECURITY.md>)。
 
-`sessionWatch` 默认隐藏，只有 `SWARMOPS_MCP_EXTRA_TOOLS=sessionWatch` 才放出；看守角色走 CLI，不走那个工具。上面那些编译产物的数量才是从当前源码树跑起来时**实际会执行**的东西，`dist/` 比 `src/` 旧 —— 这个落差是待办，不是细节。
+`sessionWatch` 默认隐藏，只有 `SWARMOPS_MCP_EXTRA_TOOLS=sessionWatch` 才放出；看守角色走 CLI，不走那个工具。上面那些编译产物的数量才是从当前源码树跑起来时**实际会执行**的东西 —— `dist/` 已于 2026-10-25 重新构建，与 `src/` 同步。
 
 ## 明确不做
 

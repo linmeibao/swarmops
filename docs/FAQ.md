@@ -94,7 +94,9 @@ Removing the plugin removes the bundled skills and the MCP registration. It does
 
 ### 文档里提到的命令我跑不了，为什么？
 
-因为本检出的编译产物比源码旧。`doctor`、`launcher`、`firstrun` 在 `src/cli.ts` 里有、`dist/cli.js` 里没有；`sessionFirstRunCheck`、`sessionDemoVerify` 在 `src/mcp/server.ts` 里有、`dist/mcp/server.js` 里没有；`/swarmops` 需要 `dist/host/commands.js`，根本没构建。所以从当前源码树跑，行为等于上一版加一条降级命令。重新构建是另一次授权动作。
+先跑 `swarmops doctor` 看它报什么。**当前检出的 `dist/` 与 `src/` 是同步的**（2026-10-25 构建）：`doctor`、`launcher`、`firstrun` 都已编译进 `dist/cli.js`，`sessionFirstRunCheck` 与 `sessionDemoVerify` 都在 `dist/mcp/server.js` 里，`dist/host/commands.js` 也存在，`/swarmops` 有实现。
+
+如果你拿到的是**更早的检出**，那可能是旧 `dist/` —— 那种情况下这些命令确实不存在，需要从源码重新构建（属单独授权动作）。判断办法：`swarmops --help` 是否列出这 7 条命令。
 
 ### 要花多少钱？
 

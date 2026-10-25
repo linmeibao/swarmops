@@ -1,8 +1,8 @@
 # SwarmOps quick start / 快速开始
 
-> Commands match the CLI of v0.2.0 (candidate) **as authored in `src/`**. Two of them — `doctor`, `launcher`, `firstrun` — are not in the last compiled `dist/`, so a run from the current tree only has `init`, `status`, `watch`, `register`. / 命令与 `src/` 中的 v0.2.0（候选）**源码**一致；`doctor`、`launcher`、`firstrun` 尚未进入最后一次编译的 `dist/`，从当前源码树跑只有 `init`、`status`、`watch`、`register`。
+> Commands match the CLI of v0.2.0 (candidate). **All 7 are present in the compiled `dist/`** as of the 2026-10-25 build: `init`, `status`, `watch`, `register`, `doctor`, `launcher`, `firstrun`. Run `swarmops --help` to see them. / 命令与 v0.2.0（候选）CLI 一致。**2026-10-25 构建后，7 条全部在编译产物 `dist/` 里**：`init`、`status`、`watch`、`register`、`doctor`、`launcher`、`firstrun`。跑 `swarmops --help` 可看到。
 >
-> **Nothing below has been validated on a second machine, and the end-to-end demo loop has never been executed.** / **以下内容均未在第二台机器验证，端到端演示闭环也从未执行过。**
+> **Nothing below has been validated on a second machine. The end-to-end loop has run exactly once, on the author's machine (2026-10-25).** / **以下内容均未在第二台机器验证。端到端闭环只在作者本机跑通过一次（2026-10-25）。**
 
 ---
 

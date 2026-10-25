@@ -60,7 +60,7 @@ Where it lands:
 
 **This contract is specified and unit-tested, but the loop has not been executed yet.** Until OB5/OB6 close it, do not read the above as "verified working", and this README will not claim it.
 
-`/swarmops check` and `/swarmops guide` are implemented for exactly this first-run flow and are covered by targeted tests, but the command has **not** been exercised in a real host yet, and the compiled artifact is not in this checkout's `dist/` — so on a build from the current tree the command registers in degraded form and returns an explanation instead. The natural-language path above is the specified one; treat the slash command as a candidate.
+`/swarmops check` and `/swarmops guide` are implemented for exactly this first-run flow and are covered by targeted tests, and `dist/host/commands.js` **is** built in this checkout. What is still missing is real-host exercise: the command has **not** been clicked in a live host, so treat it as a candidate. The natural-language path above is the specified one.
 
 ## Not installed yet
 
@@ -162,7 +162,7 @@ Three layers, which are often confused:
 
 - **Local control.** SwarmOps drives DSH sessions through the host's local interfaces and reads local session logs. New worker windows currently run with DSH full control (`danger-full-access`). **Full control is not a sandbox** — separate conversations are not filesystem, process, account or permission isolation. Use trusted tasks in a workspace you can afford to have modified.
 - **Model service.** Every worker and watcher turn is a real model call on **your** route, billed to **your** account. SwarmOps never provides or proxies a model, and it will not invent a cost figure.
-- **Install / download.** Installing a plugin or a package downloads code and, for the native dependency, possibly a prebuilt binary. That needs network access. The local control channel being local does not make the whole experience offline.
+- **Install / download.** Installing a plugin or a package downloads code and, for the native dependency, possibly a prebuilt binary. That needs network access. The local control channel being local does not make the whole experience offline. **Platform note (checked 2026-10-25):** prebuilt `@mongodb-js/zstd` binaries exist for `win32-x64`, `darwin-x64`, `darwin-arm64`, `linux-x64` and `linux-arm64`; there is **no `win32-arm64` prebuild**, so Windows-on-ARM falls back to a local `node-gyp` build and needs a C++ toolchain.
 
 `confirm`, `dry_run` and `--yes` are caller-supplied flags, not proof that a human approved anything. Details and the reporting boundary: [SECURITY](<SECURITY.md>).
 
@@ -176,7 +176,7 @@ Three layers, which are often confused:
 
 **Docs** — [QUICKSTART](<docs/QUICKSTART.md>) · [FAQ](<docs/FAQ.md>) · [ARCHITECTURE](<docs/ARCHITECTURE.md>) · [PLAYBOOK](<docs/PLAYBOOK.md>) · [delivery contract](<docs/SESSION-PROMPT-DELIVERY.md>) · [glossary](<docs/GLOSSARY.md>) · [validation](<docs/VALIDATION.md>) · [security](<SECURITY.md>).
 
-`sessionWatch` is hidden unless `SWARMOPS_MCP_EXTRA_TOOLS=sessionWatch`; the watcher role uses the CLI, not that tool. The compiled counts above are what a run from this tree would actually execute, and `dist/` is older than `src/` — that gap is an open item, not a detail.
+`sessionWatch` is hidden unless `SWARMOPS_MCP_EXTRA_TOOLS=sessionWatch`; the watcher role uses the CLI, not that tool. The compiled counts above are what a run from this tree would actually execute — `dist/` was rebuilt on 2026-10-25 and is current with `src/`.
 
 ## Non-goals
 
