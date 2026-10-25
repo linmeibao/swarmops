@@ -2,143 +2,183 @@
 
 English | [简体中文](<README.zh-CN.md>)
 
-![SwarmOps banner: a watchful guardian eye over glowing agent session panels](<docs/assets/banner-hero-v3.png>)
+**Batch dispatch for DSH (DeepSeek Harness) agent sessions.** A dispatcher window opens one worker session, hands it a task order anchored to a frozen round cursor, a **separate read-only watcher** reports that turn's terminal state, and the dispatcher reads the result back from disk before anything counts as delivered. The watcher reports; it never grades.
 
-**Governance for multi-session agent pipelines on DSH (DeepSeek Harness):** a dispatcher that opens worker sessions, independent watchers that read — never judge — execution logs, and handoffs that keep the evidence of every batch traceable.
+![Comic banner: an owl with binoculars watches three worker robots at a desk while a human hands a scroll to a foreman robot wearing an orange hard hat](<docs/assets/banner-hero-v3.opt.jpg>)
 
-![Six-panel batch round: authorize → open window → execute → watch → verify → accept](<docs/assets/batch-round-strip.png>)
+**Status: source development preview, v0.2.0 candidate. Not on npm, not listed in any plugin market, no release tag.**
 
-*The batch round in six panels: authorize → open window → execute → watch → verify → accept. / 六格看懂一个批次：授权→开窗→执行→看守→核验→验收。*
+What is actually verified, on this machine only:
 
-![Real DSH UI: a dispatcher session opens a worker window, freezes the cursor, delivers the task order, dispatches a watcher, and answers a decision card without stopping the pipeline](<docs/assets/demo-real-s2.gif>)
+- **Windows desktop DSH, recorded 2026-10-24** — `tsc` plus the full suite: **315 tests = 313 pass / 0 fail / 2 symlink-EPERM skips, exit 0**. The two skips are symlink-creation cases blocked by the environment, not passes.
+- **2026-10-25 host log** — the bundle's host half loads in the host and reaches its skill-provider registration. That log line came from the **old** code path and only proves the call ran: not that the three files were readable, and not which copy an agent picks. The replacement line (`readable N/3` with a per-file locator) has **not** been observed in a real host log.
+- **Targeted tests only** — the first-run flow, the evidence ladder and the recovery cards.
 
-*Recorded from the live DSH interface, not a mockup. Three real sessions are visible at once: the **dispatcher** (main pane — resolves the workspace, opens a worker window, freezes `afterSeq=-1`, delivers the task order, dispatches a watcher), the **watcher** (the subagent dropdown — reads the execution log and reports `RELAY_WAITING_INPUT`), and the **worker** (the child session — parks on a decision card, then writes the chosen file once answered). Other project groups in the sidebar are blurred. Playback is sped up 6×. / 真机录屏，非仿制。三个真实会话同屏可见：**总调度**（主区域——解析工作区、开执行窗、冻结 `afterSeq=-1`、投递任务单、派看守）、**看守**（子代理下拉——只读执行日志并报 `RELAY_WAITING_INPUT`）、**worker**（子会话——挂在决策卡上，应答后才落盘）。侧边栏其他项目组已打码，画面 6 倍速播放。*
+What is **not** verified, and must not be read into the above:
 
-![One batch round as a comic flowchart: authorize → dispatch → execute → watch → classify → verify → archive → next batch](<docs/assets/flow-comic-round.png>)
+- **The end-to-end demo loop itself — worker + watcher + main-window read-back — has never been run.**
+- Cold install on a clean machine; the declared Node.js minimum; any other OS or DSH version.
+- npm/registry install, a market listing, or approval by a market reviewer.
 
-*One batch round end to end. The watcher reads, the chief verifies, the human authorizes. / 一个批次的一轮全貌：看守只读，总调度核验，人做授权。*
+Nothing here is a cross-platform or stable-release promise. See [Validation](<docs/VALIDATION.md>) for the retained failure history.
 
-<details><summary>mermaid source（renders on github.com）/ mermaid 源码</summary>
+## Already installed? Start here
 
-```mermaid
-flowchart LR
-  H[Human maintainer<br>authorizes scope] --> D
-  D[Dispatcher<br>one batch = one window] -->|sessionOpen preview→confirm| W[Worker session]
-  W -->|task + evidence| T[Turn ends<br>completed / aborted / error]
-  S[Independent watcher<br>watch --relay, read-only] --> T
-  T --> R[Targeted retrieval<br>sessionTurnRange frozen+1 → turn_end_seq]
-  R --> C{Classify}
-  C -->|read-and-hold| W2[Wait for orders]
-  C -->|needs decision| H2[Human decides]
-  C -->|candidate delivery| V[Handoff + file checks<br>independent review]
-  V --> A[Local archive<br>not committed]
-  A --> N[Next batch]
-```
-
-</details>
-
-**0.1.5 · GitHub source development preview only.** The second authorized `npm test` (including tsc) recorded **315 tests = 313 pass / 0 fail / 2 symlink EPERM skips, exit 0**; the saved evidence was independently checked. The two skips are symlink-creation cases blocked by the environment (EPERM), not passes. Capabilities without runtime evidence in this preview are **not-run**. This is not all-branch or real-host acceptance, and no deployment has been performed. The evidence base is Windows desktop DSH; other OS/DSH versions, cold installation and the declared minimum Node.js version are not verified support promises. No npm/npx distribution is available. Publication and deployment require separate authorization. See [Validation](<docs/VALIDATION.md>).
-
-## Why it exists
-
-Agent swarms fail in predictable ways: a window drifts off-scope, a "completed" turn is treated as acceptance, evidence lives only in a chat log. SwarmOps is the **governance layer** that makes those failure modes explicit and checkable:
-
-- **Authorization gates** — previews before writes; `confirm`/`--yes` flags are caller controls, never proof a human approved. A decision card can be answered programmatically without stopping the pipeline: ![Card answer demo](<docs/assets/demo-card-answer.gif>)
-- **Frozen cursors** — every delivery is anchored to a round cursor so log retrieval is reproducible.
-- **Independent watchers** — a separate read-only agent reports terminal state; it does not grade deliverables.
-- **Stop-the-line rules** — nonterminal states, read failures and unknown deliveries halt the pipeline instead of being papered over.
-- **Candidate delivery checks** — report + handoff + independent file verification before a batch counts as closed.
-
-It is not a workflow DSL or a worker runtime. Every worker is a plain DSH session; the product is the discipline around them.
-
-## The cast / 角色阵容
-
-![SwarmOps cast: the maintainer, the dispatcher foreman robot (core), worker robots, and the owl watcher](<docs/assets/roles-lineup.png>)
-
-*The maintainer authorizes, the dispatcher foreman runs the batch, workers execute in their sessions, and the owl watcher only looks — wings never touch keyboards. / 维护者授权，工头跑批次，worker 在各自会话里干活，阿鸮看守只看不动手——翅膀绝不碰键盘。*
-
-## Quick start / 快速开始
-
-![Six-step quick-start path: build → register → status → deploy skills → init → first watch](<docs/assets/quickstart-step-strip.png>)
-
-*The foreman leads the six-step setup path; the owl takes the final watch. / 工头带 you 走完六步接入，最后一棒交给阿鸮看守。*
-
-Build the source tree:
-
-```bash
-git clone https://github.com/linmeibao/swarmops.git && cd swarmops && npm install && npm run build
-```
-
-Preview the MCP registration entry; this default command writes nothing:
-
-```bash
-swarmops register
-```
-
-Read session status for a recognized workspace:
-
-```bash
-swarmops status --cwd <project-root>
-```
-
-Create the target project's guide skeleton:
-
-```bash
-swarmops init <project-root> --guide-to-root
-```
-
-Skills are manually copied as a three-directory set; see [QUICKSTART step 4](<docs/QUICKSTART.md#4-deploy-the-three-skills-manually--手工部署三件套>).
-
-## A 30-second example / 30 秒小例子
-
-Run a single read-only diagnostic against a session log:
-
-```bash
-swarmops watch --session-dir <dir> --session-id <id> --cwd <root> --after-seq -1 --once
-```
-
-Schematic output / 示意输出：
+If SwarmOps is already in your DSH — plugin installed, or the MCP server plus the three skills wired by hand — then **there is nothing to clone, build, register or copy.** Open a workspace you can write to and say one sentence:
 
 ```text
-RELAY_BEGIN
-RESULT: waited=...s TURN_END kind=completed at=... seq=N
-RELAY_END
+用 SwarmOps 跑一个演示批次：在当前工作区创建一个新的演示目录，
+让一个执行窗写入 Hello from SwarmOps，派独立看守跟踪，
+结束后回到这里核验文件并给我打开结果的链接。
+不要覆盖已有文件；开始前说明权限和会写入的位置。
 ```
 
-<details><summary>▶ See it move (CLI demo) / 观看动图演示</summary>
+English works the same way:
 
-![CLI watch demo](<docs/assets/demo-cli-watch.gif>)
+```text
+Run a SwarmOps demo batch in this workspace: create a new demo directory,
+have one worker window write "Hello from SwarmOps", dispatch an independent
+watcher to follow it, then come back here, verify the file and give me a link
+to the result. Do not overwrite anything; state permissions and write targets first.
+```
 
-*Real `swarmops watch --once` output rhythm, simulated data. / 真实 `swarmops watch --once` 的输出节奏，数据为模拟。*
+What that turns into:
+
+1. **Preflight, read-only.** Session, workspace, model route, bundled skills, where the demo would land, and whether Git would see it. If a prerequisite is missing — or a fact cannot be verified — **no window is opened**, and you get the specific gap instead.
+2. **One briefing, not an interrogation.** 1 worker window, 1 independent watcher, the exact files to be written, which model route and that it costs money, and the fact that the worker runs with DSH full control. After that it does not ask again per step.
+3. **Execute + independent watch**, then the main window reads the artifact back from disk.
+4. **A four-level evidence ladder**: `accepted` → `completed` → candidate delivery → verified. Only the fourth level may be called "this demo passed". A `completed` turn on its own is not acceptance.
+
+Where it lands:
+
+```text
+<cwd>\.agents\demo\<runId>\hello.txt           content is exactly "Hello from SwarmOps"
+<cwd>\.agents\session\handoff-<date>-SwarmOps-demo-<runId>.md
+```
+
+`runId` is `<yyyyMMdd-HHmmss>-<6 random chars>`, generated by code from the local clock — never a model-invented name. If the directory exists, a new `runId` is used: nothing is overwritten and nothing is deleted. The run does not `init` your project, does not edit an existing `AGENTS.md`, does not copy skills into your user directory, does not stage Git, and does not change ignore rules.
+
+**This contract is specified and unit-tested, but the loop has not been executed yet.** Until OB5/OB6 close it, do not read the above as "verified working", and this README will not claim it.
+
+`/swarmops check` and `/swarmops guide` are implemented for exactly this first-run flow and are covered by targeted tests, but the command has **not** been exercised in a real host yet, and the compiled artifact is not in this checkout's `dist/` — so on a build from the current tree the command registers in degraded form and returns an explanation instead. The natural-language path above is the specified one; treat the slash command as a candidate.
+
+## Not installed yet
+
+Two ways in, and the order matters:
+
+1. **Plugin (intended primary path — not available yet).** The market entry has not been submitted and no package has been published, so there is no listing to point at today. When it exists it will install the MCP server and the three skills in one step, with no manual wiring.
+2. **From source plus manual wiring (available today, advanced).** Clone, build, preview the registration entry, and copy the three skill directories by hand. This is the path that works right now, and it is a developer path, not a first-run path: [QUICKSTART](<docs/QUICKSTART.md>) walks it end to end, [PLUGIN-PACKAGING](<docs/PLUGIN-PACKAGING.md>) explains what the plugin bundle actually does.
+
+There is no `npm install -g swarmops`, no `npx swarmops`, and no `skill install` command. Do not assume any of them work.
+
+## One real run, recorded
+
+![Real DSH recording: the dispatcher reads back the opened window, permission and frozen cursor; the watcher subagent reports RELAY_WAITING_INPUT; the main window surfaces the decision card and then verifies the answer](<docs/assets/demo-real-s2.gif>)
+
+*Recorded from the live DSH interface, not a mockup — 200 frames, 25 s, played at 6×.*
+
+- **Dispatcher** (main pane) — resolves the workspace, opens the worker window, reads back four values (`sessionId`, `cwd`, permission `danger-full-access`, model route), freezes `afterSeq=-1`, delivers the task order, then dispatches one watcher subagent running `swarmops watch --relay`.
+- **Watcher** (subagent dropdown) — reads the worker's execution log and reports `RELAY_WAITING_INPUT` at `seq=60`. It reports state; it does not judge the work.
+- **Worker** (child session, listed in the sidebar) — parks on a decision card. The main window asks the human, then relays the chosen answer; only then does the worker write the file.
+- **Result** — the dispatcher's verification table: card suspended → answered → `answered: true` → the file exists with the expected content and the non-chosen path is absent.
+
+Two honest caveats about this clip: **the recording never cuts to the worker's main pane** — the worker is visible as a session in the sidebar and through the watcher's report, not as a full-screen shot (see the retained note in [DEMO-RECORDING](<docs/DEMO-RECORDING.md>)); and **on-image role labels are not burned in yet**. A replacement clip with role labels and a readable result frame is planned for after cross-machine evidence exists; every step is also written out in text above, so nothing here depends on reading the animation.
+
+## Confirming a run, and swapping in your own task
+
+Success is four things, not one: a worker session that really acted, a watcher terminal state with its `turn_end_seq`, a frozen cursor aligned to that sequence, and the main window reading the artifact back from the expected path with the expected bytes. `accepted` only means the delivery was admitted; `completed` only means the turn ended; a watcher's report is not a verdict.
+
+Once a demo has gone through, replace the task — keep it inside one window and one directory:
+
+| Template | Scope | Acceptance |
+| --- | --- | --- |
+| Documentation tidy-up | `*.md` under one named directory | Three sections present, original sentences preserved verbatim, every touched path inside the allowlist |
+| Read-only code review | Read `<dir>/`; write exactly one report file | 3–5 findings, each with path and line number, and the source files' `mtime` unchanged |
+| Ordered small tasks (serial) | Three named files under one directory | Content matches exactly, `mtime` increases, no fourth file appears |
+
+`swarmops firstrun templates` prints all three with their allowlists and acceptance rules. A second run always uses a new `runId` and a new directory; old results are untouched, the same preflight and one-time briefing still apply, and multi-window parallelism is never the default.
+
+## The batch round in six panels
+
+![Six numbered comic panels: 1 authorize, 2 open window, 3 execute, 4 watch, 5 verify, 6 accept](<docs/assets/batch-round-strip.numbered.en.jpg>)
+
+*1 authorize → 2 open window → 3 execute → 4 watch → 5 verify → 6 accept. The owl (panel 4) watches; the foreman inspects (panel 5); the human accepts (panel 6). Chinese labels: [numbered zh](<docs/assets/batch-round-strip.numbered.zh.jpg>).*
+
+The full flow — including where a round can stop instead of proceeding — lives in [ARCHITECTURE](<docs/ARCHITECTURE.md>). Its textual equivalent, which is what matters if images are unavailable:
+
+```text
+human authorizes scope
+  → dispatcher opens one worker window (preview, confirm, read back)
+  → freeze afterSeq, deliver the task order
+  → independent watcher runs watch --relay, read-only
+  → turn terminal: completed | aborted | error
+       completed  → retrieve [frozen+1, turn_end_seq] → candidate delivery → human review
+       aborted    → report as aborted; do not treat it as a failure of the tooling
+       error      → report the error; do not auto-retry
+       no terminal yet → keep waiting; never report a result you do not have
+  → watcher read failure ≠ worker failure: report "watch failed, terminal state unknown"
+  → stopping the watcher does not stop the worker
+```
+
+<details>
+<summary>Full round, end to end (advanced) / 一轮完整流程（进阶）</summary>
+
+![Comic flowchart of one batch round: human authorizes, dispatcher runs one window per batch, the worker session reaches a terminal state, the read-only watcher reports RELAY_* terminal lines, the dispatcher retrieves the locked range, then branches into hold-for-orders, human decision, or candidate delivery plus file checks before local archiving and the next batch](<docs/assets/flow-comic-round.png>)
+
+*One batch round end to end: the watcher reads, the chief verifies, the human authorizes. The branch labels are the three outcomes that matter — **hold for orders** (nothing to deliver yet), **human decision needed**, and **candidate delivery** (which then goes through handoff plus independent file checks). A round that ends `aborted` or `error`, or that has no terminal state yet, does **not** reach the candidate-delivery branch: it is reported verbatim and stops there. The text block above is the equivalent statement; this figure adds no step that is not in it. / 一个批次的一轮全貌：看守只读，总调度核验，人做授权。三个分支才是要点 —— **读档待命**、**需人决策**、**候选交付**（再走交接档 + 独立文件核验）。`aborted`、`error` 或尚无终态的轮次**不会**进入候选交付分支：原样上报并停在原地。上方文字块是等价说明，这张图不新增任何步骤。*
 
 </details>
 
-## Current execution entry
+## Troubleshooting, updates, uninstalling
 
-The executable contracts are the three skills: [batch-dispatch-dsh](<skills/batch-dispatch-dsh/SKILL.md>) (dispatcher), [session-log-watch-dsh](<skills/session-log-watch-dsh/SKILL.md>) (watcher), and [session-handoff](<skills/session-handoff/SKILL.md>) (handoff). Load the appropriate skill for each role. [PLAYBOOK](<docs/PLAYBOOK.md>) explains principles; it is not a replacement execution contract. A project PLAN defines batch scope, not new authority to act.
+- **The tools are missing.** Check whether the host actually started the MCP server; a startup failure is often a single warning line and the tools simply do not exist. See [FAQ](<docs/FAQ.md>).
+- **A skill looks different from this repository.** A user copy in your own skill directory outranks the bundled one, by design. Your copy wins; this repository will not overwrite it.
+- **The watcher failed.** That means the terminal state is unknown, not that the worker failed. Read the exact `RELAY_*` line before concluding anything.
+- **A delivery is `unknown`.** Inspect the session state, frozen cursor and existing artifacts first. Never resend blindly.
+- **Updating.** The version you have is the version that runs; there is no auto-update and no stable-release channel yet.
+- **Uninstalling.** Removing the plugin removes the bundled skills and the MCP registration. It does **not** delete your session logs, your `.agents/` material, the demo directories a run created, or any skill copy you made yourself.
 
-## What ships today (v0.1.5, source preview)
+## Permissions, network and cost
 
-| Surface | What you get |
-| --- | --- |
-| **10 MCP tools** | `sessionOpen`, `sessionCreate`, `sessionSelectModel`, `sessionRename`, `sessionSetPermission`, `sessionPrompt`, `sessionAnswerQuestion`, `sessionList`, `sessionLastReply`, `sessionTurnRange` (+ hidden `sessionWatch`) |
-| **4 CLI commands** | `init`, `status`, `watch`, `register` |
-| **3 skills** (source of truth) | [batch-dispatch-dsh](<skills/batch-dispatch-dsh/SKILL.md>) · [session-log-watch-dsh](<skills/session-log-watch-dsh/SKILL.md>) · [session-handoff](<skills/session-handoff/SKILL.md>) |
-| **Docs** | [PLAYBOOK](<docs/PLAYBOOK.md>) principles · [delivery contract](<docs/SESSION-PROMPT-DELIVERY.md>) · [validation](<docs/VALIDATION.md>) · [security](<SECURITY.md>) · [architecture](<docs/ARCHITECTURE.md>) · [quick start](<docs/QUICKSTART.md>) · [demo recording](<docs/DEMO-RECORDING.md>) · [glossary](<docs/GLOSSARY.md>) · [FAQ](<docs/FAQ.md>) |
+Three layers, which are often confused:
 
-**Execution status:** the authorized full suite (including `tsc`) recorded **315 tests = 313 pass / 0 fail / 2 skips, exit 0**; the two skips are symlink-creation cases blocked by the environment (EPERM), not passes. Capabilities without runtime evidence in this preview are **not-run**. The registration safety candidate is authored and suite-tested but not all-branch or real-host acceptance, and no deployment has been performed: recovery, when admitted, still exits 1 and never reopens or retry-closes. An earlier 283-test run (280 pass / 1 fail / 2 skips, exit 1) remains historical evidence; its timeout root cause was never diagnosed, and the later pass does not claim to fix it. Evidence base is Windows desktop DSH — cold install, minimum Node version and other platforms are **not** verified. See [Validation](<docs/VALIDATION.md>).
+- **Local control.** SwarmOps drives DSH sessions through the host's local interfaces and reads local session logs. New worker windows currently run with DSH full control (`danger-full-access`). **Full control is not a sandbox** — separate conversations are not filesystem, process, account or permission isolation. Use trusted tasks in a workspace you can afford to have modified.
+- **Model service.** Every worker and watcher turn is a real model call on **your** route, billed to **your** account. SwarmOps never provides or proxies a model, and it will not invent a cost figure.
+- **Install / download.** Installing a plugin or a package downloads code and, for the native dependency, possibly a prebuilt binary. That needs network access. The local control channel being local does not make the whole experience offline.
 
-## Non-goals / not implemented
+`confirm`, `dry_run` and `--yes` are caller-supplied flags, not proof that a human approved anything. Details and the reporting boundary: [SECURITY](<SECURITY.md>).
 
-No npm/npx distribution, no `skill install` command, no plugin marketplace, no CI pipeline, no stable-release guarantee. New sessions run with DSH full control; **full control is not a security sandbox** — separate contexts are not filesystem, process, account or permission isolation. `.agents/` material stays local and out of the repository.
+## What ships today (v0.2.0 candidate, source preview)
 
-![Divider: two lanes of agent session panels connected by glowing pipeline lines](<docs/assets/divider-grid.png>)
+**MCP tools** — 12 exposed by default: `sessionCreate`, `sessionOpen`, `sessionSelectModel`, `sessionRename`, `sessionSetPermission`, `sessionPrompt`, `sessionAnswerQuestion`, `sessionList`, `sessionLastReply`, `sessionTurnRange`, plus the read-only `sessionFirstRunCheck` and `sessionDemoVerify`. The last compiled `dist/` has **10** — the two read-only first-run tools are not compiled in yet.
 
-## Get started
+**CLI** — 7 commands in `src/`: `init`, `status`, `watch`, `register`, `doctor`, `launcher`, `firstrun`. The last compiled `dist/` has **4**: `init`, `status`, `watch`, `register`.
 
-See [QUICKSTART](<docs/QUICKSTART.md>) (English / 简体中文) for the source-build path, and [ARCHITECTURE](<docs/ARCHITECTURE.md>) for how dispatcher, watcher and acceptance gates fit together. Terminology is in the [glossary](<docs/GLOSSARY.md>); common questions in the [FAQ](<docs/FAQ.md>).
+**Skills** (source of truth) — [batch-dispatch-dsh](<skills/batch-dispatch-dsh/SKILL.md>) · [session-log-watch-dsh](<skills/session-log-watch-dsh/SKILL.md>) · [session-handoff](<skills/session-handoff/SKILL.md>); the same three are packaged with the bundle.
 
-Contributions follow [CONTRIBUTING](<CONTRIBUTING.md>) and the [code of conduct](<CODE_OF_CONDUCT.md>). For usage questions and known issues see [SUPPORT](<SUPPORT.md>); the changelog is in [CHANGELOG](<CHANGELOG.md>).
+**Docs** — [QUICKSTART](<docs/QUICKSTART.md>) · [FAQ](<docs/FAQ.md>) · [ARCHITECTURE](<docs/ARCHITECTURE.md>) · [PLAYBOOK](<docs/PLAYBOOK.md>) · [delivery contract](<docs/SESSION-PROMPT-DELIVERY.md>) · [glossary](<docs/GLOSSARY.md>) · [validation](<docs/VALIDATION.md>) · [security](<SECURITY.md>).
+
+`sessionWatch` is hidden unless `SWARMOPS_MCP_EXTRA_TOOLS=sessionWatch`; the watcher role uses the CLI, not that tool. The compiled counts above are what a run from this tree would actually execute, and `dist/` is older than `src/` — that gap is an open item, not a detail.
+
+## Non-goals
+
+No workflow DSL, no worker runtime, no scheduler daemon, no dashboard, no CI pipeline, no cross-platform promise, no stable-release guarantee. `.agents/` material stays local and out of the repository.
+
+## Contributing
+
+Contributions follow [CONTRIBUTING](<CONTRIBUTING.md>) and the [code of conduct](<CODE_OF_CONDUCT.md>); usage questions and known limitations are in [SUPPORT](<SUPPORT.md>); changes are recorded in [CHANGELOG](<CHANGELOG.md>). For the security reporting boundary see [SECURITY](<SECURITY.md>).
+
+<details>
+<summary>Maintainer notes: market submission and simulated demos</summary>
+
+Market screenshots are declared in [`screenshots.json`](<screenshots.json>) so the storefront shows real UI in a fixed order instead of sampling images out of this README: dispatcher read-back, watcher report plus decision card, verification table. They are crops of the recording above with session ids, local paths and the model route redacted; the sidebar, which lists local workspace names, is cropped out entirely. Icon candidate: [`docs/assets/market/icon-180.png`](<docs/assets/market/icon-180.png>). The submission itself is not made.
+
+Two clips are **simulated**, not real DSH UI, and must never be presented as evidence:
+
+- [`demo-card-answer.gif`](<docs/assets/demo-card-answer.gif>) — a hand-built panel showing a decision card being answered.
+- [`demo-cli-watch.gif`](<docs/assets/demo-cli-watch.gif>) — the output rhythm of `swarmops watch --once`, with invented data.
+
+</details>
 
 ## License
 

@@ -20,14 +20,30 @@ const SECONDARY = 'REGISTER_RECOVERY_SECONDARY';
 const CLOSE = 'REGISTER_CLOSE_SECONDARY';
 const buf = (s) => Buffer.isBuffer(s) ? Buffer.from(s) : Buffer.from(s, 'utf8');
 
+/**
+ * OB2.3 方案 A：注册条目的期望形态。
+ *
+ * 条目里的解释器**不再是裸 `node`**，而是写死当前运行时的绝对路径；Electron 宿主
+ * （本机 `node` 经 `.desktop-bin\node.cmd` 命中 `DSH Desktop.exe`）另带
+ * `ELECTRON_RUN_AS_NODE: '1'`，因为缺它 Electron 会走单实例逻辑静默 exit 0。
+ *
+ * 期望值独立推导：子进程是用 `spawn(process.execPath, …)` 起的，所以"该写哪个解释器"
+ * 由测试自己知道（`process.execPath`），不需要问实现。
+ * `run()` 会删掉所有 `DSH_*`，因此条目里不应出现 DSH_ 定位项。
+ */
+const ENTRY_EXEC = process.execPath;
+const ENTRY_IS_ELECTRON = process.versions.electron !== undefined;
+const yamlQuote = (s) => `'${s.replace(/'/g, "''")}'`;
 function entry(h, eol = '\n') {
-  return [
+  const lines = [
     `    # swarmops v${VERSION}（此条由 swarmops register 维护；升级后重启 DSH 以加载新 MCP server）`,
     '    - id: mcp-swarmops',
     "      name: '@deepseek-ai/dsh-mcp-client'",
     '      config:', '        transport: stdio', '        serverName: swarmops',
-    '        command: node', `        args: [ '${h.server.replace(/'/g, "''")}' ]`,
-  ].join(eol);
+    `        command: ${yamlQuote(ENTRY_EXEC)}`, `        args: [ ${yamlQuote(h.server)} ]`,
+  ];
+  if (ENTRY_IS_ELECTRON) lines.push('        env:', "          ELECTRON_RUN_AS_NODE: '1'");
+  return lines.join(eol);
 }
 function defaultPending(h) {
   return buf('# 中文😀�（literal U+FFFD）\n- insert:\n' + entry(h) + '\n- id: other\n  value: keep\n');

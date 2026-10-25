@@ -1,0 +1,192 @@
+// OB2.5 定向测试候选：bundled skill provider 的**真实**读取诊断。
+//
+// 为什么必须测这个：旧实现 `lib/index.js` 在注册后打印常量 `SKILLS.length`
+// （OB1 实测 `lib/index.js:171-174`）。那条日志既没 await `list()`、也没读文件，
+// 所以"日志里有 3"不能证明三份 SKILL.md 可读，更不能证明 agent 会用这一份。
+// 本文件把"注册成功"的判据换成**可复算的事实**：真实计数、每份字节数、失败原因。
+//
+// 另外两条纪律：
+//   - **不写用户级目录**：provider 只从包内读，测试断言包内文件在测后未被改写；
+//   - **遮蔽要说清**：rank 600 会被 rank 500/400 的同名副本遮蔽，describe() 必须
+//     把这件事写成"本进程看不到，因此不能断言生效的是 bundled 版"，而不是默认成功。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const REPO_ROOT = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+const SCRATCH_ROOT = join(REPO_ROOT, 'tmp', 'ob2-scratch');
+
+/** 动态导入 host 入口（ESM，无构建依赖） */
+async function loadHost() {
+  return await import(pathToFileURL(join(REPO_ROOT, 'lib', 'index.js')).href);
+}
+
+/** 最小的 mock ctx：只提供本文件用到的 services */
+function mockCtx() {
+  const registered = [];
+  const logs = { info: [], warn: [] };
+  return {
+    registered,
+    logs,
+    ctx: {
+      logger: {
+        info: (message) => logs.info.push(message),
+        warn: (message) => logs.warn.push(message),
+      },
+      skills: {
+        registerProvider: (factory) => registered.push(factory()),
+      },
+    },
+  };
+}
+
+function scratch(label) {
+  mkdirSync(SCRATCH_ROOT, { recursive: true });
+  return mkdtempSync(join(SCRATCH_ROOT, `${label}-`));
+}
+
+test('OB2.5 注册后打印的是**真实可读计数**，不是常量', async () => {
+  const host = await loadHost();
+  const { ctx, registered, logs } = mockCtx();
+  host.apply(ctx, {});
+
+  assert.equal(registered.length, 1, 'apply 应注册恰好一个 provider');
+  const provider = registered[0];
+  assert.equal(provider.name, 'swarmops-bundled');
+
+  // 异步探测：等一个 tick 让 probeSkills 落地。
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  const all = [...logs.info, ...logs.warn].join('\n');
+  assert.match(all, /readable \d+\/3/, '必须报"可读 N/3"，不是裸常量');
+  // 每一份都要有独立的 locator 与字节数——证明是真读了文件。
+  for (const name of ['batch-dispatch-dsh', 'session-log-watch-dsh', 'session-handoff']) {
+    assert.ok(all.includes(`skill ok ${name}`), `缺少 ${name} 的真实探测行`);
+  }
+  assert.match(all, /bytes=\d+ chars=\d+/);
+  // 遮蔽提示必须出现（不能默认"列表里看见三个 = 生效"）。
+  assert.match(all, /shadowing: rank 600/);
+  assert.match(all, /does NOT prove/);
+});
+
+test('OB2.5 provider.list()/get() 从包内真实读取；describe() 给出真实计数与遮蔽说明', async () => {
+  const host = await loadHost();
+  const { ctx, registered } = mockCtx();
+  host.apply(ctx, {});
+  const provider = registered[0];
+
+  const listed = await provider.list();
+  assert.equal(listed.length, 3);
+  for (const item of listed) {
+    assert.equal(item.provider, 'swarmops-bundled');
+    assert.equal(item.source, 'bundled');
+    assert.equal(item.rank, 600);
+    assert.match(item.locator, /SKILL\.md$/);
+  }
+
+  const got = await provider.get({ name: 'session-log-watch-dsh' });
+  assert.ok(got !== undefined);
+  assert.ok(got.content.length > 1000, '内容应是真的 SKILL.md 正文');
+  // 内容必须与仓库源本逐字一致（不写用户目录、不加工）。
+  const source = readFileSync(join(REPO_ROOT, 'skills', 'session-log-watch-dsh', 'SKILL.md'), 'utf8');
+  assert.equal(got.content, source);
+
+  // 未知名字返回 undefined，不抛。
+  assert.equal(await provider.get({ name: 'nope' }), undefined);
+
+  const described = await provider.describe();
+  assert.equal(described.declared, 3);
+  assert.equal(described.readable, 3, 'describe 的 readable 必须是真实可读数量');
+  assert.equal(described.rank, 600);
+  assert.equal(described.shadowing.ours, 600);
+  assert.match(described.shadowing.note, /rank 500/);
+  assert.match(described.shadowing.note, /rank 400/);
+  assert.match(described.shadowing.note, /不能断言/);
+  assert.match(described.shadowing.howToCheck, /provider/);
+});
+
+test('OB2.5 缺文件时**不冒充成功**：list 少一份、describe 报 ok:false、stderr 警告', async () => {
+  const host = await loadHost();
+  const dir = scratch('skill-missing');
+  // 造一个只有两份 SKILL.md 的假包根（skillsRoot 覆盖仅供测试）。
+  for (const name of ['batch-dispatch-dsh', 'session-handoff']) {
+    mkdirSync(join(dir, 'skills', name), { recursive: true });
+    writeFileSync(join(dir, 'skills', name, 'SKILL.md'), `---\nname: ${name}\n---\n\n# ${name}\n`, 'utf8');
+  }
+  const { ctx, registered, logs } = mockCtx();
+  host.apply(ctx, { skillsRoot: dir });
+  const provider = registered[0];
+
+  const listed = await provider.list();
+  assert.equal(listed.length, 2, '缺的那份不得被广告');
+  assert.deepEqual(listed.map((item) => item.name).sort(), ['batch-dispatch-dsh', 'session-handoff']);
+  assert.ok(logs.warn.some((line) => line.includes('skipped 1 skill')), 'list 跳过的必须写进 warn');
+
+  const described = await provider.describe();
+  assert.equal(described.declared, 3);
+  assert.equal(described.readable, 2);
+  const missing = described.skills.find((item) => item.name === 'session-log-watch-dsh');
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /ENOENT/);
+
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('OB2.5 空 SKILL.md 也算不可用（否则 agent 拿到空规程）', async () => {
+  const host = await loadHost();
+  const dir = scratch('skill-empty');
+  for (const name of ['batch-dispatch-dsh', 'session-log-watch-dsh', 'session-handoff']) {
+    mkdirSync(join(dir, 'skills', name), { recursive: true });
+    writeFileSync(join(dir, 'skills', name, 'SKILL.md'), '   \n\n', 'utf8');
+  }
+  const { ctx, registered, logs } = mockCtx();
+  host.apply(ctx, { skillsRoot: dir });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  const described = await registered[0].describe();
+  assert.equal(described.readable, 0, '空白文件不得算作可读');
+  assert.equal(described.skills.every((item) => item.empty === true), true);
+  assert.ok(logs.warn.some((line) => line.includes('EMPTY')));
+
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('OB2.5 注册失败不瘫宿主：registerProvider 抛错被接住，stderr 有 FAILED', async () => {
+  const host = await loadHost();
+  const logs = { info: [], warn: [] };
+  const ctx = {
+    logger: { info: (m) => logs.info.push(m), warn: (m) => logs.warn.push(m) },
+    skills: {
+      registerProvider: () => { throw new Error('skills service exploded'); },
+    },
+  };
+  // 不得抛出——插件坏了是降级，不是宿主启动失败。
+  assert.doesNotThrow(() => host.apply(ctx, {}));
+  assert.ok(logs.warn.some((line) => line.includes('could not register bundled skills')));
+});
+
+test('OB2.5 不写用户级共用目录（红线 1）：包内源本在测后逐字未变', async () => {
+  const host = await loadHost();
+  const { ctx, registered } = mockCtx();
+  const before = new Map();
+  for (const name of ['batch-dispatch-dsh', 'session-log-watch-dsh', 'session-handoff']) {
+    const file = join(REPO_ROOT, 'skills', name, 'SKILL.md');
+    before.set(file, readFileSync(file, 'utf8'));
+  }
+  host.apply(ctx, {});
+  const provider = registered[0];
+  await provider.list();
+  await provider.get({ name: 'batch-dispatch-dsh' });
+
+  for (const [file, text] of before) {
+    assert.equal(readFileSync(file, 'utf8'), text, `${file} 不得被 provider 改写`);
+  }
+  // provider 的 locator 全部落在包内 skills/ 下（不是 ~/.agents/skills）。
+  const described = await provider.describe();
+  for (const item of described.skills) {
+    assert.ok(item.locator.startsWith(join(REPO_ROOT, 'skills')), `${item.name} 的 locator 应在包内`);
+    assert.ok(!/\.agents[\\/]skills/.test(item.locator), `${item.name} 的 locator 不得指向用户级目录`);
+  }
+});

@@ -35,6 +35,32 @@ npm test
 
 `npm run build` runs TypeScript compilation. `npm test` also compiles before running `node:test`. These commands are guidance, not evidence that they have been run for a particular change. Report the exact command, environment, exit status, and result; distinguish static inspection, compilation, automated tests, and real-host checks. Do not imply that a successful local test proves deployment or host acceptance.
 
+### Known source/artifact gap (check before you debug)
+
+`dist/` in the repository is **older than `src/`** and `.gitignore` excludes `dist/`, so a fresh clone has no compiled output at all until you run `npm run build`. Concretely, as of this writing the compiled tree is missing:
+
+| Missing from the compiled tree | Present in `src/` |
+| --- | --- |
+| `dist/host/commands.js` | `src/host/commands.ts` — the `/swarmops check|guide` command |
+| `firstrun`, `doctor`, `launcher` CLI subcommands | `src/cli.ts` |
+| `sessionFirstRunCheck`, `sessionDemoVerify` tools | `src/mcp/server.ts` |
+
+If a feature "does nothing" on a tree you did not build, check whether you built it before assuming a bug. Do not report a behavioural finding from a stale `dist/`.
+
+### Testing discipline
+
+- Run the targeted test file for the area you changed before asking anyone to look at it; a full-suite run is a separate, explicitly authorized step in this project.
+- Never present a passing count from a different run, and never merge counts from different runs into one number.
+- A skipped test is not a pass. `EPERM` symlink skips are reported as skips.
+- If a change touches `src/`, the compiled artifact is now stale — say so in the PR rather than implying the change is live.
+
+### Documentation and images
+
+- Do not delete image sources. If an asset needs different framing, add a derivative next to the original with a clear suffix (`.opt.jpg`, `.numbered.zh.jpg`) and reference the derivative; the original stays.
+- Every image needs alt text describing what is actually in it, plus a text equivalent for anything the image carries as information. A reader without images must be able to complete the same steps.
+- Never present a mockup or a simulated panel as real UI. If a recording is simulated, label it at the point of use, not in a footnote.
+- Market screenshots are declared in `screenshots.json` so the order is fixed; keep the paths relative and inside the repository, and redact session ids, local paths and model routes before adding one.
+
 ### Pull-request expectations
 
 A PR should include:
@@ -83,6 +109,32 @@ npm test
 ```
 
 `npm run build` 执行 TypeScript 编译；`npm test` 也会先编译，再运行 `node:test`。这些命令是操作指引，不代表某项改动已经运行。报告时写明确切命令、环境、退出状态和结果，并区分静态检查、编译、自动化测试与真实宿主观察。一次本地测试通过不等于部署或宿主验收。
+
+### 已知的源码/产物落差（调试前先看）
+
+仓库里的 `dist/` **比 `src/` 旧**，而 `.gitignore` 忽略 `dist/`，所以全新 clone 出来在 `npm run build` 之前**根本没有编译产物**。具体地，编译产物目前缺：
+
+| 编译产物里缺 | `src/` 里有 |
+| --- | --- |
+| `dist/host/commands.js` | `src/host/commands.ts` —— `/swarmops check\|guide` 命令 |
+| `firstrun`、`doctor`、`launcher` 三条 CLI 子命令 | `src/cli.ts` |
+| `sessionFirstRunCheck`、`sessionDemoVerify` 两个工具 | `src/mcp/server.ts` |
+
+如果你没构建就发现某功能"没反应"，先确认构建过，别当 bug 报。**不要**基于过期的 `dist/` 报行为结论。
+
+### 测试纪律
+
+- 改动前先跑对应区域的定向测试文件，再请人看；本项目的全量测试是需要单独获准的动作。
+- 不得拿另一次运行的通过数冒充本次结果，也不得把不同运行的数字拼成一个。
+- 跳过的用例不是通过。`EPERM` 符号链接跳过就写跳过。
+- 改了 `src/` 就意味着编译产物过期 —— 在 PR 里说明，别暗示改动已生效。
+
+### 文档与图片
+
+- **不删图片源文件。** 需要不同构图就加派生副本，用清晰后缀（`.opt.jpg`、`.numbered.zh.jpg`），文档引用派生件，原件保留。
+- 每张图都要有描述实际内容的 alt，图里承载信息的还要给文字等价版。看不到图的读者必须能走完同样的步骤。
+- 不得把仿制面板或模拟录屏当真实 UI 展示。模拟就在使用处标注，别藏在脚注里。
+- 市场截图在 `screenshots.json` 里声明以固定顺序；路径保持仓库内相对路径，加入前先打码会话 id、本机路径与模型路由。
 
 ### PR 期望
 

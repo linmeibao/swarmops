@@ -2,7 +2,7 @@
 /**
  * SwarmOps · CLI 入口（阶段 3 实现；3.5b 增补 register + init 模板接入 + watch 分级）
  *
- * 四命令（bin=swarmops；0.1.5 仅 GitHub 源码开发预览，尚未发布 npm/npx 分发）：
+ * 四命令（bin=swarmops；0.2.0 候选，仅 GitHub 源码开发预览，尚未发布 npm/npx 分发）：
  * - swarmops init [目录]     项目内建 .agents/ 骨架 + 模板填充（3.5b：优先复制包内 templates/*.tmpl
  *                            并填充 {{PROJECT_NAME}} 等占位符；templates 缺失时退回内置模板。幂等：已存在不覆盖。
  *                            3.5c：--guide-to-root 把 AGENT_GUIDE 自动写入项目根 AGENTS.md——根无则创建、
@@ -36,14 +36,36 @@ import {
   DshAuth,
   DshRpc,
   DshSessions,
+  buildLauncherPayload,
+  buildMcpEntryText as buildMcpEntryTextFromRuntime,
+  describeRuntimeContext,
+  detectLegacyRegistration,
+  formatDiagnosticLine,
   formatOnceResultLine,
   parseWatchArgs,
+  quoteArgForShell,
   readBodies,
   readState,
   readTurnEnds,
+  resolveRuntimeContext,
   samePath,
   watchSession,
 } from './index.js';
+import { probeNativeZstd } from './adapters/dsh/watch.js';
+import {
+  RECOVERY_CARDS,
+  SECOND_RUN_CONTRACT,
+  TASK_TEMPLATES,
+  buildAuthorizationBriefing,
+  detectRepoExposure,
+  judgePreflight,
+  matchDemoIntent,
+  planDemoRun,
+  renderPreflightChecks,
+  renderRecovery,
+  sha256OfText,
+} from './core/firstrun.js';
+import type { FirstRunCheck, RecoveryScenario } from './core/firstrun.js';
 import type { SessionInfo } from './core/types.js';
 import type { WatchArgs } from './adapters/dsh/watch.js';
 
@@ -68,7 +90,7 @@ function sessionCwdOf(session: SessionInfo): string | null {
 
 function usage(): string {
   return [
-    'swarmops — 多会话 Agent 流水线的运维与治理层（0.1.5 源码开发预览；证据主要为 Windows 桌面 DSH）',
+    'swarmops — 多会话 Agent 流水线的运维与治理层（0.2.0 候选，源码开发预览；证据主要为 Windows 桌面 DSH）',
     '执行合同：batch-dispatch-dsh / session-log-watch-dsh / session-handoff；PLAYBOOK 只作原理参考。',
     '接入须分别核对：源码构建、技能手工部署/加载、DSH 真实 cwd 工作区识别、注册预览与宿主加载。',
     '完全控制不是安全沙箱；上下文独立不等于文件/进程隔离；confirm/--yes 不证明人类授权。',
@@ -80,6 +102,21 @@ function usage(): string {
     '  swarmops status [--cwd X]   列工作区会话状态（--cwd 默认当前目录）',
     '  swarmops watch [参数...]    会话日志看守（流水线由独立 watcher 跑 --relay；--once 仅可选诊断）',
     '  swarmops register           注册预览（零写入）+源码接入指引；先预览、人工核对，自动写入属实验性',
+    '  swarmops doctor             只读环境诊断：每个路径的来源/是否存在、宿主注入了什么、原生依赖能否加载、',
+    '                             是否有重复注册、以及交给独立 watcher 的启动器（launcher）命令',
+    '  swarmops launcher --session-dir D --session-id ID --cwd C --after-seq N [--json]',
+    '                             打印可复制的看守命令（含解释器/CLI 绝对路径与环境），不依赖全局 swarmops；',
+    '                             只打印不执行；四个输入值缺一即停，不猜冻结游标',
+    '  swarmops firstrun <check|plan|brief|templates|recovery|intent> [参数]',
+    '                             首次体验（OB3）：前置检查 / 演示落点计划 / 一次性授权说明 /',
+    '                             任务模板 / 失败场景提示 / 自然语言触发识别。全部只读——',
+    '                             不建目录、不写文件、不开窗、不改宿主；模型路由不接受猜默认值',
+    '',
+    '环境来源优先级（MCP 与 CLI 共用同一套，OB2.1）：',
+    '  显式选项 > SWARMOPS_* 覆盖 > 宿主注入的 DSH_*（DSH_HOME / DSH_PROFILE_DIR / DSH_PROFILE）',
+    '            > DSH_HOME 推导 > 默认布局（%APPDATA%\\dsh-desktop\\harness）',
+    '  审计根是例外：只受 SWARMOPS_AUDIT_DIR 与 %APPDATA%\\swarmops\\audit 控制，不跟随宿主。',
+    '  冲突默认显性并列（不静默选边）；SWARMOPS_RUNTIME_STRICT=1 时冲突直接拒绝启动。',
     '',
     'watch 参数（与 Python 原型 watch_session.py 一致；3.5b 分级扩展）:',
     '  --session-dir <目录>   会话日志目录（…\\sessions\\--<cwd化名>--\\session-<id>\\）【必填】',
@@ -107,6 +144,8 @@ function usage(): string {
     'register 参数:',
     '  --write                把 MCP 注册条目直写进宿主 cordis.patch.yml（默认只输出片段到 stdout）',
     '                         写入前需真实用户授权（TTY 问答 y/n；非交互取得授权后才加 --yes）；',
+    '                         条目里的解释器是**当前进程的绝对路径**（Electron 宿主另带 ELECTRON_RUN_AS_NODE=1），',
+    '                         不再写裸 node——OB1 实测裸 node 走系统 PATH，干净机器上必然 spawn 失败且工具静默缺失；',
     '                         B 源码/测试候选已写，未独立审查/未运行验收/未部署生效；有限布局、严格 UTF-8/保字节、唯一 wx 备份关闭回读；',
     '                         同 fd 定位短写循环+truncate+全文/身份核验；仅全写及 truncate 成功、普通后验读失败，续核同身份/元信息与完整 pending（有可信 post 还比 post）才准一次条件恢复，成功仍 exit 1；',
     '                         预览/skip/拒绝不要求 server 可用，真正需写必须校验 server；部分写/截断异常、冲突/不稳/消失/身份不明不恢复，不补关重开；TOCTOU/ABA/恶意换链仍在，不保证可靠回滚或 fsync/断电安全，详见 SECURITY.md / docs/VALIDATION.md',
@@ -561,22 +600,21 @@ async function cmdInit(args: string[]): Promise<number> {
 /** ============ swarmops register ============ */
 
 /**
- * DSH MCP 注册配置文件路径（3.5b 实测探明，2026-10-18）：
- * %APPDATA%\dsh-desktop\harness\profiles\web\cordis.patch.yml —— DSH web profile 的 patch 层
- * （cordis.yml 本体由 DSH 管理，明确注释"Edit cordis.patch.yml, not this file"）。
- * 顶层 YAML 数组；MCP server 经首个 `- insert:` 条目注入列表，条目形态（本机 5 个 stdio 实锤）：
- *   - id: mcp-<名>
- *     name: '@deepseek-ai/dsh-mcp-client'
- *     config: { transport: stdio, serverName: <名>, command: <可执行>, args: [...] }
- * APPDATA 可注入（测试伪造宿主目录；跨平台退回 ~/AppData/Roaming）。
+ * DSH MCP 注册配置文件路径（OB2.1）。
+ *
+ * 旧实现硬编码 `%APPDATA%\dsh-desktop\harness\profiles\web\cordis.patch.yml`，
+ * 不读 `DSH_PROFILE`/`DSH_PROFILE_DIR`（OB1 §2.1 实测）。换 profile 时条目会写进
+ * **别的 profile**——用户看到"注册成功"但插件不生效。现在改由统一运行上下文解析：
+ * SWARMOPS_PROFILE_DIR > DSH_PROFILE_DIR > <harness>/profiles/<DSH_PROFILE> > 默认布局。
+ *
+ * 保留此函数作为唯一出口（供 register 与将来子命令复用），实现只做一次解析。
  */
 function resolveDshPatchFile(): string {
-  const appData = process.env['APPDATA'] ?? join(process.env['HOME'] ?? process.env['USERPROFILE'] ?? '', 'AppData', 'Roaming');
-  return join(appData, 'dsh-desktop', 'harness', 'profiles', 'web', 'cordis.patch.yml');
+  return resolveRuntimeContext().patchFile.path;
 }
 
 /**
- * dist/mcp/server.js 绝对路径推导（MCP server 启动形态 = node <dist>/mcp/server.js，stdio）。
+ * dist/mcp/server.js 绝对路径推导（MCP server 启动形态 = <宿主运行时> <dist>/mcp/server.js，stdio）。
  * CLI 编译产物在 dist/cli.js，server 在 dist/mcp/server.js；源码态运行时给出构建提示。
  */
 function resolveServerJs(): { path: string; exists: boolean; needsBuild: boolean } {
@@ -587,23 +625,18 @@ function resolveServerJs(): { path: string; exists: boolean; needsBuild: boolean
   return { path: serverJs, exists, needsBuild: !exists };
 }
 
-/** MCP 注册条目 YAML 文本（形态对齐本机 mcp-memory/playwright 等实测条目；单引号内 Windows 路径原样）。
- * S2 反哺：首行带版本注释——①配置自描述部署版本；②版本升级时条目字节变化，
- * 便于审计。但实测宿主不会因既有 MCP 条目替换自动重拉进程；升级后的 MCP server
- * 代码须 DSH 重启加载。YAML 注释宿主解析器忽略，无结构风险。 */
+/**
+ * MCP 注册条目 YAML 文本（OB2.3 方案 A：显式解释器 + ELECTRON_RUN_AS_NODE + 宿主定位值）。
+ *
+ * 实现在 `core/runtime.ts`（`buildMcpEntryText`），此处只做**向后兼容的再导出**：
+ * 既有测试与调用方按 `buildMcpEntryText(path, version)` 两参调用，行为改为"用当前进程的
+ * 启动合同"，语义仍是"给我一个能跑起来的条目"。需要显式控制时直接调 runtime 版本。
+ *
+ * 关键变更（相对旧版 `command: node`）：OB1/OB1b 实测裸 `node` 走系统 PATH，干净机器没有；
+ * 而宿主 `failOnStartupError` 默认 false ⇒ 宿主照常启动、工具静默缺失。
+ */
 export function buildMcpEntryText(serverJsPath: string, version: string): string {
-  if (/[\r\n]/.test(serverJsPath)) throw new Error('register：server 路径不能含换行。');
-  const quotedPath = serverJsPath.replace(/'/g, "''");
-  return [
-    `# swarmops v${version}（此条由 swarmops register 维护；升级后重启 DSH 以加载新 MCP server）`,
-    `- id: mcp-swarmops`,
-    `  name: '@deepseek-ai/dsh-mcp-client'`,
-    `  config:`,
-    `    transport: stdio`,
-    `    serverName: swarmops`,
-    `    command: node`,
-    `    args: [ '${quotedPath}' ]`,
-  ].join('\n');
+  return buildMcpEntryTextFromRuntime(serverJsPath, version);
 }
 
 /** 条目文本按指定缩进整块缩进（顶层条目 0 缩进 → insert 列表内条目缩进） */
@@ -958,18 +991,27 @@ async function cmdRegister(args: string[]): Promise<number> {
   }
 
   const server = resolveServerJs();
-  const patchFile = resolveDshPatchFile();
+  const runtimeCtx = resolveRuntimeContext();
+  const patchFile = runtimeCtx.patchFile.path;
   const entryBlock = buildMcpEntryText(server.path, SWARMOPS_VERSION);
-  const HOST_FILE = '%APPDATA%\\dsh-desktop\\harness\\profiles\\web\\cordis.patch.yml';
 
-  console.log('SwarmOps · DSH MCP 注册配置（3.5b 实测探明形态）');
+  console.log('SwarmOps · DSH MCP 注册配置（OB2.3 方案 A：显式解释器 + ELECTRON_RUN_AS_NODE）');
   console.log('');
-  console.log(`宿主配置文件：${HOST_FILE}`);
-  console.log(`本机实际路径：${patchFile}${existsSync(patchFile) ? '' : '（未发现——新机器需先安装 DSH 桌面端并启动过一次）'}`);
-  console.log(`server 启动形态：node ${server.path}（stdio）`);
+  console.log(`宿主配置文件：${patchFile}`);
+  console.log(`路径来源：${runtimeCtx.profileDir.source}（不再硬编码 profiles\\web）`);
+  console.log(`文件状态：${existsSync(patchFile) ? '已存在' : '未发现——新机器需先安装 DSH 桌面端并启动过一次'}`);
+  console.log(`server 入口：${server.path}`);
+  console.log(`解释器：${runtimeCtx.launch.executable}（运行时 ${runtimeCtx.launch.runtime}）`);
+  console.log(`依据：${runtimeCtx.launch.reason}`);
   if (!server.exists) {
     console.log('  ! dist/mcp/server.js 不存在——请先 npm run build（或重装 swarmops 包）');
   }
+  console.log('');
+  console.log('为什么不再写 `command: node`（OB1/OB1b 实测）：');
+  console.log('  裸 node 在 Windows 上走系统 PATH，干净机器没有 Node 时 spawn 直接失败；');
+  console.log('  而宿主 failOnStartupError 默认 false ⇒ 宿主照常启动、十个工具静默缺失，日志里只有一条 warn。');
+  console.log('  本条目改为写死当前宿主运行时（Electron 宿主另带 ELECTRON_RUN_AS_NODE=1），零系统依赖。');
+  for (const warning of runtimeCtx.launch.warnings) console.log(`  ! ${warning}`);
   console.log('');
   console.log('把以下条目加进宿主配置文件顶部的 `- insert:` 列表（无则新建一个）：');
   console.log('');
@@ -980,7 +1022,18 @@ async function cmdRegister(args: string[]): Promise<number> {
   console.log('粘贴指引：条目插入 `- insert:` 之后、下一个顶层 `- id:` 之前，缩进与既有 mcp- 条目对齐');
   console.log('         （4 空格起，config 内层再缩 2）；serverName 即会话内工具前缀（mcp__swarmops__*）。');
   console.log('');
-  console.log('源码接入指引（0.1.5 仅 GitHub 开发预览，无耗时保证）：');
+  console.log('重复注册提醒（OB2.8）：');
+  const legacy = detectLegacyRegistration(patchFile);
+  if (!legacy.readable) {
+    console.log(`  [无法核实] ${legacy.unreadableReason}`);
+  } else if (legacy.present) {
+    console.log(`  [已存在] 第 ${legacy.lines.join(', ')} 行有手写 mcp-swarmops 条目——register 幂等，不会重复写入；`);
+    console.log('           升级条目请加 --force（原地替换并更新版本注释）。register 不会删除你的旧条目。');
+  } else {
+    console.log('  [无] 未发现手写的 mcp-swarmops 条目。');
+  }
+  console.log('');
+  console.log('源码接入指引（0.2.0 候选，仅 GitHub 开发预览，无耗时保证）：');
   console.log('  1. 源码安装：git clone https://github.com/linmeibao/swarmops.git → npm install → npm run build → npm link；');
   console.log('     尚未发布 npm/npx 分发；Node 声明 >=20.19，最低版本/冷安装/跨平台未验证，证据主要为 Windows 桌面 DSH；');
   console.log('  2. 手工部署并按角色加载 batch-dispatch-dsh / session-log-watch-dsh / session-handoff；PLAYBOOK 只作原理参考；');
@@ -1206,9 +1259,13 @@ async function cmdStatus(args: string[]): Promise<number> {
   }
 
   // SWARMOPS_HARNESS_LOG：测试注入口（假日志→mock DSH web，探针不依赖真实 DSH 运行时）；
-  // 未设置时走默认推导，生产行为零变化（与 mcp/server.ts 的注入点对齐）
+  // 未设置时走统一运行上下文（OB2.1：含 DSH_HOME 推导），与 mcp/server.ts 的注入点对齐。
   const harnessLogOverride = process.env['SWARMOPS_HARNESS_LOG'];
-  const auth = new DshAuth({ harnessLogPath: harnessLogOverride !== undefined && harnessLogOverride !== '' ? harnessLogOverride : undefined });
+  const auth = new DshAuth({
+    harnessLogPath: harnessLogOverride !== undefined && harnessLogOverride !== ''
+      ? harnessLogOverride
+      : resolveRuntimeContext().harnessLog.path,
+  });
   const sessions = new DshSessions(new DshRpc(auth));
   const all = await sessions.sessionList();
 
@@ -1512,6 +1569,579 @@ async function cmdWatch(args: string[]): Promise<number> {
   return /^RESULT:.*\bREAD_ERROR:/.test(result) ? 1 : 0;
 }
 
+/** ============ swarmops doctor ============ */
+
+/**
+ * cmdDoctor：只读环境诊断（OB2.2）。
+ *
+ * 为什么需要它：MCP 侧的诊断只能写进 stderr，而宿主日志桥只桥 warn/error，
+ * 用户在"插件装了但工具没了"时几乎没有可自查的入口。本命令把同一份事实
+ * （`core/runtime.ts` 的解析结果 + 原生依赖探针 + 重复注册扫描）打到 stdout，
+ * 且**不需要 MCP 可用**——这恰好是排查"server 起不来"时最需要的形态。
+ *
+ * 纪律：
+ *   - 只读：不写宿主配置、不改注册、不启动 server；
+ *   - 不泄凭据：不解析 token、不打印日志内容，只报路径与来源；
+ *   - 区分错误与未知：`verdict.errors` 是确定不可用，`verdict.unknown` 是无法核实。
+ *
+ * 退出码：0 = 无 error 级诊断；1 = 有 error 级诊断（供脚本/CI 判定）。
+ */
+async function cmdDoctor(args: string[]): Promise<number> {
+  let json = false;
+  for (const arg of args) {
+    if (arg === '--json') json = true;
+    else {
+      console.error(`doctor：未知参数 ${arg}（仅支持 --json）`);
+      return 2;
+    }
+  }
+
+  const ctx = resolveRuntimeContext();
+  const native = await probeNativeZstd();
+  const legacy = detectLegacyRegistration(ctx.patchFile.path);
+  const cliJs = join(dirname(fileURLToPath(import.meta.url)), 'cli.js');
+  const launcher = buildLauncherPayload(ctx, cliJs, SWARMOPS_VERSION);
+  const errors = ctx.diagnostics.filter((item) => item.severity === 'error');
+  const warnings = ctx.diagnostics.filter((item) => item.severity === 'warning');
+  const hostIdentified = ctx.host.dshHome !== null || ctx.host.profileDir !== null;
+  const unknown: string[] = [];
+  if (!hostIdentified) {
+    unknown.push(
+      '未收到任何宿主注入的 DSH_* 定位值（DSH_HOME / DSH_PROFILE / DSH_PROFILE_DIR 全空）：'
+      + '当前路径全部来自 SWARMOPS_* 覆盖或默认布局，无法证明连的是启动本进程的那个宿主。',
+    );
+  }
+
+  const report = {
+    schema: 'swarmops.doctor/1',
+    version: SWARMOPS_VERSION,
+    runtime: describeRuntimeContext(ctx),
+    native: {
+      packageName: native.packageName,
+      available: native.available,
+      binaryPath: native.binaryPath,
+      binaryMtime: native.binaryMtime,
+      code: native.code,
+      message: native.message,
+      nextSteps: native.nextSteps,
+    },
+    launcher,
+    registration: {
+      patchFile: ctx.patchFile.path,
+      legacyEntry: legacy,
+      note: legacy.present
+        ? '宿主 profile 里存在手写的 mcp-swarmops 条目（与插件 bundle 的条目可能重复）。'
+          + 'doctor 只报告，不删除也不改写；保留哪一种安装形态由用户决定。'
+        : '宿主 profile 里没有手写的 mcp-swarmops 条目（插件 bundle 条目在运行时插入，不写回该文件）。',
+    },
+    verdict: {
+      errors: errors.map((item) => ({ code: item.code, message: item.message, hint: item.hint })),
+      warnings: warnings.map((item) => ({ code: item.code, message: item.message, hint: item.hint })),
+      unknown,
+      usable: errors.length === 0,
+    },
+  };
+
+  if (json) {
+    console.log(JSON.stringify(report, null, 2));
+    return errors.length === 0 ? 0 : 1;
+  }
+
+  console.log(`SwarmOps 环境诊断（v${SWARMOPS_VERSION}，只读）`);
+  console.log('');
+  console.log('路径（来源 = 该路径是按哪条优先级得到的；exists = 当前是否真的存在）：');
+  const pathLines: Array<[string, { path: string; source: string; exists: boolean }]> = [
+    ['harness 根', ctx.harnessHome],
+    ['profile 目录', ctx.profileDir],
+    ['sessions 根', ctx.sessionsRoot],
+    ['宿主日志', ctx.harnessLog],
+    ['审计根', ctx.auditRoot],
+    ['profile patch', ctx.patchFile],
+  ];
+  for (const [label, value] of pathLines) {
+    console.log(`  ${label.padEnd(14)} ${value.exists ? '[ok]     ' : '[missing]'} ${value.path}`);
+    console.log(`  ${''.padEnd(14)} 来源：${value.source}`);
+  }
+  console.log('');
+  console.log('宿主注入（只记录宿主明确给了什么，不据此推断调用方身份）：');
+  console.log(`  DSH_HOME        ${ctx.host.dshHome ?? '(未注入)'}`);
+  console.log(`  DSH_PROFILE     ${ctx.host.profile ?? '(未注入)'}`);
+  console.log(`  DSH_PROFILE_DIR ${ctx.host.profileDir ?? '(未注入)'}`);
+  console.log(`  DSH_SESSION_ID  ${ctx.host.sessionId ?? '(未注入)'}`);
+  console.log(`  DSH_WEB_URL     ${ctx.host.webUrl ?? '(未注入)'}（已剥离 query，不含 token）`);
+  console.log('');
+  console.log('启动合同（交给独立 watcher 用，不依赖系统 PATH 上的 node）：');
+  console.log(`  运行时：${ctx.launch.runtime}（${ctx.launch.reason}）`);
+  console.log(`  可执行：${ctx.launch.executable}`);
+  console.log(`  环境键：${Object.keys(ctx.launch.env).sort().join(', ') || '(无)'}`);
+  console.log(`  CLI   ：${launcher.cliJs}`);
+  for (const warning of ctx.launch.warnings) console.log(`  ! ${warning}`);
+  console.log('');
+  console.log('原生依赖（@mongodb-js/zstd，看守与正文回取需要）：');
+  if (native.available) {
+    console.log(`  [ok] 已加载并可压缩往返；二进制 ${native.binaryPath ?? '(未解析到路径)'}（mtime ${native.binaryMtime ?? '未知'}）`);
+  } else {
+    console.log(`  [fail] ${native.code} ${native.message ?? ''}`);
+    for (const step of native.nextSteps) console.log(`         - ${step}`);
+  }
+  console.log('');
+  console.log('重复注册检查（只报告，不删除、不改写）：');
+  if (!legacy.readable) {
+    console.log(`  [无法核实] ${legacy.unreadableReason}`);
+  } else if (legacy.present) {
+    console.log(`  [存在] ${ctx.patchFile.path} 第 ${legacy.lines.join(', ')} 行有手写 mcp-swarmops 条目`);
+    console.log('         → 插件 bundle 也会插一条同 id 的条目，可能出现两套同名工具；保留哪一种由你决定。');
+  } else {
+    console.log('  [无] 未发现手写的 mcp-swarmops 条目');
+  }
+  console.log('');
+  const unknownText = unknown.length > 0 ? unknown.join('；') : '(无)';
+  console.log(`结论：${errors.length === 0 ? '无确定错误' : `${errors.length} 项错误`}；${unknown.length} 项无法核实。`);
+  for (const diagnostic of [...errors, ...warnings]) console.log(`  ${formatDiagnosticLine(diagnostic)}`);
+  if (unknown.length > 0) console.log(`  无法核实：${unknownText}`);
+  console.log('');
+  console.log('提示：本命令只读，不写宿主配置、不改注册、不启动 server；不解析 token，也不打印日志内容。');
+  return errors.length === 0 ? 0 : 1;
+}
+
+/** ============ swarmops launcher ============ */
+
+/**
+ * cmdLauncher：输出**可直接复制执行**的看守命令（OB2.4）。
+ *
+ * 为什么需要它：`skills/session-log-watch-dsh/SKILL.md` 里写的是裸 `swarmops watch --relay`
+ * （OB1 §5.2 实测）。本机能用是因为作者机上有 `E:\soft\npm-global` 的 junction + PATH；
+ * 用户把插件装进 profile 后，**任意工作区**并不保证 PATH 上有 `swarmops`（V2 §4.2）。
+ * 因此启动合同改成：由插件算出「解释器绝对路径 + CLI 绝对路径 + 必须的环境」，
+ * 拼成一条带引号的命令交给 watcher——不让模型猜安装路径，也不改全局 PATH。
+ *
+ * 参数边界（缺一个即停，与看守规程一致）：`--session-dir` / `--session-id` / `--cwd` / `--after-seq`。
+ *
+ * 输出三种形态（都只打印，不执行）：
+ *   - 默认：纯文本命令行（Windows cmd/PowerShell 均可直接粘贴）；
+ *   - `--json`：结构化的 launcher 载荷（供调度方程序化取用）；
+ *   - `--pwsh-background`：带 `run_in_background` 语义的 pwsh 片段说明（作业由调度方起）。
+ */
+function cmdLauncher(args: string[]): number {
+  let json = false;
+  const values = new Map<string, string>();
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--json') {
+      json = true;
+      continue;
+    }
+    if (arg === '--pwsh-background') {
+      // 说明性开关：不改变输出内容，只在文本形态追加后台作业提示。
+      values.set('__background', '1');
+      continue;
+    }
+    if (arg === '--session-dir' || arg === '--session-id' || arg === '--cwd' || arg === '--after-seq') {
+      const value = args[i + 1];
+      if (value === undefined || value === '') {
+        console.error(`launcher：${arg} 需要一个值`);
+        return 2;
+      }
+      values.set(arg, value);
+      i += 1;
+      continue;
+    }
+    console.error(`launcher：未知参数 ${arg}（支持 --session-dir/--session-id/--cwd/--after-seq/--json/--pwsh-background）`);
+    return 2;
+  }
+
+  const missing = ['--session-dir', '--session-id', '--cwd', '--after-seq'].filter((key) => !values.has(key));
+  if (missing.length > 0) {
+    console.error(`launcher：缺参数 ${missing.join(', ')}（看守合同的四个输入值缺一不可，不猜默认值）`);
+    return 2;
+  }
+  const afterSeqRaw = values.get('--after-seq') as string;
+  if (!/^-?\d+$/.test(afterSeqRaw)) {
+    console.error(`launcher：--after-seq 必须是整数（收到 "${afterSeqRaw}"）；冻结游标由调度方给出，不在这里推导`);
+    return 2;
+  }
+
+  const ctx = resolveRuntimeContext();
+  const cliJs = join(dirname(fileURLToPath(import.meta.url)), 'cli.js');
+  const launcher = buildLauncherPayload(ctx, cliJs, SWARMOPS_VERSION);
+  const command = [
+    launcher.watchPrefix,
+    '--session-dir', quoteArgForShell(values.get('--session-dir') as string),
+    '--session-id', quoteArgForShell(values.get('--session-id') as string),
+    '--cwd', quoteArgForShell(values.get('--cwd') as string),
+    '--after-seq', afterSeqRaw,
+    '--relay',
+  ].join(' ');
+
+  if (json) {
+    console.log(JSON.stringify({ ...launcher, command }, null, 2));
+    return 0;
+  }
+
+  console.log('SwarmOps 看守启动器（launcher）— 只打印，不执行');
+  console.log('');
+  console.log('可直接复制的命令（已按 shell 规则引用，空格/中文路径安全）：');
+  console.log('');
+  console.log(`  ${command}`);
+  console.log('');
+  console.log('启动合同：');
+  console.log(`  运行时    ${launcher.runtime}（${launcher.reason}）`);
+  console.log(`  可执行    ${launcher.executable}`);
+  console.log(`  CLI 入口  ${launcher.cliJs}`);
+  console.log(`  环境键    ${Object.keys(launcher.env).sort().join(', ') || '(无)'}`);
+  for (const warning of launcher.warnings) console.log(`  ! ${warning}`);
+  console.log('');
+  console.log('交给独立 watcher 的纪律（不变）：');
+  console.log('  - 用后台作业启动（pwsh 工具 + run_in_background: true），前台会撞命令超时；');
+  console.log('  - --after-seq 必须是调度方冻结的那个值，不许改成最新 lastSeq；');
+  console.log('  - 只启动一次；不改 --relay-slice/--relay-total/--idle-stall；');
+  console.log('  - relay 会派生子进程（stdio: pipe）并强制在棒界杀掉它——这需要能创建进程与管道；');
+  console.log('    实测 danger-full-access 下正常；其他沙箱预设下是否 EPERM 尚未验证（OB1 §5.3 挂账）。');
+  if (values.get('__background') === '1') {
+    console.log('');
+    console.log('后台作业形态：把上面那条命令原样作为 pwsh 的 command，并设置 run_in_background: true。');
+    console.log('不要包 start/& 等自建后台语法——作业 id 由工具返回，watcher 用它做 job_output。');
+  }
+  return 0;
+}
+
+/** ============ swarmops firstrun（OB3 首次体验，只读） ============ */
+
+/**
+ * cmdFirstRun：把 OB3 的五件事实（runId/落点、前置检查、授权说明、证据阶梯、任务模板）
+ * 做成**不需要开窗、不需要 MCP** 的命令，供主窗、文档与测试共用同一份实现。
+ *
+ * 子命令：
+ *   - `check`   前置检查（四态并列；缺前置/无法核实就不许开窗）
+ *   - `plan`    生成一次 demo 的落点计划（runId + 写入点 + Git 暴露面）
+ *   - `brief`   把 `plan` 的授权说明整段打印（首次写入前一次性说清的那五件事）
+ *   - `templates` 三个低风险模板 + 二次运行合同
+ *   - `recovery <scenario>` 挂起/拒绝/失败/无进展/停止后的提示卡
+ *   - `intent <文本>` 自然语言触发识别（中英文同一流程）
+ *
+ * 纪律：全部只读——**不建目录、不写文件、不开窗、不改宿主**。
+ * 唯一的"计划"是打印出来的字符串；真正写入由主窗在拿到授权后执行。
+ */
+async function cmdFirstRun(args: string[]): Promise<number> {
+  const sub = args[0];
+  if (sub === undefined) {
+    console.error('firstrun：需要子命令（check|plan|brief|templates|recovery|intent）');
+    return 2;
+  }
+  let json = false;
+  let cwd = process.cwd();
+  let modelRoute: { provider: string; model: string; reasoningEffort: string; source: string } | null = null;
+  let launcherCommand: string | null = null;
+  const positional: string[] = [];
+  for (let i = 1; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--json') {
+      json = true;
+      continue;
+    }
+    if (arg === '--cwd') {
+      const value = args[i + 1];
+      if (value === undefined || value === '') {
+        console.error('firstrun：--cwd 需要一个目录');
+        return 2;
+      }
+      cwd = resolve(value);
+      i += 1;
+      continue;
+    }
+    if (arg === '--provider' || arg === '--model' || arg === '--effort' || arg === '--model-source') {
+      const value = args[i + 1];
+      if (value === undefined || value === '') {
+        console.error(`firstrun：${arg} 需要一个值`);
+        return 2;
+      }
+      modelRoute ??= { provider: '', model: '', reasoningEffort: '', source: '' };
+      if (arg === '--provider') modelRoute.provider = value;
+      else if (arg === '--model') modelRoute.model = value;
+      else if (arg === '--effort') modelRoute.reasoningEffort = value;
+      else modelRoute.source = value;
+      i += 1;
+      continue;
+    }
+    if (arg === '--launcher') {
+      const value = args[i + 1];
+      if (value === undefined) {
+        console.error('firstrun：--launcher 需要一个值');
+        return 2;
+      }
+      launcherCommand = value;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--')) {
+      console.error(`firstrun：未知参数 ${arg}`);
+      return 2;
+    }
+    positional.push(arg);
+  }
+
+  if (sub === 'intent') {
+    const text = positional.join(' ');
+    if (text.trim() === '') {
+      console.error('firstrun intent：需要一段文本（例："用 SwarmOps 跑一个演示批次"）');
+      return 2;
+    }
+    const intent = matchDemoIntent(text);
+    if (json) {
+      console.log(JSON.stringify(intent, null, 2));
+      return intent.matched ? 0 : 1;
+    }
+    console.log(`匹配：${intent.matched ? '是' : '否'}${intent.kind === null ? '' : `（类别 ${intent.kind}）`}`);
+    if (intent.phrases.length > 0) console.log(`命中短语：${intent.phrases.join(' / ')}`);
+    console.log(`回应：${intent.acknowledgement}`);
+    return intent.matched ? 0 : 1;
+  }
+
+  if (sub === 'templates') {
+    if (json) {
+      console.log(JSON.stringify({ templates: TASK_TEMPLATES, secondRun: SECOND_RUN_CONTRACT }, null, 2));
+      return 0;
+    }
+    console.log('SwarmOps 换成你的任务 · 三个低风险模板（路径白名单与验收标准都可以改，但必须投递前写清）');
+    for (const [index, template] of TASK_TEMPLATES.entries()) {
+      console.log('');
+      console.log(`${index + 1}. ${template.title}（${template.id}）`);
+      console.log(`   用途：${template.intent}`);
+      console.log(`   白名单：${template.allowedPaths.join('；')}`);
+      console.log('   验收：');
+      for (const item of template.acceptance) console.log(`     - ${item}`);
+      console.log(`   风险：${template.risk}`);
+    }
+    console.log('');
+    console.log('二次运行合同：');
+    for (const line of SECOND_RUN_CONTRACT.split('\n')) console.log(`  ${line}`);
+    console.log('');
+    console.log('提示：`swarmops firstrun templates --json` 给出可程序化取用的同一份数据。');
+    return 0;
+  }
+
+  if (sub === 'recovery') {
+    const scenario = positional[0];
+    if (scenario === undefined) {
+      console.error(`firstrun recovery：需要场景名（${Object.keys(RECOVERY_CARDS).join('|')}）`);
+      return 2;
+    }
+    if (!(scenario in RECOVERY_CARDS)) {
+      console.error(`firstrun recovery：未知场景 "${scenario}"（可用：${Object.keys(RECOVERY_CARDS).join('|')}）`);
+      return 2;
+    }
+    const key = scenario as RecoveryScenario;
+    if (json) {
+      console.log(JSON.stringify(RECOVERY_CARDS[key], null, 2));
+      return 0;
+    }
+    console.log(renderRecovery(key));
+    return 0;
+  }
+
+  // check / plan / brief 都要先算出同一份计划（plan 是其余两者的基础）
+  const planned = planDemoRun({ cwd });
+  const exposure = detectRepoExposure(cwd);
+  const workspaceEmpty = (() => {
+    try {
+      const entries = readdirSync(cwd).filter((name) => name !== '.' && name !== '..');
+      return entries.length === 0;
+    } catch {
+      return null;
+    }
+  })();
+
+  if (sub === 'check') {
+    const ctx = resolveRuntimeContext();
+    const native = await probeNativeZstd();
+    const legacy = detectLegacyRegistration(ctx.patchFile.path);
+    const hostIdentified = ctx.host.dshHome !== null || ctx.host.profileDir !== null;
+    const cliJs = join(dirname(fileURLToPath(import.meta.url)), 'cli.js');
+    const launcher = buildLauncherPayload(ctx, cliJs, SWARMOPS_VERSION);
+
+    const checks: FirstRunCheck[] = [];
+    // ① 工作区
+    checks.push({
+      id: 'workspace',
+      label: '工作区可写且不是"子目录误用"',
+      state: planned.ok ? 'static-ok' : 'missing-prerequisite',
+      detail: planned.ok ? `cwd = ${planned.plan.cwd}` : planned.reason,
+      hint: planned.ok ? undefined : '在 DSH GUI 里用"添加工作区"打开真实项目根，再重试。',
+    });
+    // ② 宿主身份
+    checks.push({
+      id: 'host-identity',
+      label: '宿主定位值（DSH_HOME / profile）',
+      state: hostIdentified ? 'static-ok' : 'unverifiable',
+      detail: hostIdentified
+        ? `harness 根来源 ${ctx.harnessHome.source}；profile 来源 ${ctx.profileDir.source}`
+        : '未收到任何 DSH_* 定位值：当前路径来自覆盖或默认布局，无法证明连的是启动本进程的宿主。',
+      hint: hostIdentified ? undefined : '由宿主 bundle 正常启动时应当有；缺它说明 patch 的 env 没传回（或本命令不是宿主派生的）。',
+    });
+    // ③ 宿主日志（端口/token 唯一来源）
+    checks.push({
+      id: 'harness-log',
+      label: '宿主日志（RPC 端口/token 的唯一来源）',
+      state: ctx.harnessLog.exists ? 'static-ok' : 'missing-prerequisite',
+      detail: `${ctx.harnessLog.exists ? '存在' : '不存在'}：${ctx.harnessLog.path}`,
+      hint: ctx.harnessLog.exists ? undefined : '确认 DSH 至少启动过一次；本工具不会创建宿主数据目录。',
+    });
+    // ④ 原生依赖（看守/正文回取）
+    checks.push({
+      id: 'native-zstd',
+      label: '原生依赖 @mongodb-js/zstd（看守与正文回取需要）',
+      state: native.available ? 'static-ok' : 'missing-prerequisite',
+      detail: native.available
+        ? `可用：${native.binaryPath ?? '(未解析到路径)'}`
+        : `${native.code}：${native.message ?? ''}`,
+      hint: native.available ? undefined : '在宿主里按"逐包批准"安装该依赖；不要关闭全局安装脚本保护。',
+    });
+    // ⑤ 模型路由（必须由用户点名或从会话投影取；本命令不猜）
+    checks.push({
+      id: 'model-route',
+      label: '模型路由（provider / model / reasoningEffort）',
+      state: modelRoute === null ? 'unverifiable' : 'static-ok',
+      detail: modelRoute === null
+        ? '未提供：本命令不会从列表首条或作者默认值猜一个。'
+        : `${modelRoute.provider} / ${modelRoute.model} / ${modelRoute.reasoningEffort}（来源：${modelRoute.source || '未注明'}）`,
+      hint: modelRoute === null
+        ? '用 --provider/--model/--effort 点名，或让主窗从本会话投影的 modelSelection.lastUsed 取。'
+        : undefined,
+    });
+    // ⑥ 看守启动命令（launcher）
+    checks.push({
+      id: 'watcher-launcher',
+      label: '看守启动命令（launcher）',
+      state: launcherCommand === null ? 'unverifiable' : 'static-ok',
+      detail: launcherCommand ?? '未提供：演示需要它来派独立看守；缺它就不开窗。',
+      hint: launcherCommand === null
+        ? '先跑 swarmops launcher --session-dir ... --session-id ... --cwd ... --after-seq N，把输出原样交给本项。'
+        : undefined,
+    });
+    // ⑦ Git/隐私暴露面
+    checks.push({
+      id: 'repo-exposure',
+      label: '版本控制暴露面（.agents/ 是否被忽略）',
+      state: exposure.agentsIgnored === 'yes' ? 'static-ok' : exposure.agentsIgnored === 'no' ? 'unverifiable' : 'unverifiable',
+      detail: exposure.reason,
+      hint: exposure.agentsIgnored === 'no'
+        ? '本工具不会偷偷改忽略规则；若不愿这些文件进版本控制，请单独授权后自行添加规则。'
+        : undefined,
+    });
+    // ⑧ 重复注册（只报告）
+    checks.push({
+      id: 'duplicate-registration',
+      label: '重复注册（手写 mcp-swarmops 条目）',
+      state: !legacy.readable ? 'unverifiable' : legacy.present ? 'unverifiable' : 'static-ok',
+      detail: !legacy.readable
+        ? `无法读取宿主 patch：${legacy.unreadableReason}`
+        : legacy.present
+          ? `宿主 patch 第 ${legacy.lines.join(', ')} 行有手写条目：可能出现两套同名工具（只报告，不删不改）`
+          : '未发现手写条目',
+    });
+    // ⑨ 真实演示证据：**默认未跑过**，绝不因为其它项绿了就写成已验证
+    checks.push({
+      id: 'demo-evidence',
+      label: '最近一次真实演示',
+      state: 'not-run',
+      detail: '本命令没有执行任何演示，因此没有任何闭环证据。',
+      hint: '要拿到"演示通过"必须按证据阶梯走完四级（accepted → completed → 候选交付 → 核验通过）。',
+    });
+
+    const verdict = judgePreflight(checks);
+    if (json) {
+      console.log(JSON.stringify({
+        schema: 'swarmops.firstrun/1',
+        version: SWARMOPS_VERSION,
+        cwd: resolve(cwd),
+        workspaceEmpty,
+        checks,
+        verdict,
+        launcher: { cliJs: launcher.cliJs, watchPrefix: launcher.watchPrefix },
+      }, null, 2));
+      return verdict.mayOpenWindow ? 0 : 1;
+    }
+    console.log(`SwarmOps 首次运行前置检查（v${SWARMOPS_VERSION}，只读）`);
+    console.log('');
+    console.log(renderPreflightChecks(checks));
+    console.log('');
+    console.log(`结论：${verdict.summary}`);
+    if (!verdict.mayOpenWindow) {
+      console.log('');
+      console.log(renderRecovery('unmet-prerequisite'));
+    }
+    console.log('');
+    console.log('提示：本命令只读——不建目录、不写文件、不开窗、不改宿主；也不从任何列表首条猜模型。');
+    return verdict.mayOpenWindow ? 0 : 1;
+  }
+
+  if (!planned.ok) {
+    console.error(`firstrun ${sub}：${planned.reason}`);
+    return 2;
+  }
+  const plan = planned.plan;
+
+  if (sub === 'plan') {
+    const payload = {
+      schema: 'swarmops.demo-plan/1',
+      plan,
+      exposure,
+      workspaceEmpty,
+      contentSha256: sha256OfText(plan.content),
+      notes: [
+        'runId 由系统时钟 + 随机段生成，不接受模型起名。',
+        '目录/交接档已存在时会自动换新 runId；绝不覆盖、绝不删除既有文件。',
+        '不执行 init、不改既有 AGENTS.md、不复制用户级 skill、不 stage Git、不改忽略规则。',
+      ],
+    };
+    if (json) {
+      console.log(JSON.stringify(payload, null, 2));
+      return 0;
+    }
+    console.log('SwarmOps 演示落点计划（只读：本命令不创建任何目录/文件）');
+    console.log('');
+    console.log(`runId    ${plan.runId}`);
+    console.log(`工作区   ${plan.cwd}`);
+    console.log(`产物     ${plan.filePath}`);
+    console.log(`内容     ${JSON.stringify(plan.content)}（sha256=${sha256OfText(plan.content)}）`);
+    console.log(`交接档   ${plan.handoffPath}`);
+    console.log(`写入集   ${plan.writeSet.length} 个文件（除此之外不写任何文件）`);
+    console.log('');
+    console.log(`版本控制 ${exposure.reason}`);
+    if (workspaceEmpty !== null) console.log(`空工作区 ${workspaceEmpty ? '是（推荐）' : '否'}`);
+    console.log('');
+    console.log('下一步：swarmops firstrun brief（打印一次性授权说明）；真正写入要等用户确认。');
+    return 0;
+  }
+
+  if (sub === 'brief') {
+    if (modelRoute === null) {
+      console.error('firstrun brief：需要 --provider/--model/--effort（不接受猜默认值）与 --model-source');
+      return 2;
+    }
+    if (launcherCommand === null) {
+      console.error('firstrun brief：需要 --launcher（看守启动命令）；缺它属于"无法核实"，不会带着开窗');
+      return 2;
+    }
+    const briefing = buildAuthorizationBriefing({
+      plan,
+      modelRoute,
+      watcherLauncher: launcherCommand,
+      repoExposure: exposure,
+      workspaceEmpty,
+    });
+    if (json) {
+      console.log(JSON.stringify({ schema: 'swarmops.demo-brief/1', plan, briefing }, null, 2));
+      return 0;
+    }
+    console.log(briefing);
+    return 0;
+  }
+
+  console.error(`firstrun：未知子命令 "${sub}"（可用：check|plan|brief|templates|recovery|intent）`);
+  return 2;
+}
+
 /** ============ 命令分发 ============ */
 
 async function main(): Promise<number> {
@@ -1527,6 +2157,12 @@ async function main(): Promise<number> {
       return await cmdInit(argv.slice(1));
     case 'status':
       return await cmdStatus(argv.slice(1));
+    case 'doctor':
+      return await cmdDoctor(argv.slice(1));
+    case 'launcher':
+      return cmdLauncher(argv.slice(1));
+    case 'firstrun':
+      return await cmdFirstRun(argv.slice(1));
     case 'watch':
       return await cmdWatch(argv.slice(1));
     case 'register':

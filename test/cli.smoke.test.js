@@ -12,7 +12,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSyn
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { CLI_JS, MockDshServer, withCleanup, writeSyntheticV4Log, makeScratch, spawnCli, spawnNode, PKG_ROOT } from './helpers.mjs';
+import { CLI_JS, MockDshServer, withCleanup, writeSyntheticV4Log, makeScratch, spawnCli, spawnNode, PKG_ROOT, hostEnv } from './helpers.mjs';
 
 const FAKE_TEMPLATES_DIR = join(PKG_ROOT, 'test', 'fixtures', 'templates');
 
@@ -72,7 +72,7 @@ test('CLI help：三 skill 权威、游标/分态/退出码与注册风险文案
 
 test('CLI init：假模板填充 + 未知占位符保留 + 幂等 + 无模板回退内置', async () => {
   const scratch = makeScratch('cli-init');
-  const env = { ...process.env, SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR };
+  const env = hostEnv({ SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR });
 
   const projA = join(scratch, 'proj-A');
   const first = await spawnCli(['init', projA], env);
@@ -129,7 +129,7 @@ test('CLI init：假模板填充 + 未知占位符保留 + 幂等 + 无模板回
 
 test('CLI init 幂等重入：补缺不覆盖、guide-to-root 独立兑现', async () => {
   const scratch = makeScratch('cli-init-reentry');
-  const env = { ...process.env, SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR };
+  const env = hostEnv({ SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR });
 
   // 首次 init；完整二次 init 应保持已生成内容不变。
   const complete = join(scratch, 'complete');
@@ -181,7 +181,7 @@ test('CLI status：--cwd 过滤（mock DSH web；默认 cwd 零命中提示）',
   await mock.start(cwdA, cwdB);
   await withCleanup(async () => {
     const env = {
-      ...process.env,
+      ...hostEnv(),
       APPDATA: join(scratch, 'appdata'),
       SWARMOPS_HARNESS_LOG: join(scratch, 'harness.log'),
       SWARMOPS_AUDIT_DIR: join(scratch, 'audit'),
@@ -459,7 +459,7 @@ test('CLI register：默认只输出片段零写入；--write --yes 写伪造宿
     '',
   ].join('\n');
   writeFileSync(patchFile, original, 'utf8');
-  const env = { ...process.env, APPDATA: appData };
+  const env = hostEnv({ APPDATA: appData });
 
   // 默认输出：片段+五步指引，零写入
   const dry = await spawnCli(['register'], env);
@@ -477,7 +477,10 @@ test('CLI register：默认只输出片段零写入；--write --yes 写伪造宿
     assert.ok(dry.stdout.includes(token), `register 预览应包含 ${token}`);
   }
   assert.doesNotMatch(dry.stdout, /npm i -g swarmops|npx swarmops 零安装试用|装包后即可跑流水线|失败自动还原/);
-  assert.ok(dry.stdout.includes('node '), '启动形态应说明 node <dist>/mcp/server.js');
+  // OB2.3：启动形态说明改为"解释器绝对路径 + 运行时"，不再是裸 node
+  assert.ok(dry.stdout.includes('server 入口'), '应说明 server 入口路径');
+  assert.ok(dry.stdout.includes('解释器'), '应说明用哪个解释器启动');
+  assert.ok(dry.stdout.includes('不再写 `command: node`'), '应解释为何不再用裸 node');
   assert.equal(readFileSync(patchFile, 'utf8'), original, '默认模式不得改写宿主文件');
 
   // --write --yes：写入 + 备份 + 无 BOM + 中文锚点 + 顶层条目完好
@@ -510,7 +513,7 @@ test('CLI init（真实模板联测）：3.5a 交付模板填充 + PLAYBOOK 随�
   const scratch = makeScratch('cli-init-real');
   // 直接使用包内 templates/（真实模板，只读）+ 包根 docs/PLAYBOOK.md（联测真实交付物）
   const proj = join(scratch, 'proj-real');
-  const run = await spawnCli(['init', proj], { ...process.env, SWARMOPS_TEMPLATES_DIR: join(PKG_ROOT, 'templates') });
+  const run = await spawnCli(['init', proj], hostEnv({ SWARMOPS_TEMPLATES_DIR: join(PKG_ROOT, 'templates') }));
   assert.equal(run.code, 0, `init 退出码非 0：${run.stderr}`);
   const agents = join(proj, '.agents');
 
@@ -545,7 +548,7 @@ test('CLI init（真实模板联测）：3.5a 交付模板填充 + PLAYBOOK 随�
   assert.equal(existsSync(join(proj, '.gitignore')), false, '不擅建 gitignore');
   const generatedBefore = ['PLAN.md', 'AGENTS.md', 'HANDOFF.md', 'PLAYBOOK.md', 'README.md']
     .map((name) => [name, readFileSync(join(agents, name))]);
-  const again = await spawnCli(['init', proj], { ...process.env, SWARMOPS_TEMPLATES_DIR: join(PKG_ROOT, 'templates') });
+  const again = await spawnCli(['init', proj], hostEnv({ SWARMOPS_TEMPLATES_DIR: join(PKG_ROOT, 'templates') }));
   assert.equal(again.code, 0, again.stderr);
   for (const [name, bytes] of generatedBefore) {
     assert.deepEqual(readFileSync(join(agents, name)), bytes, `真实模板重入不覆盖 ${name}`);
@@ -561,20 +564,20 @@ test('CLI init（真实模板联测）：3.5a 交付模板填充 + PLAYBOOK 随�
   writeFileSync(join(proj2, 'AGENTS.md'), '# 项目根既有 AGENTS.md（用户资产，init 不得改动）\n', 'utf8');
   const ignoreSentinel = '# user-owned ignore\nprivate-data/\n';
   writeFileSync(join(proj2, '.gitignore'), ignoreSentinel, 'utf8');
-  const run2 = await spawnCli(['init', proj2], { ...process.env, SWARMOPS_TEMPLATES_DIR: join(PKG_ROOT, 'templates') });
+  const run2 = await spawnCli(['init', proj2], hostEnv({ SWARMOPS_TEMPLATES_DIR: join(PKG_ROOT, 'templates') }));
   assert.equal(run2.code, 0);
   assert.equal(existsSync(join(proj2, '.agents', 'AGENT_GUIDE.md')), true, '根有 AGENTS.md 时应落独立片段');
   assert.equal(existsSync(join(proj2, '.agents', 'AGENTS.md')), false, '根已有 AGENTS.md 时不得另建覆盖形态');
   assert.equal(readFileSync(join(proj2, 'AGENTS.md'), 'utf8'), '# 项目根既有 AGENTS.md（用户资产，init 不得改动）\n', '用户根 AGENTS.md 不得被改动');
   assert.equal(readFileSync(join(proj2, '.gitignore'), 'utf8'), ignoreSentinel, '真实模板 init 不修改用户 gitignore');
   assertEntryContract(readFileSync(join(proj2, '.agents', 'AGENT_GUIDE.md'), 'utf8'), '真实独立 guide 片段');
-  const rootRun = await spawnCli(['init', proj2, '--guide-to-root'], { ...process.env, SWARMOPS_TEMPLATES_DIR: join(PKG_ROOT, 'templates') });
+  const rootRun = await spawnCli(['init', proj2, '--guide-to-root'], hostEnv({ SWARMOPS_TEMPLATES_DIR: join(PKG_ROOT, 'templates') }));
   assert.equal(rootRun.code, 0, rootRun.stderr);
   const rootText = readFileSync(join(proj2, 'AGENTS.md'), 'utf8');
   assert.ok(rootText.startsWith('# 项目根既有 AGENTS.md（用户资产，init 不得改动）\n'), '真实根指引合并保留用户内容');
   assertEntryContract(rootText, '真实根指引');
   assert.equal((rootText.match(/## SwarmOps Agent Guide/g) ?? []).length, 1);
-  const rootAgain = await spawnCli(['init', proj2, '--guide-to-root'], { ...process.env, SWARMOPS_TEMPLATES_DIR: join(PKG_ROOT, 'templates') });
+  const rootAgain = await spawnCli(['init', proj2, '--guide-to-root'], hostEnv({ SWARMOPS_TEMPLATES_DIR: join(PKG_ROOT, 'templates') }));
   assert.equal(rootAgain.code, 0, rootAgain.stderr);
   assert.equal(readFileSync(join(proj2, 'AGENTS.md'), 'utf8'), rootText, '真实模板根指引同名节幂等');
   assert.equal(readFileSync(join(proj2, '.gitignore'), 'utf8'), ignoreSentinel, '根指引选项也不改 gitignore');
@@ -589,7 +592,7 @@ test('CLI register --write：非交互且未确认时拒绝（退出 2，不写�
   const patchFile = join(profilesDir, 'cordis.patch.yml');
   writeFileSync(patchFile, '# 伪造宿主（空 patch 层）\n', 'utf8');
   // PUBF R01：helper 会删除 undefined 键，noTTY 不得继承父环境的模拟 TTY 输入。
-  const env = { ...process.env, APPDATA: appData, SWARMOPS_TTY_INPUT: undefined };
+  const env = hostEnv({ APPDATA: appData, SWARMOPS_TTY_INPUT: undefined });
 
   const refused = await spawnCli(['register', '--write'], env, { timeoutMs: 15_000 });
   assert.equal(refused.code, 2, '非交互未确认必须拒绝');
@@ -630,7 +633,7 @@ for (const inheritedTTY of ['y', 'yes', 'n', 'q']) {
 
 test('CLI init --guide-to-root：三态幂等（无根创建/有追加/同名节跳过）+ 默认行为不变 + 无 BOM', async () => {
   const scratch = makeScratch('cli-init-guide-root');
-  const env = { ...process.env, SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR };
+  const env = hostEnv({ SWARMOPS_TEMPLATES_DIR: FAKE_TEMPLATES_DIR });
   const { writeFileSync } = await import('node:fs');
 
   // 态 1：根无 AGENTS.md → 创建并写入
@@ -721,7 +724,7 @@ async function makeRegisterHost(label) {
     '',
   ].join('\n');
   writeFileSync(patchFile, original, 'utf8');
-  return { env: { ...process.env, APPDATA: appData }, patchFile, original };
+  return { env: hostEnv({ APPDATA: appData }), patchFile, original };
 }
 
 test('CLI register TTY 问答（mock 注入）：y → 走六要素写入链（备份/无 BOM/中文锚点/幂等）', async () => {

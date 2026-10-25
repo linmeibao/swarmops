@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 
-import { SERVER_JS, MOCK_TOKEN, MockDshServer, withCleanup, withMockProbe, writeDesktopStorage, writeSyntheticV4Log } from './helpers.mjs';
+import { SERVER_JS, MOCK_TOKEN, MockDshServer, hostEnv, withCleanup, withMockProbe, writeDesktopStorage, writeSyntheticV4Log } from './helpers.mjs';
 
 // 本文件的运行产物遵循调用方标准 TEMP/TMP 隔离；不改共享 helper。
 const makeScratch = (label) => mkdtempSync(join(tmpdir(), `swarmops-${label}-`));
@@ -35,7 +35,7 @@ class McpProbe extends StdioProbe {
   }
 }
 
-test('stdio 探针多连：initialize → tools/list(十工具) → sessionList(mock) → sessionLastReply/sessionTurnRange(fixture) → sessionAnswerQuestion(D40 防呆)', { timeout: FIRST_CASE_TOTAL_MS }, async (t) => {
+test('stdio 探针多连：initialize → tools/list(十二工具) → sessionList(mock) → sessionLastReply/sessionTurnRange(fixture) → sessionAnswerQuestion(D40 防呆)', { timeout: FIRST_CASE_TOTAL_MS }, async (t) => {
   // 10s 总预算从 setup 前起算；7.5s 工作窗口 + 2.5s close/stop/调度预留。
   // 4s 首握手是原失败 2s 的有限余量，不是已测得纯启动时间；其它 request 仍最多 2s。
   const budget = new FirstStdioBudget();
@@ -47,7 +47,7 @@ test('stdio 探针多连：initialize → tools/list(十工具) → sessionList(
     await mock.start(cwdA, join(scratch, 'projB'));
     budget.remainingMs(); // start 晚到不得在 deadline 后构造子进程。
     const env = {
-      ...process.env,
+      ...hostEnv(),
       APPDATA: appData,
       SWARMOPS_HARNESS_LOG: join(scratch, 'harness.log'),
       SWARMOPS_AUDIT_DIR: join(scratch, 'audit'),
@@ -68,12 +68,14 @@ test('stdio 探针多连：initialize → tools/list(十工具) → sessionList(
     assert.ok(typeof init.result.serverInfo.version === 'string');
     probe.notify('notifications/initialized', {});
 
-    // ② tools/list：流水线十工具在位（sessionWatch 默认不暴露，见文件末尾的暴露边界测试）
+    // ② tools/list：流水线十二工具在位（sessionWatch 默认不暴露，见文件末尾的暴露边界测试）
+    // OB3.3/OB3.5 起增两件**只读**工具：sessionFirstRunCheck（前置检查）与 sessionDemoVerify（产物核验 +
+    // 证据阶梯）。它们不写任何东西，进默认集不会诱使模型误发写动作；反之缺了它们，模型只能"凭感觉"开窗。
     const tools = await request('tools/list', {});
     const names = tools.result.tools.map((t) => t.name);
     assert.deepEqual(
       [...names].sort(),
-      ['sessionOpen', 'sessionCreate', 'sessionAnswerQuestion', 'sessionLastReply', 'sessionList', 'sessionPrompt', 'sessionRename', 'sessionSelectModel', 'sessionSetPermission', 'sessionTurnRange'].sort(),
+      ['sessionOpen', 'sessionCreate', 'sessionAnswerQuestion', 'sessionFirstRunCheck', 'sessionDemoVerify', 'sessionLastReply', 'sessionList', 'sessionPrompt', 'sessionRename', 'sessionSelectModel', 'sessionSetPermission', 'sessionTurnRange'].sort(),
     );
 
     // ③ sessionList：走 mock HTTP（auth 建会话+RPC 信封），两条 mock 会话
@@ -188,7 +190,7 @@ test('工具分发异常统一为脱敏 isError 结果并记 error 审计，且�
   const auditDir = join(scratch, 'audit');
   const exceptionMarker = 'synthetic-exception-marker';
   const env = {
-    ...process.env,
+    ...hostEnv(),
     APPDATA: join(scratch, 'appdata'),
     SWARMOPS_HARNESS_LOG: join(scratch, 'harness.log'),
     SWARMOPS_AUDIT_DIR: auditDir,
@@ -294,7 +296,7 @@ test('sessionOpen：一次调用把窗开到可用；预演不触上游写、真
   mock.rpcOk = true; // 写类 RPC 回成功信封（默认 404 是留给"异常路径"用例的）
 
   const env = {
-    ...process.env,
+    ...hostEnv(),
     APPDATA: join(scratch, 'appdata'),
     SWARMOPS_HARNESS_LOG: join(scratch, 'harness.log'),
     SWARMOPS_AUDIT_DIR: join(scratch, 'audit'),
@@ -392,7 +394,7 @@ test('sessionOpen 部分失败保留恢复事实但不泄露哨兵异常正文',
       originalHandle(req, res);
     };
     const auditDir = join(scratch, 'audit');
-    const env = { ...process.env, APPDATA: join(scratch, 'appdata'), SWARMOPS_HARNESS_LOG: join(scratch, 'harness.log'), SWARMOPS_AUDIT_DIR: auditDir };
+    const env = { ...hostEnv(), APPDATA: join(scratch, 'appdata'), SWARMOPS_HARNESS_LOG: join(scratch, 'harness.log'), SWARMOPS_AUDIT_DIR: auditDir };
     mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
     writeWorkspaceMap(join(env.APPDATA, 'dsh-desktop', 'harness'), { byCwd: { [cwd.toLowerCase()]: 'workspace-test' } });
     const probe = new McpProbe(env);
@@ -439,7 +441,7 @@ test('workspace 解析三态：缓存命中 / GUI 桥接命中并自动落缓存
   const harnessHome = join(appData, 'dsh-desktop', 'harness');
   const profileDir = join(harnessHome, 'profiles', 'web');
   const env = {
-    ...process.env,
+    ...hostEnv(),
     APPDATA: appData,
     SWARMOPS_HARNESS_LOG: join(scratch, 'harness.log'),
     SWARMOPS_AUDIT_DIR: join(scratch, 'audit'),
@@ -581,7 +583,7 @@ test('IT01/C03: sessionOpen 只聚合原始权限检查和实际模型，不裁�
     };
     const harnessHome = join(scratch, 'harness');
     const env = {
-      ...process.env, APPDATA: join(scratch, 'appdata'),
+      ...hostEnv(), APPDATA: join(scratch, 'appdata'),
       SWARMOPS_HARNESS_HOME: harnessHome, SWARMOPS_PROFILE_DIR: join(scratch, 'profile'),
       SWARMOPS_SESSIONS_ROOT: join(scratch, 'sessions'), SWARMOPS_DISABLE_REMOTE_EVENTS: '1',
       SWARMOPS_HARNESS_LOG: join(scratch, 'harness.log'), SWARMOPS_AUDIT_DIR: join(scratch, 'audit'),
@@ -738,7 +740,7 @@ test('IT03/C04: 合成 waterfall 多题完整性——非法零提交、原 pend
     });
   });
   const env = {
-    ...process.env, APPDATA: join(scratch, 'appdata'),
+    ...hostEnv(), APPDATA: join(scratch, 'appdata'),
     SWARMOPS_HARNESS_HOME: join(scratch, 'harness'), SWARMOPS_PROFILE_DIR: join(scratch, 'profile'),
     SWARMOPS_SESSIONS_ROOT: join(scratch, 'sessions'), SWARMOPS_DISABLE_REMOTE_EVENTS: '0',
     SWARMOPS_HARNESS_LOG: join(scratch, 'harness.log'), SWARMOPS_AUDIT_DIR: join(scratch, 'audit'),
@@ -839,7 +841,7 @@ function readAudit(auditDir) {
 /** IT06 统一注入环境：全部指向临时目录，远端事件流关掉（本组用例不涉及挂起卡片） */
 function deliveryEnv(scratch) {
   return {
-    ...process.env,
+    ...hostEnv(),
     APPDATA: join(scratch, 'appdata'),
     SWARMOPS_HARNESS_HOME: join(scratch, 'harness'),
     SWARMOPS_PROFILE_DIR: join(scratch, 'profile'),

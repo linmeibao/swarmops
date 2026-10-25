@@ -273,3 +273,223 @@ export function resolveWorkspaceIdByCwd(
   if (stored !== undefined) return stored;
   return lookupBridgedWorkspace(profileDir, cwd, sessionCwds);
 }
+
+/** ============ 逐来源诊断（OB2.6：错误分类，不再把三种情况混成一句） ============ */
+
+/**
+ * 单路来源的解析结论。
+ *
+ * 为什么必须分开：原实现把「缺失 / 结构无效 / 候选有歧义」三种情况**混成一句报错**
+ * （OB1 §4.4 实测 `server.ts:320-332`），用户看不出到底是"没在 GUI 加过工作区"
+ * 还是"加了但实现有 bug"。分类之后，缺前置能指路，已满足前置仍失败则直接指向实现问题。
+ */
+export type WorkspaceSourceState =
+  | 'hit'          // 唯一命中
+  | 'missing'      // 文件/目录不存在（典型：GUI 从未添加过工作区）
+  | 'invalid'      // 文件存在但结构无效（JSON 坏 / 字段缺失）
+  | 'unit-mismatch'// 后端存储是别的单元（unit.name 不符）
+  | 'ambiguous'    // 有多个不同 workspaceId 指向同一 cwd
+  | 'no-match'     // 结构正常但没有该 cwd 的条目
+  | 'unavailable'; // 读取本身失败（权限等）
+
+/** 单路来源的诊断结果 */
+export interface WorkspaceSourceDiagnosis {
+  source: 'cache' | 'store' | 'bridge';
+  /** 该路看到的文件路径（bridge 为 desktop-storage.json） */
+  file: string;
+  state: WorkspaceSourceState;
+  /** 命中的 workspaceId（state='hit' 时） */
+  workspaceId?: string;
+  /** 歧义时的全部候选（state='ambiguous' 时） */
+  candidates?: string[];
+  /** 该路里与目标 cwd "接近"的条目（末级目录名相同 / 仅大小写或尾分隔符不同），供报错直接展示 */
+  nearMatches: Array<{ workspaceId: string; path: string }>;
+  /** 该路的条目总数（0 说明根本没数据，比"没命中"更可解释） */
+  entryCount: number;
+  /** 人类可读的一句话（进报错正文） */
+  detail: string;
+}
+
+/** 归一后的"末级目录名"，用于 near-match 提示 */
+function lastSegment(value: string): string {
+  return normCwd(value).split('\\').filter((part) => part !== '').pop() ?? '';
+}
+
+/**
+ * 在候选集里找与目标 cwd "接近"的条目，供报错直接列出候选。
+ *
+ * 三种接近形态（都出现过在真实误用里）：
+ *   1. 精确相等（只差大小写/尾分隔符）——Windows 口径下其实已命中，列出便于核对；
+ *   2. **条目是目标的祖先**：用户把子目录当项目根传进来了（最常见）；
+ *   3. 条目与目标**末级目录名相同**：同一项目在别的父目录下有一份（拷贝/迁移）。
+ */
+function collectNearMatches(
+  entries: Array<{ workspaceId: string; path: string }>,
+  cwd: string,
+): Array<{ workspaceId: string; path: string }> {
+  const target = normCwd(cwd);
+  const targetLast = lastSegment(cwd);
+  return entries.filter((entry) => {
+    const value = normCwd(entry.path);
+    if (value === target) return true;
+    // 条目是目标的祖先目录（用户传了子目录）
+    if (target.startsWith(`${value}\\`)) return true;
+    // 目标是条目的祖先（用户传了上级目录）
+    if (value.startsWith(`${target}\\`)) return true;
+    return targetLast !== '' && lastSegment(entry.path) === targetLast;
+  });
+}
+
+/**
+ * 后端权威存储的逐路诊断（D48 来源）。
+ * 与 `lookupBackendWorkspace` 的区别：那个只回"唯一命中或 undefined"，
+ * 这个把**为什么没命中**分类报出来（缺失/坏结构/别家单元/歧义/无匹配）。
+ */
+export function diagnoseBackendWorkspaceStore(harnessHome: string, cwd: string): WorkspaceSourceDiagnosis {
+  const file = join(harnessHome, STORE_DIR, STORE_FILE);
+  const base: WorkspaceSourceDiagnosis = {
+    source: 'store',
+    file,
+    state: 'no-match',
+    nearMatches: [],
+    entryCount: 0,
+    detail: '',
+  };
+  if (!existsSync(file)) {
+    return { ...base, state: 'missing', detail: '后端工作区存储不存在（宿主从未写入过工作区）' };
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return { ...base, state: 'invalid', detail: '后端工作区存储不是合法 JSON' };
+  }
+  if (!isRecord(raw)) return { ...base, state: 'invalid', detail: '后端工作区存储顶层不是对象' };
+  if (Object.hasOwn(raw, 'unit')) {
+    const unit = raw['unit'];
+    if (isRecord(unit) && Object.hasOwn(unit, 'name') && unit['name'] !== STORE_UNIT_NAME) {
+      return {
+        ...base,
+        state: 'unit-mismatch',
+        detail: `后端工作区存储的 unit.name=${String(unit['name'])}，不是 '${STORE_UNIT_NAME}'（读到了别的存储单元）`,
+      };
+    }
+  }
+  const tables = raw['tables'];
+  if (!isRecord(tables) || !Object.hasOwn(tables, 'workspaces') || !isRecord(tables['workspaces'])) {
+    return { ...base, state: 'invalid', detail: '后端工作区存储缺少 tables.workspaces 对象' };
+  }
+  const entries = readBackendWorkspaceStore(harnessHome).workspaces;
+  const target = normCwd(cwd);
+  const hits = [...new Set(entries.filter((entry) => normCwd(entry.path) === target).map((entry) => entry.workspaceId))];
+  const nearMatches = collectNearMatches(entries, cwd);
+  if (hits.length === 1) {
+    return { ...base, state: 'hit', workspaceId: hits[0], nearMatches, entryCount: entries.length, detail: '唯一命中' };
+  }
+  if (hits.length > 1) {
+    return {
+      ...base,
+      state: 'ambiguous',
+      candidates: hits,
+      nearMatches,
+      entryCount: entries.length,
+      detail: `同一路径对应 ${hits.length} 个不同 workspaceId（歧义，不猜）`,
+    };
+  }
+  return {
+    ...base,
+    nearMatches,
+    entryCount: entries.length,
+    detail: entries.length === 0
+      ? '后端工作区存储里没有任何有效条目'
+      : `后端工作区存储有 ${entries.length} 个条目，但没有一个 path 等于该 cwd`,
+  };
+}
+
+/** GUI 排序表桥接的逐路诊断 */
+export function diagnoseStorageBridge(
+  profileDir: string,
+  cwd: string,
+  sessionCwds: Map<string, string>,
+): WorkspaceSourceDiagnosis {
+  const file = join(profileDir, 'desktop-storage.json');
+  const base: WorkspaceSourceDiagnosis = {
+    source: 'bridge',
+    file,
+    state: 'no-match',
+    nearMatches: [],
+    entryCount: 0,
+    detail: '',
+  };
+  if (!existsSync(file)) {
+    return { ...base, state: 'missing', detail: 'GUI 排序表文件不存在（前端从未落盘过会话顺序）' };
+  }
+  const bridge = readStorageBridge(profileDir, sessionCwds);
+  const entries: Array<{ workspaceId: string; path: string }> = [];
+  for (const workspace of bridge.workspaces) {
+    for (const value of workspace.cwds) entries.push({ workspaceId: workspace.workspaceId, path: value });
+  }
+  if (entries.length === 0) {
+    return {
+      ...base,
+      state: 'no-match',
+      detail: 'GUI 排序表里没有可用条目（纯 API 建的会话不进该表；前端只在"存过会话顺序"时才写键）',
+    };
+  }
+  const target = normCwd(cwd);
+  const hits = [...new Set(entries.filter((entry) => normCwd(entry.path) === target).map((entry) => entry.workspaceId))];
+  const nearMatches = collectNearMatches(entries, cwd);
+  if (hits.length === 1) {
+    return { ...base, state: 'hit', workspaceId: hits[0], nearMatches, entryCount: entries.length, detail: '唯一命中' };
+  }
+  if (hits.length > 1) {
+    return {
+      ...base,
+      state: 'ambiguous',
+      candidates: hits,
+      nearMatches,
+      entryCount: entries.length,
+      detail: `桥接里同一 cwd 对应 ${hits.length} 个不同 workspaceId（歧义，不猜）`,
+    };
+  }
+  return {
+    ...base,
+    nearMatches,
+    entryCount: entries.length,
+    detail: `桥接有 ${entries.length} 条 cwd 记录，但没有一条等于该 cwd`,
+  };
+}
+
+/** 缓存层的逐路诊断（缓存是 SwarmOps 自己的产物，坏掉只影响"省一次解析"） */
+export function diagnoseWorkspaceCache(harnessHome: string, cwd: string): WorkspaceSourceDiagnosis {
+  const file = join(harnessHome, MAP_FILE);
+  const base: WorkspaceSourceDiagnosis = {
+    source: 'cache',
+    file,
+    state: 'no-match',
+    nearMatches: [],
+    entryCount: 0,
+    detail: '',
+  };
+  if (!existsSync(file)) return { ...base, state: 'missing', detail: '缓存文件不存在（首次解析属正常）' };
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return { ...base, state: 'invalid', detail: '缓存文件不是合法 JSON（下次成功解析会重写）' };
+  }
+  const map = parseWorkspaceMap(raw);
+  if (map === null) return { ...base, state: 'invalid', detail: '缓存结构无效（缺少 byCwd 或值不是非空字符串）' };
+  const entries = Object.entries(map.byCwd).map(([key, workspaceId]) => ({ workspaceId, path: key }));
+  const hit = map.byCwd[normCwd(cwd)];
+  const nearMatches = collectNearMatches(entries, cwd);
+  if (hit !== undefined) {
+    return { ...base, state: 'hit', workspaceId: hit, nearMatches, entryCount: entries.length, detail: '唯一命中' };
+  }
+  return {
+    ...base,
+    nearMatches,
+    entryCount: entries.length,
+    detail: entries.length === 0 ? '缓存为空' : `缓存有 ${entries.length} 条记录，但没有该 cwd`,
+  };
+}

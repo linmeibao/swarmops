@@ -49,11 +49,11 @@ flowchart TB
 
 Key separation / 关键分界：**the watcher reads, the chief verifies, the human authorizes.** / **看守只读，总调度核验，人做授权。** A worker asking a question stops and surfaces it in its reply; it never pops a decision card in another window. / 执行窗有新问题就正文停轮，不在别窗弹卡。
 
-![SwarmOps roles lineup](<assets/roles-lineup.png>)
+![SwarmOps roles lineup](<assets/roles-lineup.opt.jpg>)
 
 *The cast: maintainer, dispatcher foreman (core), workers, and the owl watcher — wings never touch keyboards. / 角色阵容：维护者、工头（核心）、worker 们与阿鸮看守——翅膀绝不碰键盘。*
 
-![SwarmOps section divider](<assets/divider-grid.png>)
+![SwarmOps section divider](<assets/divider-grid.opt.jpg>)
 
 ## 2. One batch round / 一批次的一轮
 

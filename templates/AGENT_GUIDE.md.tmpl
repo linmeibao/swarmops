@@ -30,8 +30,8 @@
 
 ### 工具清单
 
-- **MCP 工具**（DSH 宿主注册后可用，默认暴露十个）：`sessionOpen` / `sessionCreate` / `sessionSelectModel` / `sessionRename` / `sessionSetPermission` / `sessionPrompt`（返回含 sessionDir） / `sessionAnswerQuestion`（先由主窗口取得用户真实选择，成功看 answered，不代选或重复回投） / `sessionList`（按 cwd/sessionId 等过滤） / `sessionLastReply`（只取最新轮） / `sessionTurnRange`（指定 seq 区间）；`sessionWatch` 默认不暴露，不是流水线必经步骤；持续看守走独立 watcher 的 CLI `watch --relay`；
-- **CLI**：`{{CLI_NAME}}`（init / status / watch / register）；
+- **MCP 工具**（DSH 宿主注册后可用，默认暴露十二个）：`sessionOpen` / `sessionCreate` / `sessionSelectModel` / `sessionRename` / `sessionSetPermission` / `sessionPrompt`（返回含 sessionDir） / `sessionAnswerQuestion`（先由主窗口取得用户真实选择，成功看 answered，不代选或重复回投） / `sessionList`（按 cwd/sessionId 等过滤） / `sessionLastReply`（只取最新轮） / `sessionTurnRange`（指定 seq 区间） / `sessionFirstRunCheck`（首次运行前置检查，只读；缺前置或无法核实就不开窗） / `sessionDemoVerify`（演示产物核验 + 四级证据阶梯，只读；只有四级全到才可称"演示通过"）；`sessionWatch` 默认不暴露，不是流水线必经步骤；持续看守走独立 watcher 的 CLI `watch --relay`；
+- **CLI**：`{{CLI_NAME}}`（init / status / watch / register / doctor / launcher / firstrun）；
 - 看守参数事实：`--stall` 默认 180，无未闭环 tool/call 才收敛 STALLED；`--idle-stall` 普通默认 240、relay 默认 0，两者不同。普通 `--deadline` ∈(0,900] 秒（默认 280）；idle-stall 为 0 关闭或 (0,870] 且短于本段；`--relay` 默认单棒 300 秒 / 总墙钟 2400 秒，与 deadline/once 互斥。参数事实不授权 watcher 改参（[PLAYBOOK §6]({{PLAYBOOK_PATH}})）。
 
 ### 规程指针（先加载现行入口）

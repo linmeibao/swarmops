@@ -3,6 +3,8 @@ dist/
 *.log
 .env
 .DS_Store
+# 打包产物（npm pack 生成，分发走 Release/npm，不入库）
+*.tgz
 # IDE 本地产物（各编辑器/工具链自动生成，永不入库）
 .idea/
 .vscode/

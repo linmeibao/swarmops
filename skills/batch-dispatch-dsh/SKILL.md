@@ -1,6 +1,6 @@
 ---
 name: batch-dispatch-dsh
-description: DSH + SwarmOps MCP 多会话批次总调度。用户要求批次派发、流水线推进或继续下一批时使用；用 SwarmOps MCP 开窗、设模型权限、冻结游标、投递任务，再派独立 watcher（CLI watch --relay）看守，随后立即交还主对话待命。默认串行；用户明示授权并行时按 skill 内「并行模式」节执行。不使用 Playwright 开仓。
+description: DSH + SwarmOps MCP 多会话批次总调度，兼首次体验（演示）入口。用户要求批次派发、流水线推进、继续下一批，或说「演示 / 试跑 / 跑个 demo / 跑一批 / 帮我看守 / demo / run a batch / watch it」时使用；用 SwarmOps MCP 开窗、设模型权限、冻结游标、投递任务，再派独立 watcher（CLI watch --relay）看守，随后立即交还主对话待命。首次体验必须先做前置检查与一次性授权说明，未满足前置不开窗。默认串行；用户明示授权并行时按 skill 内「并行模式」节执行。不使用 Playwright 开仓。
 ---
 
 # SwarmOps 总调度
@@ -23,11 +23,72 @@ description: DSH + SwarmOps MCP 多会话批次总调度。用户要求批次派
 10. 开窗**不传权限**：`sessionOpen` 无 `preset` 参数，server 固定把新窗设为完全控制（`danger-full-access`，常量默认）——2026-10-18 实测 `workspace-write` 会使沙箱 `grantWrite` ACL 授予被系统拒（Win32 5）、worker 的 pwsh 通道全瘫。确需其他权限只有用户点名，事后用零件 `sessionSetPermission` 改。
 11. **你想做的事不在本流程表里** → 停下问用户，不要自己加步骤；下文已定义的、获无人值守授权的常规运行判断属于流程内，不据此新增审批，也不借此增加操作。
 
+## 首次体验 / 演示批次（OB3，2026-10-25 立；本节是**唯一**的首次运行规程）
+
+触发说法（中英文都进这条流程，不要求用户记命令）：演示、试跑、跑个演示、跑一下 demo、
+`demo`、`try it`、`show me a demo`；跑一批 / 开一批 / `run a batch`；帮我看守 / 盯一下 / `watch it`。
+命令入口等价：`/swarmops check`（检查）· `/swarmops guide`（说明）。
+
+**流程（严格按序；前一步没过，不进下一步）**
+
+| # | 动作 | 调用 | 过关证据 |
+|---|---|---|---|
+| 1 | 前置检查 | `sessionFirstRunCheck({cwd, sessionId?, provider?, model?, reasoningEffort?, watcherLauncher?})`（**只读，无确认门**） | 返回 `verdict.mayOpenWindow: true`；同时拿到 `demoPlan`（runId + writeSet）与 `launcher.watchPrefix` |
+| 2 | 拿模型路由 | 用户点名 → 直接传；否则传 `sessionId` 让它从**本会话投影**取 | 返回 `model-route` 项为「静态检查通过」且 `source` 写明来源 |
+| 3 | 一次授权说明 | 把 `demoPlan` + 模型路由 + launcher + 风险整段讲给用户（见下「必须说清的五件事」） | 用户明确同意（"可以/开始/ok"） |
+| 4 | 开窗 | `sessionOpen`（先 `dry_run:true` 再 `confirm:true`） | 四值一致（见流程表第 2 步） |
+| 5 | 冻游标 → 投递 | `afterSeq = -1`（新空窗）；`sessionPrompt({mode:'queue', confirm:true})` | `executed: true` + `sessionDir` + `deliveryState` |
+| 6 | 派看守 | subagent + `session-log-watch-dsh` + **launcher 给的整串命令** | subagent id（记为 `watcherJobId` 来源） |
+| 7 | 收口核验 | `sessionDemoVerify({runId, cwd, workerSessionId, watcherJobId, frozenAfterSeq, turnEndSeq, turnEndKind, deliveryState, workerTurnStartMs})` | `evidence.canClaimVerified: true` 才可称"本次演示通过" |
+
+**第 1 步不过就不开窗**（硬规则，不是建议）：
+
+- `mayOpenWindow: false` ⇒ **禁止**调 `sessionOpen`。按返回里的 `verdict.blockers` / `verdict.unknowns`
+  逐条讲给用户：缺前置的给可执行下一步；无法核实的**请用户就那几项点名**，不替他决定、不猜着放行。
+- 常见缺前置：工作区没在 GUI 里添加过（→ 让用户在 GUI 添加真实项目根，不要让他手改 JSON/UUID）、
+  宿主日志缺失、`@mongodb-js/zstd` 不可用（→ 逐包批准，不关闭全局安装脚本保护）、
+  没有模型路由（→ 请用户点名，**不用作者默认值、不取 `sessionList` 首条**）。
+- 前置检查**只读**：它不建目录、不写文件、不开窗。别把它当"已经开始了"。
+
+**必须说清的五件事（一次性说清，之后不再逐步追问）**
+
+1. 会开 **1 个** worker 窗 + 派 **1 个**独立 watcher；
+2. 会写哪些本地文件——逐条念 `demoPlan.writeSet`（产物 + 交接档），并说明"除此之外不写任何文件"；
+3. 用哪条模型路由（provider / model / reasoningEffort）+ **来源**（用户点名 or 本会话 lastUsed）+ 可能费用
+   （**不编造金额**：说明真实计费、演示只有一轮极短任务）；
+4. worker 权限固定 `danger-full-access`，并明说**它不是文件系统沙箱**（上下文隔离 ≠ 文件/进程隔离）；
+5. 看守怎么启动（launcher 那一串），以及 `repo-exposure` 的结论（`.agents/` 是否会被 git 看到）。
+
+**明确不做**：不执行 `init`、不改既有 `AGENTS.md`、不复制用户级 skill、不 stage Git、
+不改忽略规则、不删除任何文件、不覆盖既有文件、不动宿主配置。
+
+**runId 与落点**：runId 只由 `demoPlan` 给出（`<yyyyMMdd-HHmmss>-<6位随机>`），
+**禁止**自己起名、禁止改目录、禁止复用上一次的 runId。落点是 `<cwd>\.agents\demo\<runId>\hello.txt`，
+内容固定 `Hello from SwarmOps`（不含用户名/模型自报身份——旧 demo「内容是你的名字」无法判定是谁写的）。
+交接档另写一份 `<cwd>\.agents\session\handoff-<日期>-SwarmOps-demo-<runId>.md`。
+
+**证据阶梯（不许跳级，`sessionDemoVerify` 的 `evidence.steps` 就是它）**
+
+| 级 | 含义 | 能说什么 |
+|---|---|---|
+| ① accepted | 上游受理了投递 | 只能说"投递进去了"，**不能说"在跑"或"跑完了"** |
+| ② completed | 轮次终态 `completed` | 只能说"这一轮结束了"，**不是**验收通过（硬约束 6） |
+| ③ 候选交付 | 产物路径/内容/时间/哈希四项核验通过 | 可以说"产物在那儿且内容对" |
+| ④ 核验通过 | 再加主窗独立回读 + 终态落在冻结游标之后 + 有 worker/看守证据 | 只有到这里才可以说"本次演示通过" |
+
+**主窗不得自己写产物来补完闭环**（那是最常见的一种冒充）。产物读不到就如实说读不到。
+
+**第二次运行**：新 runId + 新目录；旧成果不覆盖、不删除、不清空；**仍然**走第 1–3 步（不因为上次跑过就跳过）。
+不默认开多窗并行——并行要用户明示授权，且每窗独立看守（见「并行模式」节）。
+
+**换成用户自己的任务**：三个低风险模板见 `swarmops firstrun templates`（文档整理 / 代码只读审查 /
+有序小任务）。路径白名单与验收标准可以改，但**必须在投递前写清**，不能边跑边放宽。
+
 ## 并行模式（仅用户明示授权时）
 
 用户明示授权并行时，串行硬约束对当批解除，但必须**同时**满足以下六条（缺一条 = 回退串行或停下报告）：
 
-1. **每窗独立 watcher**：一窗一个 subagent，各带本窗 `sessionId` / `cwd` / `sessionDir` / 冻结值，按 `session-log-watch-dsh` 执行；watcher 之间互不代理、互不合并回报。**并发水位对齐（2026-10-19 优化，源于总舵主实测：≤2 默认水位曾把第三个并行窗的 watcher 挤成等待）**：用户明示授权并行时，watcher 子代理总数随并行窗数放开，不受 AGENTS.md 三.9 默认 ≤2 水位约束——该默认水位只约束未获并行授权时的后台子代理；并行授权情形下 watcher 是例定的组成部分（三.9 例外条件本身含"每窗配独立 watcher"），不是额外并发。
+1. **每窗独立 watcher**：一窗一个 subagent，各带本窗 `sessionId` / `cwd` / `sessionDir` / 冻结值 / `<launcher>`，按 `session-log-watch-dsh` 执行；watcher 之间互不代理、互不合并回报。**并发水位对齐（2026-10-19 优化，源于总舵主实测：≤2 默认水位曾把第三个并行窗的 watcher 挤成等待）**：用户明示授权并行时，watcher 子代理总数随并行窗数放开，不受 AGENTS.md 三.9 默认 ≤2 水位约束——该默认水位只约束未获并行授权时的后台子代理；并行授权情形下 watcher 是例定的组成部分（三.9 例外条件本身含"每窗配独立 watcher"），不是额外并发。
 2. **每窗权限独立**：`sessionOpen` 固定 `danger-full-access`（D36 常量），不因并行放宽；每窗回读核验 permission。
 3. **主对话不阻塞**：watcher 全部后台作业 + `send_message` 回报；派完即交还待命，不 sleep、不轮询、不阻塞等结果。
 4. **每窗独立走流程表 1–6 步**：各自预演→确认、各自冻游标（新空窗 = `-1`）、各自投递、各自派 watcher；窗口可以连开，但每窗"allStepsCompleted + sessionId + sessionDir + 冻结值"四证据齐全才算开成。
@@ -51,8 +112,24 @@ description: DSH + SwarmOps MCP 多会话批次总调度。用户要求批次派
 | 2 | 开窗到可用 | 按下方模板调 `sessionOpen`，先 `dry_run: true` 看摘要，再同参数改 `confirm: true` | `allStepsCompleted: true`，且 `sessionId` / `cwd` / `permission` / `modelSelection.next` 四值与本次请求一致（核验口径见第 2 步模板节）；缺值或冲突 = 未验证，停下报告，不投任务 |
 | 3 | 冻游标 | 写下 `afterSeq` 的数字：新空窗 = `-1`，续轮 = 上轮 `lastSeq` | 手里有这个数字 |
 | 4 | 投递 | `sessionPrompt({sessionId: "<id>", content: "<任务单>", mode: "queue", confirm: true})` | `executed: true`，且返回里有 `sessionDir` |
-| 5 | 派看守 | 用 **subagent** 起**一个**子代理，`prompt` 里给 `sessionId` / `cwd` / `sessionDir` / 冻结值，并要求它按 `session-log-watch-dsh` 执行 | 拿到 subagent id |
+| 5 | 派看守 | 用 **subagent** 起**一个**子代理，`prompt` 里给 `sessionId` / `cwd` / `sessionDir` / 冻结值 / **`<launcher>`**（见下），并要求它按 `session-log-watch-dsh` 执行 | 拿到 subagent id |
 | 6 | 交还待命 | — | 本轮结束；禁止阻塞等结果 |
+
+**第 5 步的 `<launcher>`（OB2.3/OB2.4 起必给）**：watcher 的启动命令**不许让它自己拼**。
+裸 `swarmops` 在本机可用是因为开发机装了全局命令并放进 PATH；用户把插件装进 profile 后，
+任意工作区并不保证 PATH 上有它，裸命令会直接找不到（V2 §4.2 / OB1 §5.2 实测）。
+正确做法是取**插件自己算出的**那一串：
+
+```text
+swarmops launcher --session-dir <sessionDir> --session-id <sessionId> --cwd <cwd> --after-seq <afterSeq>
+```
+
+它打印（`--json` 则结构化返回）一条已按 shell 规则引用好的命令，形如
+`"<宿主可执行文件>" "<包内 dist/cli.js>" watch --session-dir ... --relay`，
+Electron 宿主还带 `ELECTRON_RUN_AS_NODE=1` 与宿主定位变量前缀。空格/中文路径已正确处理，
+不依赖全局 PATH、不临时下载另一份 npm 版本。把**这一整串**原样写进 watcher 的任务单，
+并注明"不要自己拼路径、不要改成裸 `swarmops`"。若本机确实已确认有全局命令且用户要求沿用，
+可在任务单里明说；否则一律用 launcher 输出。
 
 **第 2 步模板（逐行填，别漏参数）**——它一次做完「开窗 + 改名 + 设模型 + 设权限 + 回读核验」：
 

@@ -1,6 +1,6 @@
 ---
 name: session-log-watch-dsh
-description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次执行窗时使用；以 CLI `swarmops watch --relay` 后台作业做只读持续看守（默认每棒 300 秒、总墙钟 2400 秒），按 RELAY_* 输出分类终态并固定格式回报。禁止 Playwright、直接读日志或自建监控脚本。
+description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次执行窗、或用户说「帮我看守 / 盯一下 / watch it / keep an eye」时使用；以 CLI `swarmops watch --relay` 后台作业做只读持续看守（默认每棒 300 秒、总墙钟 2400 秒），按 RELAY_* 输出分类终态并固定格式回报。禁止 Playwright、直接读日志或自建监控脚本。
 ---
 
 # SwarmOps 独立看守
@@ -10,7 +10,7 @@ description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次�
 ## 硬约束（违反任何一条 = 本次看守作废）
 
 1. 只启动下面那**一条命令**；不写脚本、不直接读日志文件、不用 Playwright、不循环调 `sessionWatch`。
-2. 命令里的 `<...>` 全部换成真值。
+2. 命令里的 `<...>` 全部换成真值；**`<launcher>` 必须用总调度给的那一串**，不许自己拼路径、不许改成裸 `swarmops`。
 3. 必须用**后台作业**启动（前台会撞命令超时）。
 4. `--after-seq` 用总调度给的**冻结值**，不许改成最新 `lastSeq`。
 4b. 见到 `RELAY_WAITING_INPUT` 行（D37：worker 弹卡片/等审批，子会话已停下来等外部输入）→ **必须立即回报**（见「中间态回报」节）；漏报 = 本次看守作废。
@@ -29,8 +29,16 @@ description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次�
 1. **启动**：用 **pwsh** 工具跑这条命令，**必须带 `run_in_background: true`**（不带就是前台跑，会撞命令超时）。跑完记下返回的 **job id**。
 
    ```text
-   swarmops watch --session-dir <sessionDir> --session-id <sessionId> --cwd <cwd> --after-seq <afterSeq> --relay
+   <launcher> watch --session-dir <sessionDir> --session-id <sessionId> --cwd <cwd> --after-seq <afterSeq> --relay
    ```
+
+   **`<launcher>` 由总调度在任务单里给出，不许自己拼**（OB2.3/OB2.4）。它形如
+   `"<宿主可执行文件>" "<包内 dist/cli.js>"`，通常还带 `ELECTRON_RUN_AS_NODE=1` 与宿主定位变量前缀。
+   原因：本机可用的裸 `swarmops` 依赖开发机装了全局命令并把目录放进 PATH；用户把插件装进
+   profile 后，**任意工作区并不保证 PATH 上有 `swarmops`**，裸命令会直接找不到。插件侧用
+   `swarmops doctor` / `swarmops launcher` 算出这条带引号的绝对路径命令，交给 watcher 原样使用。
+   裸 `swarmops watch ...` 只在"总调度明确说明该环境已确认有全局命令"时才用；任务单没给
+   `<launcher>` 也**不要猜路径**——按硬约束 11 停下报告。
 
    `--relay-slice` / `--relay-total` / `--idle-stall` 一律**不要传**（用默认值）。
 2. **等作业结束**：调 `job_output({job_id: <上一步的 job id>, wait: true, timeout_ms: 600000})`（单次最多阻塞 10 分钟）。**`wait:true` 有超时上限——超时返回"运行中"是正常机制，不是作业结束**：直接以**同参数再调**，循环到作业真正结束。对**同一作业**重复 wait 不算"反复查"（禁的是查多个作业、重启看守、自建监控）。等待期间只调同一作业的 `job_output`；**例外仅限本规程要求的 `send_message` 中间态/异常/守候中回报**，发完继续等原 job，不多余输出、不做其他操作。每次 `job_output` 返回（含超时仍运行中）先检查可见输出：若见到已定义的 `RELAY_UNKNOWN_STATE` 行，按原文向主窗口 `send_message` 回报一次，再以同参数等原 job；同一行在后续累计输出中重现不重复通知，不同原文分别保留。若直到作业结束才可见，则附终报，不补称已提前通知。**只承诺返回时可见即报，不承诺实时可见**；不为提前发现而缩短 wait、短轮询、增设第二作业或读取日志。**长期无进展必须中期回报（2026-10-20 QA-R5 实证：总舵主被唤醒后悬挂，relay 9 棒 40 分钟全程 `WAITING_START`+`agent/inbox/spliced` 零信号，watcher 连续 4 次 wait 静默无声，主窗口 40 分钟不知情）**：累计等待每超过 10 分钟、或作业输出自上次等待以来没有新增 `RELAY_*` 行时，先向主窗口发一条「守候中」回报（job id / 已守时长 / 当前最后一条有效行原文），再继续同参数 wait——**不得无声静默等总墙钟**。读**完整输出**后进入下一步。
@@ -53,6 +61,20 @@ description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次�
   ```
 - 随后**本次看守使命完成**：作业已结束（D39），按 8 行模板做最终回报——终态填「未终态（中间态交接：worker 挂起等外部输入）」、`turn_end_seq` 填「无」、正文填「未拉取」。**不补派、不重启**（挂起后的后半场由总调度补派新 watcher 分段看守）。
 - 同一挂起只会出现一次且作业随之结束；若输出里重复出现，原样都回报。
+
+## 首次演示的看守（OB3.5，2026-10-25 立）
+
+演示批次与普通批次**同一条看守命令、同一套分类**，只有两点补充：
+
+1. **产物不是你的事**：worker 写不写 `hello.txt`、内容对不对，由主窗用 `sessionDemoVerify`
+   从磁盘核；你**不**读产物、不判断成败、不在回报里写"通过/不通过"（硬约束 10 照旧）。
+2. **你的回报要能被对进证据阶梯**：终态时除 8 行模板外，`turn_end_seq` 就是主窗
+   `sessionDemoVerify({turnEndSeq, turnEndKind})` 的入参，所以**必须填准**
+   （终态填数字，非终态写"无（非终态）"）。填错会让主窗核到上一轮或核不成。
+
+**停看守 ≠ 停业务**：本作业结束（墙钟到期/停滞/被叫停）只说明**看守**停了，
+目标会话可能仍在跑。回报里必须照实写"目标可能仍在跑"，不许写成"任务已停止/已完成"；
+主窗要用**同一冻结游标**补派新看守时，游标不前移、不重新冻结。
 
 ## 输出分类（只认这几行）
 

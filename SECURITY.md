@@ -2,9 +2,21 @@
 
 ## Development preview / 开发预览
 
-SwarmOps 0.1.5 is prepared only as a GitHub source development preview, not an accepted stable or production release. The second authorized `npm test` (including tsc) recorded **313 pass / 0 fail / 2 symlink EPERM skips, exit 0**, independently checked from saved evidence by PUBZ. This is not all-branch or real-host acceptance. The Windows desktop DSH layout is the main evidence base; other OS/DSH versions, cold installation and the declared minimum Node.js version are not verified support promises. Publishing, deployment and host changes require separate authorization. See [Validation](<docs/VALIDATION.md>) for the original failed run and unknown timeout root cause.
+SwarmOps 0.2.0 (candidate) is prepared only as a GitHub source development preview, not an accepted stable or production release. The second authorized `npm test` (including tsc) recorded **313 pass / 0 fail / 2 symlink EPERM skips, exit 0**, independently checked from saved evidence by PUBZ. This is not all-branch or real-host acceptance. The Windows desktop DSH layout is the main evidence base; other OS/DSH versions, cold installation and the declared minimum Node.js version are not verified support promises. Publishing, deployment and host changes require separate authorization. See [Validation](<docs/VALIDATION.md>) for the original failed run and unknown timeout root cause.
 
-SwarmOps 0.1.5 仅作 GitHub 源码开发预览准备，不是已验收的稳定版或生产版本。第二次获准 `npm test`（含 tsc）为 **313 pass / 0 fail / 2 symlink EPERM skip，exit 0**，PUBZ 已独立核对留存证据，不是全分支或真实宿主验收。当前主要依据 Windows 桌面 DSH 布局；其他 OS/DSH 版本、冷安装与包声明的最低 Node.js 版本均未验证，不构成支持承诺。公开、部署和宿主改动分别另取授权。原失败历史与超时根因未知见[公共验证摘要](<docs/VALIDATION.md>)。
+SwarmOps 0.2.0（候选）仅作 GitHub 源码开发预览准备，不是已验收的稳定版或生产版本。第二次获准 `npm test`（含 tsc）为 **313 pass / 0 fail / 2 symlink EPERM skip，exit 0**，PUBZ 已独立核对留存证据，不是全分支或真实宿主验收。当前主要依据 Windows 桌面 DSH 布局；其他 OS/DSH 版本、冷安装与包声明的最低 Node.js 版本均未验证，不构成支持承诺。公开、部署和宿主改动分别另取授权。原失败历史与超时根因未知见[公共验证摘要](<docs/VALIDATION.md>)。
+
+## Three risk layers, kept separate / 三层风险，分开说
+
+These get conflated constantly, and conflating them produces false assurances. / 这三层经常被混为一谈，混起来就会给出假的安心感。
+
+| Layer / 层 | What actually happens / 实际发生什么 | What it is **not** / 它**不是** |
+| --- | --- | --- |
+| **Local control / 本机控制** | SwarmOps drives DSH sessions through the host's local session/workspace interfaces and reads local session logs. New worker windows are fixed to DSH full control (`danger-full-access`). / SwarmOps 通过宿主的本地会话/工作区接口驱动会话、读本地会话日志；新执行窗固定 DSH 完全控制。 | Not a sandbox, not filesystem/process/account isolation, not a permission boundary between your windows. / 不是沙箱，不是文件/进程/账户隔离，不是你各窗口之间的权限边界。 |
+| **Model service / 模型服务** | Every worker and watcher turn is a real model call on the route **you** configured, billed to **you**. / 每个 worker、看守轮次都是**你**配置的那条路由上的真实调用，记在**你**账上。 | SwarmOps supplies no model, proxies none, caps none, and will not estimate a cost figure. A demo can spend real money. / SwarmOps 不提供模型、不代理、不限额，也不估算费用数字。一次演示可能真花钱。 |
+| **Install / download / 安装下载** | Installing a plugin or a package fetches code over the network; the native dependency (`@mongodb-js/zstd`) may fetch a prebuilt binary, and a host may require a per-package build approval. / 装插件或包会联网拉代码；原生依赖可能拉预编译二进制；宿主可能要求逐包构建批准。 | The local control channel being local does **not** make the whole experience offline. Nothing here is a supply-chain audit. / 本机控制通道是本地的，**不**代表整个体验离线。这里也没有任何供应链审计。 |
+
+No claim is made that this is risk-free. It is not. / 本说明不宣称"没有风险"。它有风险。
 
 ## Trust boundary / 信任边界
 
@@ -40,6 +52,20 @@ Only a complete write plus successful truncate, followed by an ordinary post-rea
 The full run preceded the documentation/ignore-only closeout; no product/test source changed and no tests or compilation were rerun afterward. The current scope is own-source GitHub publication without node_modules/dist. Missing evidence for 19 cross-platform optional packages and native embedded licenses/NOTICE is a future bundled-distribution gate, not a demonstrated current source-repository violation. Historical machine/identity footprints and old CGNAT sample provenance still need maintainer confirmation; no history acceptance or rewrite is implied.
 
 全量发生于文档/忽略规则收口前，之后产品/测试未动、未再测试或编译。当前仅自有GitHub源码，不捆绑node_modules/dist；19个跨平台可选包及native嵌入许可/NOTICE补证是未来捆绑分发门，不据缺证断言当前源仓确定违法。历史机器/身份足迹与旧CGNAT样本来源仍待维护者确认，不代接受或改写历史。
+
+## Lifecycle: update, disable, uninstall / 生命周期：更新、停用、卸载
+
+Nothing here is verified on a second machine. What each action is **supposed** to leave behind: / 以下均未在第二台机器验证。各动作**应当**留下什么：
+
+| Action / 动作 | Removed / 移除 | Kept / 保留 |
+| --- | --- | --- |
+| **Disable the plugin / 停用插件** | The bundled skill provider (rank 600) and the MCP tool surface / 随包 skill provider 与 MCP 工具面 | Installed package files; your session logs; `.agents/`; demo output directories; any skill copy you made yourself / 已安装的包文件、会话日志、`.agents/`、演示产物目录、你自己做的技能副本 |
+| **Update / 更新** | Nothing is auto-updated; installing a different version replaces the package / 没有自动更新；装另一个版本就是替换包 | Your data as above. Version-to-version differences are **not** documented yet, because no second version exists / 同上；**版本间差异尚未成文**，因为还不存在第二个版本 |
+| **Uninstall / 卸载** | The package, the bundled skills, the MCP registration entry / 包、随包技能、MCP 注册条目 | Session logs, `.agents/` material, demo directories, user-made skill copies, and any local audit files / 会话日志、`.agents/` 材料、演示目录、用户自制技能副本、本地审计文件 |
+
+**Not promised / 不作承诺**：cache cleanup is not guaranteed; a user copy that shadows the bundled skills is *not* removed by uninstalling; there is no "clean uninstall" claim, because no uninstall has been executed on a clean machine. / 不保证清缓存；遮蔽 bundled 的用户副本**不会**因卸载被删；不宣称"干净卸载"，因为在干净机器上从未执行过卸载。
+
+**Do not delete** session logs, `.agents/` material or demo directories to "clean up" — they are the evidence a batch was actually run. / **不要**为了"清理"而删会话日志、`.agents/` 材料或演示目录 —— 那是"这一批真的跑过"的证据。
 
 ## Reporting / 报告安全问题
 

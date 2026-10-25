@@ -38,7 +38,8 @@ import { basename, join, normalize, sep } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { TextDecoder } from 'node:util';
 
-import { decompress as zstdDecompress } from '@mongodb-js/zstd';
+import { NativeDependencyError, probeZstd, requireZstd } from './native.js';
+import type { NativeDependencyStatus } from './native.js';
 
 import { DshError } from '../../core/types.js';
 
@@ -246,8 +247,11 @@ export async function readEvents(
   let raw: Buffer = readFileSync(target);
   if (target.endsWith('.zstd')) {
     // @mongodb-js/zstd decompress：跨帧全量解压（选型实测见文件头注释），
-    // 输出与 Python zstandard stream_reader.read() 逐字节一致
-    raw = await zstdDecompress(raw);
+    // 输出与 Python zstandard stream_reader.read() 逐字节一致。
+    // OB2.7：改为惰性获取——原生依赖不可用时抛 NativeDependencyError（带可执行下一步），
+    // 而不是让整个 MCP server 在模块顶层 import 阶段就崩掉、工具静默消失。
+    const zstd = await requireZstd();
+    raw = await zstd.decompress(raw);
   }
   const { text, allowPartialJsonTail } = decodeLogRaw(raw);
 
@@ -582,6 +586,16 @@ export function locateSessionDir(sessionsRoot: string, sessionId: string): strin
     `sessions 根下未找到会话日志目录（sessionId=${sessionId}；已扫描 ${workspaces.length} 个工作区目录）`,
   );
 }
+
+/**
+ * 原生依赖探针（OB2.7）：转发给 `native.ts`，让 MCP/CLI/doctor 有统一出口。
+ * 返回结论即可，不抛错——启动探针失败不该让 server 起不来。
+ */
+export async function probeNativeZstd(): Promise<NativeDependencyStatus> {
+  return await probeZstd();
+}
+
+export { NativeDependencyError };
 
 /**
  * UTF-8 解码（Python L49-60 语义）：

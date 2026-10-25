@@ -2,143 +2,181 @@
 
 [English](<README.md>) | 简体中文
 
-![SwarmOps 横幅：守护之眼俯瞰发光的会话窗格阵列](<docs/assets/banner-hero-v3.png>)
+**面向 DSH（DeepSeek Harness）多会话的批次调度。** 总调度开一个执行窗，把任务单锚在冻结的轮次游标上投递进去；一个**独立的只读看守**报告那一轮的终态；总调度从磁盘回读产物，才算交付。看守只报，不裁决。
 
-**面向 DSH（DeepSeek Harness）多会话 Agent 流水线的治理层：** 总调度开执行窗，独立看守只读日志、不裁决验收，交接档让每一批的证据可回溯。
+![漫画横幅：猫头鹰举着望远镜盯梢，三个 worker 机器人在桌前干活，人把卷轴交给戴橙色安全帽的工头机器人](<docs/assets/banner-hero-v3.opt.jpg>)
 
-![六格分镜：授权→开窗→执行→看守→核验→验收](<docs/assets/batch-round-strip.png>)
+**状态：源码开发预览，v0.2.0 候选。未上 npm、未进任何插件市场、无 Release tag。**
 
-*六格看懂一个批次：授权→开窗→执行→看守→核验→验收。 / The batch round in six panels: authorize → open window → execute → watch → verify → accept.*
+确实获证的部分，只限本机：
 
-![真机 DSH 界面：总调度会话开执行窗、冻结游标、投递任务单、派看守，并在不停流水线的前提下应答决策卡](<docs/assets/demo-real-s2.gif>)
+- **Windows 桌面 DSH，2026-10-24 留存记录** —— `tsc` 加全量：**315 项 = 313 pass / 0 fail / 2 symlink-EPERM skip，exit 0**。两项 skip 是环境不支持创建符号链接，不是通过。
+- **2026-10-25 宿主日志** —— 插件的 host 半侧能在宿主里加载，并走到 skill provider 注册。但那行日志来自**旧**代码路径，只证明调用发生了：不证明三份文件可读，也不证明 agent 选中的是哪一份。替换后的 `readable N/3` 逐份 locator 日志**尚未在真实宿主里出现过**。
+- **只有定向测试** —— 首次体验流程、证据阶梯、恢复卡片。
 
-*真机录屏，非仿制。三个真实会话同屏可见：**总调度**（主区域——解析工作区、开执行窗、冻结 `afterSeq=-1`、投递任务单、派看守）、**看守**（子代理下拉——只读执行日志并报 `RELAY_WAITING_INPUT`）、**worker**（子会话——挂在决策卡上，应答后才落盘）。侧边栏其他项目组已打码，画面 6 倍速播放。 / Recorded from the live DSH interface, not a mockup. Three real sessions are visible at once: the dispatcher (main pane), the watcher (the subagent dropdown — reads the execution log and reports `RELAY_WAITING_INPUT`), and the worker (the child session — parks on a decision card, then writes the chosen file once answered). Other project groups in the sidebar are blurred. Playback is sped up 6×.*
+**没有**获证、不能从上面读出来的：
 
-![一个批次的一轮漫画流程图：授权→调度→执行→看守→分态→核验→归档→下一批](<docs/assets/flow-comic-round.png>)
+- **端到端演示闭环本身 —— worker + 看守 + 主窗回读，从未跑过。**
+- 干净机器冷安装；包内声明的最低 Node.js 版本；任何其他 OS 或 DSH 版本。
+- npm/registry 安装、市场上架、市场审核通过。
 
-*一个批次的一轮全貌：看守只读，总调度核验，人做授权。 / One batch round end to end: the watcher reads, the chief verifies, the human authorizes.*
+这里没有跨平台或稳定版承诺。保留的失败历史见[公共验证摘要](<docs/VALIDATION.md>)。
 
-<details><summary>mermaid 源码（github.com 上可渲染）/ mermaid source</summary>
+## 已经装好了？从这里开始
 
-```mermaid
-flowchart LR
-  H[人类维护者<br>授权范围] --> D
-  D[总调度<br>一批一窗] -->|sessionOpen 预演→确认| W[执行窗 worker]
-  W -->|任务与证据| T[轮次终态<br>completed / aborted / error]
-  S[独立看守<br>watch --relay 只读] --> T
-  T --> R[定向回取<br>sessionTurnRange 冻结值+1 → turn_end_seq]
-  R --> C{分态}
-  C -->|读档待命| W2[等开工令]
-  C -->|需决策| H2[人拍板]
-  C -->|候选交付| V[交接档 + 文件核对<br>获准复核]
-  V --> A[本机归档<br>不入库]
-  A --> N[下一批]
-```
-
-</details>
-
-**0.1.5 · 仅 GitHub 源码开发预览。** 第二次获准 `npm test`（含 tsc）为 **315 项 = 313 pass / 0 fail / 2 symlink EPERM skip，exit 0**，留存证据已独立核对；两项 skip 是环境不支持 symlink 创建（EPERM），不是通过。本预览中未取得运行证据的能力一律记 **not-run**。这不是全分支或真实宿主验收，也未部署。证据基线是 Windows 桌面 DSH；其他 OS/DSH 版本、冷安装与声明的最低 Node.js 版本均未验证，不构成支持承诺。尚无 npm/npx 分发可用承诺；公开和部署须另获授权。见[公共验证摘要](<docs/VALIDATION.md>)。
-
-## 为什么需要它
-
-Agent 集群的失败方式是可以预期的：执行窗跑偏、"completed" 被当成验收通过、证据只存在于聊天记录里。SwarmOps 把这些失败模式变成**显式可查的门**：
-
-- **授权门** —— 写入前先预演；`confirm`/`--yes` 只是调用方参数，永远不等于人类批准。决策卡片可程序化应答，流水线不停：![卡片应答演示](<docs/assets/demo-card-answer.gif>)
-- **冻结游标** —— 每次投递锚定轮次游标，日志回取可复现。
-- **独立看守** —— 单独的只读代理报告终态，不给产物打分。
-- **停机规则** —— 非终态、读取失败、未知投递一律停线，不做掩盖。
-- **候选交付核对** —— 报告 + 交接档 + 独立文件核验齐全，一批才算收口。
-
-它不是工作流 DSL，也不是 worker 运行时；每个工作单元就是一个普通 DSH 会话，产品本身就是这套纪律。
-
-## 角色阵容 / The cast
-
-![SwarmOps 角色阵容：维护者、工头机器人（核心）、worker 们与阿鸮看守](<docs/assets/roles-lineup.png>)
-
-*维护者授权，工头跑批次，worker 在各自会话里干活，阿鸮看守只看不动手——翅膀绝不碰键盘。 / The maintainer authorizes, the dispatcher foreman runs the batch, workers execute, and the owl watcher only looks.*
-
-## Quick start / 快速开始
-
-![六步接入路径：构建→注册→状态→部署技能→初始化→首次看守](<docs/assets/quickstart-step-strip.png>)
-
-*工头带你走完六步接入，最后一棒交给阿鸮看守。 / The foreman leads the six-step setup; the owl takes the final watch.*
-
-从源码构建：
-
-```bash
-git clone https://github.com/linmeibao/swarmops.git && cd swarmops && npm install && npm run build
-```
-
-预览 MCP 注册条目；默认命令零写入：
-
-```bash
-swarmops register
-```
-
-读取已识别工作区的会话状态：
-
-```bash
-swarmops status --cwd <项目根>
-```
-
-为目标项目生成指引骨架：
-
-```bash
-swarmops init <项目根> --guide-to-root
-```
-
-三件套技能需手工复制；见 [QUICKSTART 第 4 步](<docs/QUICKSTART.md#4-deploy-the-three-skills-manually--手工部署三件套>)。
-
-## A 30-second example / 30 秒小例子
-
-对一个会话日志执行单次只读诊断：
-
-```bash
-swarmops watch --session-dir <dir> --session-id <id> --cwd <root> --after-seq -1 --once
-```
-
-**示意 / schematic：**
+如果 SwarmOps 已经在你的 DSH 里 —— 插件装好了，或者 MCP server 加三件套已经手工接好 —— 那么**不需要 clone、不需要 build、不需要注册、不需要复制技能**。打开一个你有写权限的工作区，说一句话：
 
 ```text
-RELAY_BEGIN
-RESULT: waited=...s TURN_END kind=completed at=... seq=N
-RELAY_END
+用 SwarmOps 跑一个演示批次：在当前工作区创建一个新的演示目录，
+让一个执行窗写入 Hello from SwarmOps，派独立看守跟踪，
+结束后回到这里核验文件并给我打开结果的链接。
+不要覆盖已有文件；开始前说明权限和会写入的位置。
 ```
 
-<details><summary>▶ 观看动图演示 / See it move (CLI demo)</summary>
+英文同样有效：
 
-![CLI 看守演示](<docs/assets/demo-cli-watch.gif>)
+```text
+Run a SwarmOps demo batch in this workspace: create a new demo directory,
+have one worker window write "Hello from SwarmOps", dispatch an independent
+watcher to follow it, then come back here, verify the file and give me a link
+to the result. Do not overwrite anything; state permissions and write targets first.
+```
 
-*真实 `swarmops watch --once` 的输出节奏，数据为模拟。 / Real `swarmops watch --once` output rhythm, simulated data.*
+接下来会发生什么：
+
+1. **只读前置检查。** 会话、工作区、模型路由、随包技能、演示会落在哪里、Git 会不会看到它。缺前置 —— 或者有事实无法核实 —— **就不开窗**，只告诉你缺哪一项。
+2. **一次说明，不是逐问。** 会开 1 个执行窗、派 1 个独立看守、会写哪两个文件、用哪条模型路由以及它要花钱、执行窗跑在 DSH 完全控制下。之后不再每步一问。
+3. **执行 + 独立看守**，然后主窗从磁盘回读产物。
+4. **四级证据阶梯**：`accepted` → `completed` → 候选交付 → 核验通过。只有第四级才可以说"本次演示通过"。单有 `completed` 不算验收。
+
+产物落点：
+
+```text
+<cwd>\.agents\demo\<runId>\hello.txt           内容固定为 "Hello from SwarmOps"
+<cwd>\.agents\session\handoff-<日期>-SwarmOps-demo-<runId>.md
+```
+
+`runId` = `<yyyyMMdd-HHmmss>-<6位随机>`，由代码按本地时钟生成 —— 绝不用模型起的名字。目录已存在就换新 `runId`：不覆盖、不删除。这一轮不会 `init` 你的项目、不改既有 `AGENTS.md`、不往你的用户目录复制技能、不 stage Git、不改忽略规则。
+
+**这套合同已经写定并有单元测试，但闭环还没跑过。** 在 OB5/OB6 收口之前，别把上面读成"已验证可用"；本 README 也不会这么写。
+
+`/swarmops check` 与 `/swarmops guide` 就是为这条首次体验流程实现的，有定向测试覆盖，但该命令**尚未在真实宿主里被点到**，且当前检出的 `dist/` 里没有编译产物 —— 所以从当前源码树跑起来时，命令会以降级形态注册并返回一段说明。上面那条自然语言路径才是写定的入口；斜杠命令请当候选看待。
+
+## 还没装？两条路，顺序很重要
+
+1. **插件（设计上的主路径 —— 目前不可用）。** 市场条目还没投稿、包也还没发布，所以今天没有可指过去的列表项。等它存在时，会一步装好 MCP server 与三件套技能，不需要手工接线。
+2. **源码 + 手工接线（今天可用，属进阶）。** clone、构建、预览注册条目、手工复制三个技能目录。这是**现在**能走通的路，也是开发者路径，不是首次体验路径：[QUICKSTART](<docs/QUICKSTART.md>) 从零走完，[插件打包方案](<docs/PLUGIN-PACKAGING.md>) 讲清插件 bundle 到底做了什么。
+
+没有 `npm install -g swarmops`，没有 `npx swarmops`，也没有 `skill install` 命令。一个都别假设能用。
+
+## 一次真机运行，录下来了
+
+![真机 DSH 录屏：总调度回读开窗结果、权限与冻结游标；看守子代理报告 RELAY_WAITING_INPUT；主窗弹出决策卡并在应答后核验](<docs/assets/demo-real-s2.gif>)
+
+*真机 DSH 界面录制，非仿制 —— 200 帧、25 秒，6 倍速播放。*
+
+- **总调度**（主区域）—— 解析工作区、开执行窗、回读四个值（`sessionId`、`cwd`、权限 `danger-full-access`、模型路由）、冻结 `afterSeq=-1`、投递任务单，然后派一个看守子代理跑 `swarmops watch --relay`。
+- **看守**（子代理下拉）—— 只读执行窗的日志，报 `RELAY_WAITING_INPUT`（`seq=60`）。它报状态，不给产物打分。
+- **执行窗 worker**（子会话，在侧边栏列出）—— 挂在决策卡上。主窗去问人，再把选中的答案回投；这时 worker 才落盘。
+- **结果** —— 总调的核验表：卡片挂起 → 已应答 → `answered: true` → 文件存在且内容对，未选中的那条路径不存在。
+
+这段片子有两条必须说清的局限：**录屏没有切到 worker 的主区域** —— worker 只以侧边栏会话和看守报告的形式出现，没有整屏镜头（保留记录见[演示录屏](<docs/DEMO-RECORDING.md>)）；**画面里也没有烧进角色标签**。带角色标签、结果帧可读的替换片，排在取得跨机证据之后。每一步的文字版都在上面，所以这里没有任何一步需要靠看动图才能理解。
+
+## 怎么确认跑成了，怎么换成自己的任务
+
+成功是四件事，不是一件：执行窗真的动了、看守报出终态并给出 `turn_end_seq`、冻结游标与该序号对齐、主窗从预期路径读回预期字节。`accepted` 只表示投递被受理；`completed` 只表示这一轮结束了；看守的报告不是裁决。
+
+演示走通之后，换成你的任务 —— 保持一个窗、一个目录：
+
+| 模板 | 范围 | 验收 |
+| --- | --- | --- |
+| 文档整理 | 指定目录下的 `*.md` | 三节齐、原句逐字保留、每个被改路径都在白名单内 |
+| 代码只读审查 | 只读 `<目录>/`；只写一个报告文件 | 3–5 条结论，每条带路径与行号，源码文件 `mtime` 未变 |
+| 有序小任务（串行） | 一个目录下三个指定文件 | 内容逐字匹配、`mtime` 递增、不出现第四个文件 |
+
+`swarmops firstrun templates` 会把三个模板连同白名单与验收一起打印出来。第二次运行永远用新 `runId`、新目录；旧成果不动，前置检查与一次性说明照旧；多窗并行从来不是默认。
+
+## 六格看懂一个批次
+
+![六格编号漫画：1 授权、2 开窗、3 执行、4 看守、5 核验、6 验收](<docs/assets/batch-round-strip.numbered.zh.jpg>)
+
+*1 授权 → 2 开窗 → 3 执行 → 4 看守 → 5 核验 → 6 验收。猫头鹰（第 4 格）看守；工头（第 5 格）核验；人（第 6 格）验收。英文标注版：[numbered en](<docs/assets/batch-round-strip.numbered.en.jpg>)。*
+
+完整流程 —— 包括一轮可以在哪里停下来而不是继续 —— 见[架构](<docs/ARCHITECTURE.md>)。文字等价版如下，图看不了时以它为准：
+
+```text
+人授权范围
+  → 总调度开一个执行窗（预演、确认、逐值回读）
+  → 冻结 afterSeq，投递任务单
+  → 独立看守跑 watch --relay，只读
+  → 轮次终态：completed | aborted | error
+       completed  → 回取 [冻结值+1, turn_end_seq] → 候选交付 → 人工审阅
+       aborted    → 如实报 aborted，不当作工具失败
+       error      → 如实报错，不自动重试
+       尚无终态   → 继续等；绝不报一个你还没拿到的结果
+  → 看守读取失败 ≠ worker 失败：报"看守失败，终态未知"
+  → 停看守不等于停 worker
+```
+
+<details>
+<summary>一轮完整流程（进阶）</summary>
+
+![一个批次一轮的漫画流程图：人授权、总调度一批一窗、执行窗到达终态、只读看守报告 RELAY_* 终态行、总调度定向回取锁定区间，然后分叉为读档待命、人拍板、或候选交付加文件核对，最后本机归档进入下一批](<docs/assets/flow-comic-round.png>)
+
+*一个批次的一轮全貌：看守只读，总调度核验，人做授权。三个分支才是要点 —— **读档待命**（还没有可交付的东西）、**需人决策**、**候选交付**（再走交接档 + 独立文件核验）。`aborted`、`error` 或尚无终态的轮次**不会**进入候选交付分支：原样上报并停在原地。上方文字块是等价说明，这张图不新增任何步骤。*
 
 </details>
 
-## 当前执行入口
+## 排错、更新、卸载
 
-可执行合同是三件套：[batch-dispatch-dsh](<skills/batch-dispatch-dsh/SKILL.md>)（总调度）、[session-log-watch-dsh](<skills/session-log-watch-dsh/SKILL.md>)（看守）、[session-handoff](<skills/session-handoff/SKILL.md>)（交接）。各角色先加载对应技能。[PLAYBOOK](<docs/PLAYBOOK.md>) 只作原理参考，不替代技能执行合同；项目 PLAN 定义本批范围，不额外授予执行权。
+- **工具不见了。** 先看宿主有没有真的把 MCP server 起起来；启动失败常常只有一行 warn，工具就静静地不存在了。见 [FAQ](<docs/FAQ.md>)。
+- **技能看起来和本仓库不一样。** 你自己技能目录里的同名副本优先级更高，这是设计。你那份赢；本仓库不会覆盖它。
+- **看守失败了。** 那表示终态未知，不表示 worker 失败。先看原始 `RELAY_*` 那一行再下结论。
+- **投递是 `unknown`。** 先核对会话状态、冻结游标和现有产物。绝不盲目重投。
+- **更新。** 你装的哪个版本就跑哪个版本；目前没有自动更新，也没有稳定版通道。
+- **卸载。** 卸掉插件会移除随包技能与 MCP 注册。它**不会**删除你的会话日志、`.agents/` 材料、演示运行创建的目录，也不会删你自己做的技能副本。
 
-## 现在有什么（v0.1.5，源码预览）
+## 权限、网络与费用
 
-| 面 | 内容 |
-| --- | --- |
-| **10 个 MCP 工具** | `sessionOpen`、`sessionCreate`、`sessionSelectModel`、`sessionRename`、`sessionSetPermission`、`sessionPrompt`、`sessionAnswerQuestion`、`sessionList`、`sessionLastReply`、`sessionTurnRange`（另有默认隐藏的 `sessionWatch`） |
-| **4 条 CLI 命令** | `init`、`status`、`watch`、`register` |
-| **3 个 skill（源本）** | [batch-dispatch-dsh](<skills/batch-dispatch-dsh/SKILL.md>) · [session-log-watch-dsh](<skills/session-log-watch-dsh/SKILL.md>) · [session-handoff](<skills/session-handoff/SKILL.md>) |
-| **文档** | [PLAYBOOK](<docs/PLAYBOOK.md>) 原理 · [投递合同](<docs/SESSION-PROMPT-DELIVERY.md>) · [验证摘要](<docs/VALIDATION.md>) · [安全说明](<SECURITY.md>) · [架构](<docs/ARCHITECTURE.md>) · [快速开始](<docs/QUICKSTART.md>) · [演示录屏](<docs/DEMO-RECORDING.md>) · [术语表](<docs/GLOSSARY.md>) · [FAQ](<docs/FAQ.md>) |
+三层，经常被混为一谈：
 
-**运行状态：** 获准全量（含 `tsc`）为 **315 项 = 313 pass / 0 fail / 2 skip，exit 0**；两项 skip 是环境不支持 symlink 创建（EPERM），不是通过。本预览中未取得运行证据的能力一律记 **not-run**。注册安全候选已写入并经全量测试，但这不是全分支或真实宿主验收，也未部署：被准入的条件恢复成功后仍 exit 1，且绝不补关重开。更早的 283 项首跑（280 pass / 1 fail / 2 skip，exit 1）保留为历史证据；其超时根因从未查明，后续通过不宣称修复了它。证据基线是 Windows 桌面 DSH——冷安装、最低 Node 版本与其他平台**均未验证**。见[公共验证摘要](<docs/VALIDATION.md>)。
+- **本机控制。** SwarmOps 通过宿主的本地接口驱动 DSH 会话、读本地会话日志。新建的执行窗当前固定跑在 DSH 完全控制（`danger-full-access`）下。**完全控制不是沙箱** —— 对话分开不等于文件、进程、账户或权限隔离。请在你有把握被改动的可信工作区、用可信任务。
+- **模型服务。** 每一次 worker、看守的轮次都是**你的**路由上的真实模型调用，记在**你的**账上。SwarmOps 不提供也不代理模型，也不编造费用数字。
+- **安装 / 下载。** 装插件或装包会下载代码，原生依赖还可能下载预编译二进制。这需要网络。本机控制通道是本地的，不代表整个体验离线。
 
-## 明确不做的 / 未实现
+`confirm`、`dry_run`、`--yes` 都是调用方参数，不证明人类批准过什么。细节与报告边界见[安全说明](<SECURITY.md>)。
 
-没有 npm/npx 分发、没有 `skill install` 命令、没有插件市场、没有 CI 流水线、没有稳定版保证。新窗运行在 DSH 完全控制下；**完全控制不是安全沙箱**——上下文独立不等于文件、进程、账户或权限隔离。`.agents/` 材料只留本机、不入仓库。
+## 现在有什么（v0.2.0 候选，源码预览）
 
-![分隔图：双排会话窗格由发光管线串联](<docs/assets/divider-grid.png>)
+**MCP 工具** —— 默认暴露 12 个：`sessionCreate`、`sessionOpen`、`sessionSelectModel`、`sessionRename`、`sessionSetPermission`、`sessionPrompt`、`sessionAnswerQuestion`、`sessionList`、`sessionLastReply`、`sessionTurnRange`，以及两个只读的 `sessionFirstRunCheck`、`sessionDemoVerify`。最后一次编译的 `dist/` 只有 **10** 个 —— 两个只读首次体验工具尚未编译进去。
 
-## 开始使用
+**CLI** —— `src/` 里 7 条：`init`、`status`、`watch`、`register`、`doctor`、`launcher`、`firstrun`。最后一次编译的 `dist/` 只有 **4** 条：`init`、`status`、`watch`、`register`。
 
-源码构建路径见[快速开始](<docs/QUICKSTART.md>)（中英双语）；调度、看守与验收门如何衔接见[架构](<docs/ARCHITECTURE.md>)。术语见[术语表](<docs/GLOSSARY.md>)；常见问题见 [FAQ](<docs/FAQ.md>)。
+**技能**（源本）—— [batch-dispatch-dsh](<skills/batch-dispatch-dsh/SKILL.md>) · [session-log-watch-dsh](<skills/session-log-watch-dsh/SKILL.md>) · [session-handoff](<skills/session-handoff/SKILL.md>)；同样三份随包。
 
-贡献遵循 [CONTRIBUTING](<CONTRIBUTING.md>) 与[行为公约](<CODE_OF_CONDUCT.md>)；使用问题与已知限制见 [SUPPORT](<SUPPORT.md>)；变更记录见 [CHANGELOG](<CHANGELOG.md>)。
+**文档** —— [快速开始](<docs/QUICKSTART.md>) · [FAQ](<docs/FAQ.md>) · [架构](<docs/ARCHITECTURE.md>) · [PLAYBOOK](<docs/PLAYBOOK.md>) · [投递合同](<docs/SESSION-PROMPT-DELIVERY.md>) · [术语表](<docs/GLOSSARY.md>) · [验证摘要](<docs/VALIDATION.md>) · [安全说明](<SECURITY.md>)。
+
+`sessionWatch` 默认隐藏，只有 `SWARMOPS_MCP_EXTRA_TOOLS=sessionWatch` 才放出；看守角色走 CLI，不走那个工具。上面那些编译产物的数量才是从当前源码树跑起来时**实际会执行**的东西，`dist/` 比 `src/` 旧 —— 这个落差是待办，不是细节。
+
+## 明确不做
+
+不做工作流 DSL、不做 worker 运行时、不做调度常驻进程、不做仪表盘、不做 CI 流水线、不承诺跨平台、不保证稳定版。`.agents/` 材料只留本机、不入仓库。
+
+## 参与贡献
+
+贡献遵循 [CONTRIBUTING](<CONTRIBUTING.md>) 与[行为公约](<CODE_OF_CONDUCT.md>)；使用问题与已知限制见 [SUPPORT](<SUPPORT.md>)；变更记录见 [CHANGELOG](<CHANGELOG.md>)；安全报告边界见[安全说明](<SECURITY.md>)。
+
+<details>
+<summary>维护者备注：市场投稿与模拟演示</summary>
+
+市场截图在 [`screenshots.json`](<screenshots.json>) 里声明，让市场按固定顺序展示真实 UI，而不是从本 README 里随机抽图：总调度回读、看守报告 + 决策卡、核验表。三张都是上面那段录屏的裁切，会话 id、本机路径、模型路由已打码；列出本地工作区名的侧边栏整块被裁掉。图标候选：[`docs/assets/market/icon-180.png`](<docs/assets/market/icon-180.png>)。投稿动作本身没有做。
+
+下面两段动图是**模拟**，不是真实 DSH 界面，绝不能当证据展示：
+
+- [`demo-card-answer.gif`](<docs/assets/demo-card-answer.gif>) —— 手工搭的面板，演示决策卡被应答。
+- [`demo-cli-watch.gif`](<docs/assets/demo-cli-watch.gif>) —— `swarmops watch --once` 的输出节奏，数据是编的。
+
+</details>
 
 ## 许可证
 

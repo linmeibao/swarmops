@@ -340,12 +340,23 @@ export function spawnCli(args, envOverrides = {}, options = {}) {
 
 /**
  * spawn 任意 node 脚本并收集 stdout/stderr 与退出码（子进程结束才返回，无挂起）。
+ *
+ * OB2.1 起的隔离要求：基座环境里**默认剔除 `DSH_*`**。
+ * 原因：运行上下文会消费宿主注入的 `DSH_HOME`/`DSH_PROFILE_DIR`，且它们优先于 `APPDATA`。
+ * 测试进程本身由 DSH 派生、环境里带着真实值——不剔除的话，子进程会指向真实宿主 profile
+ * 与会话日志，轻则断言被真实数据干扰，重则把注册条目写进用户真实配置（本批明令禁止）。
+ * 需要真实 `DSH_*` 的用例必须通过 envOverrides 显式传，做到"谁要谁声明"。
+ *
  * @param {{ timeoutMs?: number }} [options]
  * @returns {Promise<{ code: number, stdout: string, stderr: string, signal: string|null, timedOut: boolean }>}
  */
 export function spawnNode(scriptPath, args, envOverrides = {}, options = {}) {
   const timeoutMs = options.timeoutMs ?? 30_000;
-  const env = { ...process.env };
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (/^DSH_/i.test(key)) continue; // 见上：默认不继承真实宿主定位值
+    env[key] = value;
+  }
   for (const [key, value] of Object.entries(envOverrides)) {
     if (value === undefined) delete env[key];
     else env[key] = value;
@@ -379,4 +390,26 @@ export function makeScratch(label) {
   const root = join(PKG_ROOT, 'tmp', 'test-scratch', `${label}-${process.pid}-${Date.now()}`);
   mkdirSync(root, { recursive: true });
   return root;
+}
+
+/**
+ * 伪造宿主环境：从父进程环境里**删掉所有 `DSH_*` 与 `SWARMOPS_*`**，只保留注入的覆盖项。
+ *
+ * 为什么必须这样（OB2.1 起的硬要求）：运行上下文现在会**消费**宿主注入的 `DSH_HOME` /
+ * `DSH_PROFILE_DIR`，而且它们优先于 `APPDATA` 推导。测试进程本身由 DSH 派生，
+ * 环境里天然带着真实的 `DSH_HOME`——若不清掉，测试会指向**真实宿主 profile**，
+ * 轻则断言失败，重则把注册条目写进用户真实配置（本批明令禁止）。
+ *
+ * 这也顺带说明：`APPDATA` 注入不再是隔离的充分条件，必须连 `DSH_*` 一起清。
+ */
+export function hostEnv(overrides = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^(?:DSH_|SWARMOPS_)/i.test(key)) delete env[key];
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  return env;
 }

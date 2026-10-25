@@ -43,9 +43,8 @@
  * stdout 只走 MCP 协议帧——绝不向 stdout 打日志（watchSession 的合同行输出不复用，见下）。
  */
 
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
@@ -57,26 +56,60 @@ import {
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
 
+import {
+  assertRuntimeUsable,
+  buildLauncherPayload,
+  describeRuntimeContext,
+  detectLegacyRegistration,
+  formatDiagnosticLine,
+  resolveRuntimeContext,
+} from '../core/runtime.js';
+import type { RuntimeContext } from '../core/runtime.js';
 import { DshAuth } from '../adapters/dsh/auth.js';
 import { DEFAULT_PERMISSION_PRESET } from '../adapters/dsh/constants.js';
 import { DshRemoteEvents } from '../adapters/dsh/remoteEvents.js';
 import type { QuestionAnswer } from '../adapters/dsh/remoteEvents.js';
+import {
+  FIRST_RUN_STATE_LABELS,
+  buildEvidenceLadder,
+  demoRelativeFile,
+  detectRepoExposure,
+  judgePreflight,
+  planDemoRun,
+  renderEvidenceLadder,
+  renderPreflightChecks,
+  resolveTrustedSessionContext,
+  verifyDemoArtifact,
+} from '../core/firstrun.js';
+import type { FirstRunCheck } from '../core/firstrun.js';
 import { DshRpc } from '../adapters/dsh/rpc.js';
 import { DshSessions } from '../adapters/dsh/sessions.js';
 import type { PromptDelivery } from '../adapters/dsh/sessions.js';
 import {
+  diagnoseBackendWorkspaceStore,
+  diagnoseStorageBridge,
+  diagnoseWorkspaceCache,
   lookupBackendWorkspace,
   lookupBridgedWorkspace,
   lookupCachedWorkspace,
   rememberWorkspace,
 } from '../adapters/dsh/workspace.js';
-import { formatOnceResultLine, locateSessionDir, readBodies, readLastTurn, readState, readTurnRange } from '../adapters/dsh/watch.js';
+import type { WorkspaceSourceDiagnosis } from '../adapters/dsh/workspace.js';
+import { formatOnceResultLine, locateSessionDir, probeNativeZstd, readBodies, readLastTurn, readState, readTurnRange } from '../adapters/dsh/watch.js';
 import type { LogBody, WatchState } from '../adapters/dsh/watch.js';
 import type { PermissionCheckResult, PermissionPreset, SessionInfo } from '../core/types.js';
 
 /** 包版本（单一来源=package.json，createRequire 读取，避免双维护漂移） */
 const require = createRequire(import.meta.url);
 const SERVER_VERSION: string = (require('../../package.json') as { version: string }).version;
+
+/**
+ * 包内 CLI 入口绝对路径（OB2.3/OB2.4：由插件给出，不让模型猜安装路径）。
+ * 与 patch 的 `createRequire(baseUrl).resolve('swarmops/package.json')` 反查同源思路，
+ * 这里因为 server 本身就在包内，直接按相对路径解析即可。
+ */
+const PACKAGE_ROOT = dirname(require.resolve('../../package.json'));
+const CLI_JS_PATH = join(PACKAGE_ROOT, 'dist', 'cli.js');
 
 /** 审计条目结构版本（结构变更时递增，D7 版本号入审计） */
 const AUDIT_SCHEMA_VERSION = 2;
@@ -139,14 +172,16 @@ interface ToolOutcome {
 interface ToolContext {
   sessions: DshSessions;
   server: Server;
-  /** sessions 根目录（sessionLastReply 自动定位用；SWARMOPS_SESSIONS_ROOT 覆盖 > APPDATA 推导） */
+  /** sessions 根目录（sessionLastReply 自动定位用；来源见 ctx.runtime.sessionsRoot.source） */
   sessionsRoot: string;
-  /** harness 根目录（workspace 映射缓存所在；SWARMOPS_HARNESS_HOME 覆盖 > APPDATA 推导） */
+  /** harness 根目录（workspace 映射缓存所在；来源见 ctx.runtime.harnessHome.source） */
   harnessHome: string;
-  /** DSH GUI profile 目录（desktop-storage.json 桥接源；SWARMOPS_PROFILE_DIR 覆盖 > harnessHome/profiles/web） */
+  /** DSH GUI profile 目录（desktop-storage.json 桥接源；来源见 ctx.runtime.profileDir.source） */
   profileDir: string;
   /** remote 事件流客户端（remote.mux + $events；挂起卡片程序化应答的基础设施，D40） */
   remoteEvents: DshRemoteEvents;
+  /** 运行上下文（OB2.1/OB2.2：路径来源、冲突、宿主身份、启动合同的单一事实源） */
+  runtime: RuntimeContext;
 }
 
 /** ============ 参数收窄与脱敏 ============ */
@@ -250,58 +285,52 @@ class AuditLogger {
   }
 }
 
-/** 审计根目录解析（SWARMOPS_AUDIT_DIR 覆盖 > %APPDATA%\swarmops\audit，对齐 auth.ts 的 appData 布局） */
-function resolveAuditRoot(): string {
-  const override = process.env['SWARMOPS_AUDIT_DIR'];
-  if (override !== undefined && override !== '') return override;
-  const appData = process.env['APPDATA'] ?? join(homedir(), 'AppData', 'Roaming');
-  return join(appData, 'swarmops', 'audit');
-}
+/** ============ 运行根解析（OB2.1：统一走 core/runtime，不再各自推导） ============ */
 
-/** sessions 根目录解析（S5：SWARMOPS_SESSIONS_ROOT 覆盖 > %APPDATA%\dsh-desktop\harness\sessions） */
-function resolveSessionsRoot(): string {
-  const override = process.env['SWARMOPS_SESSIONS_ROOT'];
-  if (override !== undefined && override !== '') return override;
-  const appData = process.env['APPDATA'] ?? join(homedir(), 'AppData', 'Roaming');
-  return join(appData, 'dsh-desktop', 'harness', 'sessions');
-}
+/**
+ * 本进程的运行上下文（main() 构造一次；工具层只读）。
+ *
+ * 为什么不在每个解析函数里各读一次环境：OB1 §2.1 实测四个解析函数各自 `%APPDATA%` 推导、
+ * 互不知道对方读了什么，导致「日志、sessions、profile、store 可能来自不同宿主」无法被发现。
+ * 现在统一由 `resolveRuntimeContext()` 给出，冲突在 `ctx.runtime.conflicts` 里显性列出。
+ *
+ * 惰性构造：模块级 `resolveRuntimeContext()` 会读文件系统（existsSync），
+ * 放在 main() 里构造可以保证测试注入的 env 先就位。
+ */
+let runtimeContext: RuntimeContext | null = null;
 
-/** harness 根目录解析（workspace-map.json 缓存所在；SWARMOPS_HARNESS_HOME 覆盖 > %APPDATA%\dsh-desktop\harness） */
-function resolveHarnessHome(): string {
-  const override = process.env['SWARMOPS_HARNESS_HOME'];
-  if (override !== undefined && override !== '') return override;
-  const appData = process.env['APPDATA'] ?? join(homedir(), 'AppData', 'Roaming');
-  return join(appData, 'dsh-desktop', 'harness');
-}
-
-/** GUI profile 目录解析（desktop-storage.json 桥接源；SWARMOPS_PROFILE_DIR 覆盖 > <harness>\profiles\web，2026-10-18 实测路径） */
-function resolveProfileDir(): string {
-  const override = process.env['SWARMOPS_PROFILE_DIR'];
-  if (override !== undefined && override !== '') return override;
-  return join(resolveHarnessHome(), 'profiles', 'web');
+/** 取运行上下文（首次调用时构造；同一进程只构造一次，保持与 main() 一致的事实） */
+function runtime(): RuntimeContext {
+  runtimeContext ??= resolveRuntimeContext();
+  return runtimeContext;
 }
 
 /** ============ workspaceId 动态解析（护栏①） ============ */
 
+/** 工作区解析结果：命中带来源，未命中带三路分类诊断（OB2.6：报错必须能指路） */
+type WorkspaceResolution =
+  | { ok: true; workspaceId: string; source: 'cache' | 'store' | 'bridge' }
+  | { ok: false; diagnoses: WorkspaceSourceDiagnosis[] };
+
 /**
  * 按 cwd 解析 workspaceId（sessionCreate/sessionOpen 建窗前调用）。
  * 顺序：缓存 → 后端权威存储 → GUI 排序表桥接（与 workspace.ts resolveWorkspaceIdByCwd 同序）；
- * 返回解析来源供预演摘要展示。三路都未命中返回 null——由调用方走显式报错（带修复指引）。
+ * 返回解析来源供预演摘要展示。三路都未命中返回分类诊断——由调用方走显式报错（带修复指引）。
  *
  * 分来源逐路查（而非调一次 resolveWorkspaceIdByCwd 再猜来源）：来源必须是**实际命中那一层**，
  * 猜会把"后端存储命中"误标成 bridge，进而触发不该有的桥接晋升写缓存。
  * 后端存储是同步文件读，放在拉 session/list 之前——它命中时省掉一次全量会话清单拉取。
+ *
+ * OB2.6 闭环：三路皆空时**再同步重试一次后端存储**（GUI 正常添加工作区后，store 立即有条目，
+ * 但缓存/GUI 排序表可能都还没更新）。重试仍在同一个函数里、用同一份文件读，不引入新状态。
  */
-async function resolveWorkspaceForCwd(
-  ctx: ToolContext,
-  cwd: string,
-): Promise<{ workspaceId: string; source: 'cache' | 'store' | 'bridge' } | null> {
+async function resolveWorkspaceForCwd(ctx: ToolContext, cwd: string): Promise<WorkspaceResolution> {
   const cached = lookupCachedWorkspace(ctx.harnessHome, cwd);
-  if (cached !== undefined) return { workspaceId: cached, source: 'cache' };
+  if (cached !== undefined) return { ok: true, workspaceId: cached, source: 'cache' };
   // 后端权威存储（D48）：harness/storages/workspace.json 的 tables.workspaces[].path，
   // path → workspaceId 直接映射，不依赖前端 flush，也不需 sessionId 中转。
   const stored = lookupBackendWorkspace(ctx.harnessHome, cwd);
-  if (stored !== undefined) return { workspaceId: stored, source: 'store' };
+  if (stored !== undefined) return { ok: true, workspaceId: stored, source: 'store' };
   // 桥接数据源：sessionId → cwd 全量映射（内部直拉，不过 MCP 返回通道，无 895 条 spill 问题）。
   // 拉取失败不抛——按"未命中"继续走，让上层报错信息如实反映三路皆空。
   const sessionCwds = new Map<string, string>();
@@ -314,21 +343,97 @@ async function resolveWorkspaceForCwd(
     // 桥接数据源不可用：交由 lookupBridgedWorkspace 以空映射返回 undefined
   }
   const bridged = lookupBridgedWorkspace(ctx.profileDir, cwd, sessionCwds);
-  return bridged !== undefined ? { workspaceId: bridged, source: 'bridge' } : null;
+  if (bridged !== undefined) return { ok: true, workspaceId: bridged, source: 'bridge' };
+  // OB2.6：GUI 正常添加后仍失败的闭环——重读一次 store（拉 session/list 期间可能刚落盘）。
+  // 只在"前两路都空"时才走，避免无谓的第二次文件读；仍只接受唯一候选。
+  const retried = lookupBackendWorkspace(ctx.harnessHome, cwd);
+  if (retried !== undefined) return { ok: true, workspaceId: retried, source: 'store' };
+  return { ok: false, diagnoses: diagnoseWorkspaceSources(ctx, cwd, sessionCwds) };
 }
 
-/** 解析失败的统一报错文案（自包含修复指引：调用方没有显式传 UUID 的退路，报错必须能指路） */
-function workspaceResolveError(cwd: string, ctx: ToolContext): ToolOutcome {
-  const message =
-    `无法解析 workspaceId：cwd = ${cwd}。`
-    + `未找到唯一有效映射（缺失、结构无效或候选有歧义）：① 缓存 ${join(ctx.harnessHome, 'workspace-map.json')}；`
-    + `② DSH 后端工作区存储 ${join(ctx.harnessHome, 'storages', 'workspace.json')}（tables.workspaces[].path）；`
-    + `③ GUI 排序表桥接 ${join(ctx.profileDir, 'desktop-storage.json')}（纯 API 建的会话不进 GUI 排序表）。`
-    + `修复：先在 ② 里核对该 cwd 是否已有条目（新工作区应有）；若 ② 缺失或指向别的 UUID，`
-    + `则确认该工作区对应的 workspace UUID 后，将其写入 workspace-map.json 的 byCwd：`
-    + `{ "${cwd.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase()}": "<完整UUID>" }，然后重试。`
-    + `server 不猜测、不取默认工作区（错开到别的项目比报错更坏）。`;
-  return invalidOutcome(message);
+/** 三路诊断的集合（OB2.6：分类报错，供 workspaceResolveError 组装可执行指引） */
+function diagnoseWorkspaceSources(
+  ctx: ToolContext,
+  cwd: string,
+  sessionCwds: Map<string, string>,
+): WorkspaceSourceDiagnosis[] {
+  return [
+    diagnoseWorkspaceCache(ctx.harnessHome, cwd),
+    diagnoseBackendWorkspaceStore(ctx.harnessHome, cwd),
+    diagnoseStorageBridge(ctx.profileDir, cwd, sessionCwds),
+  ];
+}
+
+/**
+ * 解析失败的报错（OB2.6 重写）：**先分类，再指路**。
+ *
+ * 原实现（OB1 §4.4 实测 `server.ts:320-332`）把「缺失 / 结构无效 / 候选有歧义」
+ * 混成一句，并让用户去 `workspace-map.json` 里手写 UUID——而 UUID 存在一个 37KB 的
+ * `storages/workspace.json` 里，普通用户不可读。这是"指引不可执行"。
+ *
+ * 现在的行为：
+ *   1. 逐来源给出状态（missing / invalid / ambiguous / no-match / hit）；
+ *   2. 若 store 里有**近似条目**（同末级目录名或仅大小写差异），直接把候选列出来；
+ *   3. 按"缺前置"与"前置已满足仍失败"两种情形给**不同的**下一步——
+ *      前者指向 GUI 添加步骤，后者明说这是实现/版本适配问题，不要用户手改映射；
+ *   4. 仍保留手写缓存的说明，但降级为最后手段，并明确它不解决问题本身。
+ */
+function workspaceResolveError(cwd: string, ctx: ToolContext, diagnoses: WorkspaceSourceDiagnosis[]): ToolOutcome {
+  const bySource = new Map(diagnoses.map((item) => [item.source, item]));
+  const store = bySource.get('store');
+  const bridge = bySource.get('bridge');
+  const cache = bySource.get('cache');
+  const normalized = cwd.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
+
+  // 前置是否已满足：store 里有有效条目，或 bridge 里有条目 ⇒ 工作区确实在 GUI 里添加过。
+  const prerequisitesPresent =
+    (store !== undefined && store.state !== 'missing' && store.state !== 'invalid' && store.state !== 'unit-mismatch')
+    || (bridge !== undefined && bridge.state !== 'missing');
+
+  const lines: string[] = [
+    `无法解析 workspaceId：cwd = ${cwd}。`,
+    'server 不猜测、不取默认工作区（错开到别的项目比报错更坏）。',
+    '',
+    '逐来源状态（按解析优先级）：',
+  ];
+  const label: Record<WorkspaceSourceDiagnosis['source'], string> = {
+    cache: '① 缓存',
+    store: '② DSH 后端工作区存储',
+    bridge: '③ GUI 排序表桥接',
+  };
+  for (const item of diagnoses) {
+    const entries = item.entryCount > 0 ? `，共 ${item.entryCount} 条` : '';
+    lines.push(`  ${label[item.source]} [${item.state}] ${item.file}`);
+    lines.push(`    ${item.detail}${entries}`);
+    if (item.state === 'ambiguous' && item.candidates !== undefined) {
+      lines.push(`    候选（不猜，请确认后重试）：${item.candidates.join(', ')}`);
+    }
+    if (item.nearMatches.length > 0) {
+      const shown = item.nearMatches.slice(0, 3).map((m) => `${m.path} → ${m.workspaceId}`);
+      lines.push(`    近似条目：${shown.join('；')}${item.nearMatches.length > 3 ? `（另 ${item.nearMatches.length - 3} 条）` : ''}`);
+    }
+  }
+
+  lines.push('');
+  if (!prerequisitesPresent) {
+    lines.push('判定：**前置缺失**——宿主侧没有该 cwd 的工作区记录，这不是本工具的问题。');
+    lines.push('下一步（按序，任一步完成后重试本工具即可）：');
+    lines.push('  1. 在 DSH GUI 里用"添加工作区"打开该目录（必须是真的项目根，不是子目录）；');
+    lines.push('  2. 在 GUI 里至少打开一次该工作区的会话（让前端把会话顺序落进 desktop-storage.json）；');
+    lines.push('  3. 重试；若仍失败，把上面三段状态原文反馈给维护者——说明是版本适配问题，不要手改 JSON。');
+  } else {
+    lines.push('判定：**前置已满足但仍未解析成功**——这是实现或版本适配问题，不是缺少前置步骤。');
+    lines.push('下一步：');
+    lines.push('  1. 不要手改 workspace-map.json 或 storages/workspace.json（手改会把错误变成持久状态）；');
+    lines.push('  2. 把上面三段状态原文（含 state 与近似条目）反馈给维护者，这属于本批要修的实现缺陷；');
+    lines.push('  3. 临时绕过：在同一 cwd 下先用 GUI 打开一个会话，再重试（桥接路径可能因此命中）。');
+  }
+  lines.push('');
+  lines.push(
+    '说明：workspace-map.json 只是缓存，写入它不会让缺失的工作区出现；'
+    + `它的键形如 { "${normalized}": "<workspaceId>" }，仅在确认 UUID 后作为最后手段使用。`,
+  );
+  return invalidOutcome(lines.join('\n'));
 }
 
 /** 组装一条审计条目（字段合同见文件头护栏③） */
@@ -771,6 +876,85 @@ const TOOLS: readonly Tool[] = [
       required: ['sessionId', 'cwd'],
     },
   },
+  {
+    name: 'sessionFirstRunCheck',
+    description:
+      '首次运行前置检查（OB3.3，只读，无确认门）：把「工作区 / 宿主身份 / 宿主日志 / 原生依赖 / 模型路由 / '
+      + '看守启动命令 / 版本控制暴露面 / 重复注册 / 真实演示证据」逐项判成**四态之一**——'
+      + '可见 · 静态检查通过 · 缺前置 · 无法核实 · 未跑过（不会出现"演示通过"：本工具没有执行任何演示）。'
+      + '**缺前置或无法核实都不许开窗**：返回里 mayOpenWindow=false 时，禁止调用 sessionOpen 开窗。'
+      + '模型路由只接受显式传入或从本会话投影取（sessionId + cwd 必须与 session/list 一致），'
+      + '**不从列表首条猜、不用作者默认值**；拿不到就记"无法核实"并请用户点名。'
+      + 'demoPlan 给出唯一 runId 与全部写入点（新建目录，不覆盖既有文件）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string', description: '本次工作区绝对路径（必传；用于落点计划与 Git 暴露面判断）' },
+        sessionId: {
+          type: 'string',
+          description: '主会话 id（可选；给了就按 session/list 投影校验存在性与 cwd 一致性，用于取模型路由）',
+        },
+        provider: { type: 'string', description: '用户点名的 provider（可选；与 model/reasoningEffort 同时给才生效）' },
+        model: { type: 'string', description: '用户点名的 model（可选）' },
+        reasoningEffort: { type: 'string', description: '用户点名的 reasoningEffort（可选，上游原生字段）' },
+        modelSource: { type: 'string', description: '模型路由的来源说明（如"用户点名"/"主会话 lastUsed"）' },
+        watcherLauncher: {
+          type: 'string',
+          description: '看守启动命令（swarmops launcher 的输出；缺它记为"无法核实"，不允许开窗）',
+        },
+      },
+      required: ['cwd'],
+    },
+  },
+  {
+    name: 'sessionDemoVerify',
+    description:
+      '演示产物的**主窗独立核验**（OB3.5，只读，无确认门）：从磁盘读固定路径，逐项核 ①路径=计划值 '
+      + '②内容=固定串 "Hello from SwarmOps" ③mtime ≥ worker 轮次起点（禁把旧残留当本轮产物）④哈希一致。'
+      + '再按四级证据阶梯（accepted → completed → 候选交付 → 核验通过）给出**能声称到哪一级**：'
+      + '只有四级全到才 canClaimVerified=true；只 completed 或只 accepted 一律 false。'
+      + '纪律：本工具只读文件，不写、不改、不删；主窗不得自己写产物来"补完"闭环。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: '本次演示的 runId（由 sessionFirstRunCheck 的 demoPlan 给出，不接受自造名字）' },
+        cwd: { type: 'string', description: '演示所在工作区绝对路径（必传）' },
+        workerSessionId: { type: 'string', description: 'worker 会话 id（可选；缺它不能算核验通过）' },
+        watcherJobId: { type: 'string', description: '看守后台作业 id（可选；缺它不能算核验通过）' },
+        frozenAfterSeq: { type: 'number', description: '投递时冻结的游标（可选；缺它无法判断终态是否落在本轮）' },
+        turnEndSeq: { type: 'number', description: '看守报出的终态 seq（可选）' },
+        turnEndKind: {
+          type: 'string',
+          description: '终态 kind（completed/aborted/error；可选）',
+          enum: ['completed', 'aborted', 'error'],
+        },
+        deliveryState: {
+          type: 'string',
+          description: '投递状态（accepted/unknown/rejected；可选）',
+          enum: ['accepted', 'unknown', 'rejected'],
+        },
+        workerTurnStartMs: {
+          type: 'number',
+          description: 'worker 本轮 turn/start 的毫秒时间戳（可选；缺它时"是否本轮产物"记为无法判定）',
+        },
+      },
+      required: ['runId', 'cwd'],
+    },
+  },
+  {
+    name: 'sessionDoctor',
+    description:
+      '只读运行环境诊断（OB2.2）：报告当前进程解析出的 harness 根 / profile 目录 / sessions 根 / 宿主日志 / 审计根'
+      + '各自的**来源与是否存在**、宿主注入了哪些 DSH_* 定位值、原生依赖（@mongodb-js/zstd）能否加载并完成压缩往返、'
+      + '以及宿主 profile patch 里是否存在与本插件重复的旧 mcp-swarmops 注册。'
+      + '所有来源冲突并列展示，不静默选边；输出不含 token/cookie 等凭据（DSH_WEB_URL 已剥 query）。'
+      + '**默认不暴露**：仅在 SWARMOPS_MCP_EXTRA_TOOLS=sessionDoctor 时可见——调度流水线不需要它，'
+      + '避免模型在不该诊断时误调；日常排查优先用 CLI `swarmops doctor`。',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
 ];
 
 /** 调度流水线必需的工具（默认只暴露这七个）。
@@ -788,6 +972,10 @@ const PIPELINE_TOOLS: ReadonlySet<string> = new Set([
   'sessionList',
   'sessionLastReply',
   'sessionTurnRange',
+  // OB3.2/OB3.3/OB3.5：首次体验的只读两件（检查 + 核验）。它们不写任何东西，
+  // 所以进流水线默认集不会诱使模型误发写动作；反而少了它们，模型只能"凭感觉"开窗。
+  'sessionFirstRunCheck',
+  'sessionDemoVerify',
 ]);
 
 /** 额外放出的工具（逗号分隔），例：SWARMOPS_MCP_EXTRA_TOOLS=sessionWatch */
@@ -1022,7 +1210,7 @@ async function toolSessionCreate(args: Record<string, unknown>, ctx: ToolContext
     return invalidOutcome('sessionCreate 需要必传参数 cwd（string，调用方工作区路径；workspaceId 由 server 按 cwd 解析）');
   }
   const resolved = await resolveWorkspaceForCwd(ctx, cwd);
-  if (resolved === null) return workspaceResolveError(cwd, ctx);
+  if (!resolved.ok) return workspaceResolveError(cwd, ctx, resolved.diagnoses);
   const workspaceId = resolved.workspaceId;
   return await guardedWrite(
     {
@@ -1087,7 +1275,7 @@ async function toolSessionOpen(args: Record<string, unknown>, ctx: ToolContext):
     );
   }
   const resolved = await resolveWorkspaceForCwd(ctx, cwd);
-  if (resolved === null) return workspaceResolveError(cwd, ctx);
+  if (!resolved.ok) return workspaceResolveError(cwd, ctx, resolved.diagnoses);
   const workspaceId = resolved.workspaceId;
   return await guardedWrite(
     {
@@ -1239,6 +1427,14 @@ function safeLocateSessionDir(root: string, sessionId: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * demo 产物的相对路径（OB3.4/OB3.5）：**只接受合法 runId 形态**。
+ * 用 `demoRelativeFile` 做同一份校验，避免 `..`/绝对路径把读取带出 demo 目录。
+ */
+function demoRelativeFileSafe(runId: string): string {
+  return demoRelativeFile(runId);
 }
 
 /** sessionPrompt：sessionId/content 必传（mode 枚举校验），确认门包装。
@@ -1454,6 +1650,400 @@ async function toolSessionAnswerQuestion(args: Record<string, unknown>, ctx: Too
   };
 }
 
+/**
+ * sessionDoctor：只读环境诊断（OB2.2）。
+ *
+ * 设计取舍（三条）：
+ *   ① **不把「某个 sessionList 有数据」当正确实例**：那只能证明"连上了某个 DSH"，
+ *      证明不了连的是**这个**宿主。所以本工具报的是每个路径的**来源**（option / SWARMOPS_* /
+ *      DSH_* / 默认布局）与冲突，而不是"能取到数据"。
+ *   ② **错误与未知分开**：`state: 'error'` 是"确定不可用"（文件不存在/原生加载失败）；
+ *      `state: 'unknown'` 是"无法核实"（没收到宿主注入值、无从判断是否同一宿主）。
+ *   ③ **不泄凭据**：只报路径与来源；`DSH_WEB_URL` 已剥 query；原生诊断只含包名与错误码。
+ */
+/**
+ * sessionFirstRunCheck（OB3.2 / OB3.3）：首次运行前置检查，**只读**。
+ *
+ * 与 `swarmops firstrun check` 共用同一批判定函数（`core/firstrun.ts`），差别只在事实来源：
+ *   - CLI 版从运行上下文与命令行取；
+ *   - 本版从**工具调用参数 + session/list 投影**取（因为 MCP 进程看不到调用方的会话对象）。
+ *
+ * 三条不可越的边界：
+ *   ① 缺前置 / 无法核实 ⇒ `mayOpenWindow=false`，调用方**不得**接着调 sessionOpen；
+ *   ② 模型路由绝不猜：不给就记"无法核实"，给了就要能核（provider/model/effort 三者齐）；
+ *   ③ 真实演示证据恒为 `not-run`：本工具没有执行任何演示，不允许出现"演示通过"。
+ */
+async function toolSessionFirstRunCheck(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
+  const cwd = reqString(args, 'cwd');
+  if (cwd === undefined) {
+    return invalidOutcome('sessionFirstRunCheck 需要必传参数 cwd（string，本次工作区绝对路径）');
+  }
+  const sessionId = reqString(args, 'sessionId');
+  const provider = reqString(args, 'provider');
+  const model = reqString(args, 'model');
+  const reasoningEffort = reqString(args, 'reasoningEffort');
+  const modelSource = reqString(args, 'modelSource');
+  const watcherLauncher = reqString(args, 'watcherLauncher');
+
+  const checks: FirstRunCheck[] = [];
+  const notes: string[] = [];
+
+  // ① 落点计划（同时证明 cwd 可用、且不会覆盖既有目录）
+  const planned = planDemoRun({ cwd });
+  checks.push({
+    id: 'workspace',
+    label: '工作区可写且落点唯一（不覆盖既有文件）',
+    state: planned.ok ? 'static-ok' : 'missing-prerequisite',
+    detail: planned.ok ? `计划落点：${planned.plan.dir}` : planned.reason,
+    hint: planned.ok ? undefined : '在 DSH GUI 里用"添加工作区"打开真实项目根（不是子目录），再重试。',
+  });
+
+  // ② 宿主身份（来源可核，不只看"能不能取到数据"）
+  const hostIdentified = ctx.runtime.host.dshHome !== null || ctx.runtime.host.profileDir !== null;
+  checks.push({
+    id: 'host-identity',
+    label: '宿主定位值（DSH_HOME / profile）',
+    state: hostIdentified ? 'static-ok' : 'unverifiable',
+    detail: hostIdentified
+      ? `harness 根来源 ${ctx.runtime.harnessHome.source}；profile 来源 ${ctx.runtime.profileDir.source}`
+      : '未收到任何 DSH_* 定位值：路径来自覆盖或默认布局，无法证明连的是启动本进程的宿主。',
+    hint: hostIdentified ? undefined : '由宿主 bundle 正常启动时应收到；缺它说明 patch 的 env 没传回。',
+  });
+
+  // ③ 宿主日志（端口/token 唯一来源）
+  checks.push({
+    id: 'harness-log',
+    label: '宿主日志（RPC 端口/token 的唯一来源）',
+    state: ctx.runtime.harnessLog.exists ? 'static-ok' : 'missing-prerequisite',
+    detail: `${ctx.runtime.harnessLog.exists ? '存在' : '不存在'}：${ctx.runtime.harnessLog.path}`,
+    hint: ctx.runtime.harnessLog.exists ? undefined : '确认 DSH 至少启动过一次；本工具不会创建宿主数据目录。',
+  });
+
+  // ④ 原生依赖
+  const native = await probeNativeZstd();
+  checks.push({
+    id: 'native-zstd',
+    label: '原生依赖 @mongodb-js/zstd（看守与正文回取需要）',
+    state: native.available ? 'static-ok' : 'missing-prerequisite',
+    detail: native.available ? `可用：${native.binaryPath ?? '(未解析到路径)'}` : `${native.code}：${native.message ?? ''}`,
+    hint: native.available ? undefined : '在宿主里按"逐包批准"安装该依赖；不要关闭全局安装脚本保护。',
+  });
+
+  // ⑤ 模型路由：显式点名优先；否则从**正式会话投影**取（需 sessionId + cwd 一致）
+  let route: { provider: string; model: string; reasoningEffort: string; source: string } | null = null;
+  let routeGap: string | null = null;
+  if (provider !== undefined && model !== undefined && reasoningEffort !== undefined) {
+    route = {
+      provider,
+      model,
+      reasoningEffort,
+      source: modelSource ?? '调用方显式传入（来源未注明）',
+    };
+  } else if (provider !== undefined || model !== undefined || reasoningEffort !== undefined) {
+    routeGap = 'provider/model/reasoningEffort 三者必须同时给（上游路由三件套，缺一不可用）。';
+  } else if (sessionId !== undefined) {
+    try {
+      const sessions = await ctx.sessions.sessionList();
+      const trusted = resolveTrustedSessionContext({
+        sessions: sessions.map((item) => ({
+          sessionId: item.sessionId,
+          cwd: sessionCwd(item),
+          modelSelection: item.projections?.values?.modelSelection ?? null,
+        })),
+        sessionId,
+        cwd,
+      });
+      if (!trusted.ok) {
+        routeGap = `${trusted.message} ${trusted.hint}`;
+      } else {
+        notes.push(...trusted.notes);
+        if (trusted.model !== null) {
+          route = {
+            provider: trusted.model.provider,
+            model: trusted.model.model,
+            reasoningEffort: trusted.model.reasoningEffort,
+            source: trusted.model.source,
+          };
+        } else {
+          routeGap = trusted.modelGap;
+        }
+      }
+    } catch {
+      routeGap = '拉取 session/list 失败（宿主 RPC 不可用）：无法从会话投影取模型路由。';
+    }
+  } else {
+    routeGap =
+      '既没有显式传 provider/model/reasoningEffort，也没有传 sessionId 让我从会话投影取：'
+      + '**本工具不会猜一个模型**（不用列表首条、不用作者默认值）。';
+  }
+  checks.push({
+    id: 'model-route',
+    label: '模型路由（provider / model / reasoningEffort）',
+    state: route === null ? 'unverifiable' : 'static-ok',
+    detail: route === null
+      ? (routeGap ?? '未提供模型路由')
+      : `${route.provider} / ${route.model} / ${route.reasoningEffort}（来源：${route.source}）`,
+    hint: route === null ? '让用户点名，或由主窗从本会话投影的 modelSelection.lastUsed 取值后显式传入。' : undefined,
+  });
+
+  // ⑥ 看守启动命令
+  const launcher = buildLauncherPayload(ctx.runtime, CLI_JS_PATH, SERVER_VERSION);
+  checks.push({
+    id: 'watcher-launcher',
+    label: '看守启动命令（launcher）',
+    state: watcherLauncher === undefined ? 'unverifiable' : 'static-ok',
+    detail: watcherLauncher ?? '未提供：演示需要它来派独立看守；缺它就不开窗。',
+    hint: watcherLauncher === undefined
+      ? `先取本返回里的 launcher.watchPrefix，拼成完整命令后作为 watcherLauncher 再调一次。`
+      : undefined,
+  });
+
+  // ⑦ 版本控制暴露面
+  const exposure = detectRepoExposure(cwd);
+  checks.push({
+    id: 'repo-exposure',
+    label: '版本控制暴露面（.agents/ 是否被忽略）',
+    state: exposure.agentsIgnored === 'yes' ? 'static-ok' : 'unverifiable',
+    detail: exposure.reason,
+    hint: exposure.agentsIgnored === 'no'
+      ? '本工具不会偷偷改忽略规则；若不愿这些文件进版本控制，请用户单独授权后自行添加规则。'
+      : undefined,
+  });
+
+  // ⑧ 重复注册（只报告）
+  const legacy = detectLegacyRegistration(ctx.runtime.patchFile.path);
+  checks.push({
+    id: 'duplicate-registration',
+    label: '重复注册（手写 mcp-swarmops 条目）',
+    state: !legacy.readable || legacy.present ? 'unverifiable' : 'static-ok',
+    detail: !legacy.readable
+      ? `无法读取宿主 patch：${legacy.unreadableReason}`
+      : legacy.present
+        ? `宿主 patch 第 ${legacy.lines.join(', ')} 行有手写条目：可能出现两套同名工具（只报告，不删不改）`
+        : '未发现手写条目',
+  });
+
+  // ⑨ 真实演示证据：恒为未跑过（本工具不执行演示）
+  checks.push({
+    id: 'demo-evidence',
+    label: '最近一次真实演示',
+    state: 'not-run',
+    detail: '本工具没有执行任何演示，因此没有任何闭环证据。',
+    hint: '要拿到"演示通过"必须走完四级证据阶梯（用 sessionDemoVerify 逐级核）。',
+  });
+
+  const verdict = judgePreflight(checks);
+  const stateCounts: Partial<Record<string, number>> = {};
+  for (const check of checks) stateCounts[check.state] = (stateCounts[check.state] ?? 0) + 1;
+
+  const text = JSON.stringify(
+    {
+      schema: 'swarmops.firstrun-check/1',
+      version: SERVER_VERSION,
+      cwd,
+      sessionId: sessionId ?? null,
+      checks,
+      stateCounts,
+      verdict,
+      demoPlan: planned.ok
+        ? {
+          runId: planned.plan.runId,
+          dir: planned.plan.dir,
+          filePath: planned.plan.filePath,
+          handoffPath: planned.plan.handoffPath,
+          content: planned.plan.content,
+          writeSet: planned.plan.writeSet,
+        }
+        : null,
+      launcher: {
+        runtime: launcher.runtime,
+        executable: launcher.executable,
+        cliJs: launcher.cliJs,
+        watchPrefix: launcher.watchPrefix,
+        envKeys: Object.keys(launcher.env).sort(),
+      },
+      notes: [
+        ...notes,
+        '本工具只读：不建目录、不写文件、不开窗、不改宿主。',
+        'verdict.mayOpenWindow=false 时禁止继续开窗（缺前置/无法核实都不开）。',
+      ],
+      rendered: renderPreflightChecks(checks),
+    },
+    null,
+    2,
+  );
+  return { ok: true, isError: false, outcome: 'executed', text, groupKey: sanitizeGroupKey(cwd), targetCwd: cwd };
+}
+
+/**
+ * sessionDemoVerify（OB3.5）：产物核验 + 证据阶梯，**只读**。
+ *
+ * 为什么必须由主窗调、而不是让 worker 自报：worker 自报路径/内容曾经错得和结论一起
+ * 错（2026-10-19 QA-R3-P2 实证）。这里由 MCP server（主窗侧）**从磁盘真读**固定路径，
+ * 再把证据映射成四级阶梯——只 completed 或只 accepted 一律 `canClaimVerified=false`。
+ */
+async function toolSessionDemoVerify(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
+  const runId = reqString(args, 'runId');
+  const cwd = reqString(args, 'cwd');
+  if (runId === undefined || cwd === undefined) {
+    return invalidOutcome('sessionDemoVerify 需要必传参数 runId 与 cwd（均 string）');
+  }
+  const planned = planDemoRun({ cwd });
+  if (!planned.ok) {
+    return invalidOutcome(`sessionDemoVerify：${planned.reason}`);
+  }
+  // runId 必须与"按同一规则重算的形态"一致；不要求等于新生成的 plan.runId（那会每次不同），
+  // 但必须是合法形态，且路径必须落在 demo 子目录下——防止用 `..` 之类读到别处。
+  let filePath: string;
+  try {
+    filePath = join(planned.plan.cwd, demoRelativeFileSafe(runId));
+  } catch {
+    return invalidOutcome(
+      `sessionDemoVerify：runId "${runId}" 形态非法（应为 <yyyyMMdd-HHmmss>-<6 位小写字母或数字>）；`
+      + '不接受自造名字或路径片段。',
+    );
+  }
+
+  let content: string;
+  try {
+    content = readFileSync(filePath, 'utf8');
+  } catch {
+    return invalidOutcome(
+      `sessionDemoVerify：读不到产物 ${filePath}。`
+      + '这通常意味着 worker 还没写、或写到了别处——**不要**让主窗自己补写一个文件来"完成"闭环。',
+    );
+  }
+
+  const num = (key: string): number | null => {
+    const value = args[key];
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  };
+  const workerTurnStartMs = num('workerTurnStartMs');
+  const frozenAfterSeq = num('frozenAfterSeq');
+  const turnEndSeq = num('turnEndSeq');
+  const turnEndKindRaw = reqString(args, 'turnEndKind');
+  const turnEndKind = turnEndKindRaw === 'completed' || turnEndKindRaw === 'aborted' || turnEndKindRaw === 'error'
+    ? turnEndKindRaw
+    : null;
+  const deliveryRaw = reqString(args, 'deliveryState');
+  const deliveryState = deliveryRaw === 'accepted' || deliveryRaw === 'unknown' || deliveryRaw === 'rejected'
+    ? deliveryRaw
+    : null;
+  const workerSessionId = reqString(args, 'workerSessionId');
+  const watcherJobId = reqString(args, 'watcherJobId');
+
+  const plan = { ...planned.plan, runId, filePath };
+  const artifact = verifyDemoArtifact({ plan, actualPath: filePath, content, workerTurnStartMs });
+  const ladder = buildEvidenceLadder({
+    runId,
+    cwd: planned.plan.cwd,
+    workerSessionId: workerSessionId ?? null,
+    watcherJobId: watcherJobId ?? null,
+    frozenAfterSeq,
+    turnEndSeq,
+    turnEndKind,
+    deliveryState,
+    artifactVerified: artifact.ok,
+    mainWindowReadBack: true, // 本工具**就是**主窗侧从磁盘回读；worker 自报不参与
+  });
+
+  const text = JSON.stringify(
+    {
+      schema: 'swarmops.demo-verify/1',
+      version: SERVER_VERSION,
+      runId,
+      cwd: planned.plan.cwd,
+      artifact: {
+        ok: artifact.ok,
+        path: artifact.path,
+        bytes: artifact.bytes,
+        mtimeMs: artifact.mtimeMs,
+        sha256: artifact.sha256,
+        checks: artifact.checks,
+      },
+      evidence: {
+        claimable: ladder.claimable,
+        canClaimVerified: ladder.canClaimVerified,
+        steps: ladder.steps,
+        warnings: ladder.warnings,
+      },
+      rendered: renderEvidenceLadder(ladder),
+    },
+    null,
+    2,
+  );
+  return { ok: true, isError: false, outcome: 'executed', text, groupKey: sanitizeGroupKey(cwd), targetCwd: cwd };
+}
+
+/** sessionDoctor：只读运行环境诊断（OB2.2），默认不暴露 */
+async function toolSessionDoctor(_args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
+  const runtimeProjection = describeRuntimeContext(ctx.runtime);
+  const native = await probeNativeZstd();
+  const legacy = detectLegacyRegistration(ctx.runtime.patchFile.path);
+  const launcher = buildLauncherPayload(ctx.runtime, CLI_JS_PATH, SERVER_VERSION);
+
+  // 判定口径：host 是否提供了定位值（用于区分"错误"与"未知"）
+  const hostSignals = ctx.runtime.host;
+  const hostIdentified = hostSignals.dshHome !== null || hostSignals.profileDir !== null;
+  const errors = ctx.runtime.diagnostics.filter((item) => item.severity === 'error');
+  const unknown: string[] = [];
+  if (!hostIdentified) {
+    unknown.push(
+      '未收到任何宿主注入的 DSH_* 定位值（DSH_HOME / DSH_PROFILE / DSH_PROFILE_DIR 全空）：'
+      + '当前路径全部来自 SWARMOPS_* 覆盖或默认布局，无法证明连的是启动本进程的那个宿主。'
+      + '若 patch 的 env 未显式传回这些变量，子进程就看不到它们（宿主会 scrub 所有 DSH_*）。',
+    );
+  }
+  if (ctx.runtime.harnessLog.exists && !ctx.runtime.harnessLog.source.startsWith('env:DSH') && ctx.runtime.harnessLog.source !== 'option') {
+    unknown.push('宿主日志路径不是由 DSH_HOME 推导，也不是显式传入：无法确认它属于当前宿主。');
+  }
+
+  const text = JSON.stringify(
+    {
+      schema: 'swarmops.doctor/1',
+      version: SERVER_VERSION,
+      runtime: runtimeProjection,
+      native: {
+        packageName: native.packageName,
+        available: native.available,
+        binaryPath: native.binaryPath,
+        binaryMtime: native.binaryMtime,
+        code: native.code,
+        message: native.message,
+        nextSteps: native.nextSteps,
+      },
+      launcher: {
+        // 供调度方交给独立 watcher（OB2.4）：不靠模型猜安装路径
+        schema: launcher.schema,
+        runtime: launcher.runtime,
+        executable: launcher.executable,
+        cliJs: launcher.cliJs,
+        envKeys: Object.keys(launcher.env).sort(),
+        watchPrefix: launcher.watchPrefix,
+        reason: launcher.reason,
+      },
+      registration: {
+        // OB2.8：只报告，绝不自动删除旧注册
+        patchFile: ctx.runtime.patchFile.path,
+        legacyEntry: legacy,
+        note: legacy.present
+          ? '宿主 profile 里存在手写的 mcp-swarmops 条目（与插件 bundle 的条目可能重复）。'
+            + '本工具只报告，不删除也不改写；保留哪一种安装形态由用户决定。'
+          : '宿主 profile 里没有手写的 mcp-swarmops 条目（插件 bundle 条目在运行时插入，不写回该文件）。',
+      },
+      verdict: {
+        // 明确区分"错误"与"未知"：未知不等于错误，也不等于可用
+        errors: errors.map((item) => ({ code: item.code, message: item.message })),
+        unknown,
+        usable: errors.length === 0,
+      },
+    },
+    null,
+    2,
+  );
+  return { ok: true, isError: false, outcome: 'executed', text, groupKey: 'global', targetCwd: null };
+}
+
 /** sessionList：只读直通；可选过滤（D7 只增——一个过滤都不传时，返回与旧版逐字段一致）。
  * 动因：全量返回实测 895 条 / 700KB+，弱模型上下文会被打爆，好模型也白烧；
  * 而调度者绝大多数时候只关心「本项目 + 运行中」的那几扇窗。 */
@@ -1565,6 +2155,12 @@ async function handleToolCall(
       outcome = await toolSessionPrompt(args, ctx);
     } else if (toolName === 'sessionAnswerQuestion') {
       outcome = await toolSessionAnswerQuestion(args, ctx);
+    } else if (toolName === 'sessionFirstRunCheck') {
+      outcome = await toolSessionFirstRunCheck(args, ctx);
+    } else if (toolName === 'sessionDemoVerify') {
+      outcome = await toolSessionDemoVerify(args, ctx);
+    } else if (toolName === 'sessionDoctor') {
+      outcome = await toolSessionDoctor(args, ctx);
     } else {
       const message = `未知工具：${toolName}（当前启用：${EXPOSED_TOOLS.map((t) => t.name).join(', ')}）`;
       outcome = { ok: false, isError: true, outcome: 'error', text: JSON.stringify({ error: message }, null, 2), groupKey: 'global', targetCwd: null, errorMessage: message };
@@ -1608,16 +2204,71 @@ async function handleToolCall(
 
 /** ============ server 组装与入口 ============ */
 
+/**
+ * 启动诊断（OB2.2 / OB2.7）：把"读的是哪个宿主、缺什么、原生依赖能不能用"写进 stderr。
+ *
+ * 为什么必须走 stderr：DSH 桌面的日志桥**只桥 warn/error，不桥 info**（OB1 实测），
+ * 而宿主 `failOnStartupError` 默认 false ⇒ 启动失败时宿主照常启动、工具静默消失。
+ * 因此"插件是否就绪"的唯一可观察证据必须落在 stderr 上。
+ *
+ * 纪律：只写路径、来源、错误码与包名——**绝不写 token/cookie/任何凭据**。
+ */
+async function reportStartupDiagnostics(ctx: RuntimeContext): Promise<void> {
+  for (const diagnostic of ctx.diagnostics) {
+    if (diagnostic.severity === 'info') continue; // info 只在 doctor 里展示，不污染宿主日志
+    process.stderr.write(`${formatDiagnosticLine(diagnostic)}\n`);
+  }
+  if (ctx.launch.warnings.length > 0) {
+    for (const warning of ctx.launch.warnings) process.stderr.write(`[swarmops] launch ${warning}\n`);
+  }
+  // OB2.8：旧手写注册与插件 bundle 条目可能重复。只报告，**绝不删除或改写**——
+  // 保留哪一种安装形态是用户的决定（本批禁止自动删旧注册/用户配置）。
+  const legacy = detectLegacyRegistration(ctx.patchFile.path);
+  if (!legacy.readable) {
+    process.stderr.write(
+      `[swarmops] registration unverified ${legacy.unreadableReason}（无法判断是否存在重复注册；不影响本进程）\n`,
+    );
+  } else if (legacy.present) {
+    process.stderr.write(
+      `[swarmops] registration duplicate 宿主 profile 第 ${legacy.lines.join(', ')} 行有手写的 mcp-swarmops 条目；`
+      + '插件 bundle 也会插一条同 id 条目，可能出现两套同名工具。本工具只报告，不删除、不改写。'
+      + `位置：${ctx.patchFile.path}\n`,
+    );
+  }
+  // OB2.7：原生依赖探针（惰性加载 + 真实压缩往返）。失败只报，不阻塞 server 启动——
+  // 不依赖解压的工具（建窗/投递/列表）仍然可用，这比"整个 server 起不来"更有用。
+  const native = await probeNativeZstd();
+  if (native.available) {
+    process.stderr.write(
+      `[swarmops] native ok ${native.packageName} binary=${native.binaryPath ?? '(未解析到路径)'} mtime=${native.binaryMtime ?? '(未知)'}\n`,
+    );
+  } else {
+    process.stderr.write(
+      `[swarmops] native unavailable ${native.packageName} code=${native.code} ${native.message ?? ''}\n`,
+    );
+    for (const step of native.nextSteps) process.stderr.write(`[swarmops] native next ${step}\n`);
+  }
+}
+
 /** 组装并启动 stdio MCP server（dist 下由 node 直接运行本文件） */
 export async function main(): Promise<void> {
+  // OB2.1：所有路径来自同一个运行上下文（消费宿主注入的 DSH_HOME/DSH_PROFILE_DIR 等），
+  // 不再各自按 %APPDATA% 推导。严格模式（SWARMOPS_RUNTIME_STRICT=1）下冲突即拒绝启动。
+  const runtimeCtx = runtime();
+  assertRuntimeUsable(runtimeCtx);
+
   // SWARMOPS_HARNESS_LOG：测试注入口（指向假日志，让探针不依赖真实 DSH 运行时）；
-  // 未设置时走默认推导，生产行为零变化（与 auth.ts harnessLogPath 最高优先级选项衔接）。
+  // 未设置时走统一解析（含 DSH_HOME 推导），生产行为与旧版一致但来源可核。
   const harnessLogOverride = process.env['SWARMOPS_HARNESS_LOG'];
-  const auth = new DshAuth({ harnessLogPath: harnessLogOverride !== undefined && harnessLogOverride !== '' ? harnessLogOverride : undefined });
+  const auth = new DshAuth({
+    harnessLogPath: harnessLogOverride !== undefined && harnessLogOverride !== ''
+      ? harnessLogOverride
+      : runtimeCtx.harnessLog.path,
+  });
   const rpc = new DshRpc(auth);
   const sessions = new DshSessions(rpc);
-  const audit = new AuditLogger(resolveAuditRoot());
-  const sessionsRoot = resolveSessionsRoot();
+  const audit = new AuditLogger(runtimeCtx.auditRoot.path);
+  const sessionsRoot = runtimeCtx.sessionsRoot.path;
   // D40：remote 事件流常驻客户端（remote.mux + $events）。连接失败仅告警不阻塞 server 启动
   // （DSH 未启动时退避重连；工具调用时缓存未命中会显性报错）。
   const remoteEvents = new DshRemoteEvents(rpc, auth);
@@ -1631,10 +2282,13 @@ export async function main(): Promise<void> {
     sessions,
     server,
     sessionsRoot,
-    harnessHome: resolveHarnessHome(),
-    profileDir: resolveProfileDir(),
+    harnessHome: runtimeCtx.harnessHome.path,
+    profileDir: runtimeCtx.profileDir.path,
     remoteEvents,
+    runtime: runtimeCtx,
   };
+
+  await reportStartupDiagnostics(runtimeCtx);
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...EXPOSED_TOOLS] }));
   server.setRequestHandler(CallToolRequestSchema, async (request) =>

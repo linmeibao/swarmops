@@ -2,7 +2,7 @@
 
 > **定位**：原理参考，不是替代技能的执行规程。当前可执行合同是 [batch-dispatch-dsh](<../skills/batch-dispatch-dsh/SKILL.md>)（总调度）、[session-log-watch-dsh](<../skills/session-log-watch-dsh/SKILL.md>)（看守）、[session-handoff](<../skills/session-handoff/SKILL.md>)（交接）；各角色先加载对应技能。项目 PLAN 定义本批范围、门与验收判据，不替代真实用户授权。
 > **配套**：[PLAN 模板](<../templates/PLAN.md.tmpl>)、[AGENT_GUIDE 模板](<../templates/AGENT_GUIDE.md.tmpl>)、[HANDOFF 模板](<../templates/HANDOFF.md.tmpl>)。init 将模板和本文副本放入项目本地 `.agents/`；不安装技能、不注册 MCP、不保证子目录指令自动加载。
-> **证据边界**：0.1.5 仅 GitHub 源码开发预览；当前候选运行验收 not-run。证据主要为 Windows 桌面 DSH，冷安装、最低 Node.js 与其他 OS/DSH 版本未验证，不作支持或耗时保证。详见[安全说明](<../SECURITY.md>)。
+> **证据边界**：0.2.0（候选）仅 GitHub 源码开发预览；当前候选运行验收 not-run。证据主要为 Windows 桌面 DSH，冷安装、最低 Node.js 与其他 OS/DSH 版本未验证，不作支持或耗时保证。详见[安全说明](<../SECURITY.md>)。
 
 ## 0. 接入前提：分立核对，不把骨架当安装完成
 

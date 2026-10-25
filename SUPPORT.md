@@ -16,6 +16,8 @@ Do not report exploitable vulnerability details in a public issue. The project h
 
 There is no guaranteed response or resolution time. Issue triage and support depend on maintainer availability. A report is not a promise of a fix, backport, or support for a particular version or environment.
 
+There is no paid support tier, no SLA, no private support inbox and no support chat channel. Do not invent one, and do not assume a private channel exists because a document mentions the maintainer.
+
 ## 简体中文
 
 ### 使用问题与功能缺陷
@@ -31,3 +33,23 @@ GitHub Issues（[问题跟踪页](https://github.com/linmeibao/swarmops/issues)�
 ### 响应预期
 
 不承诺响应或解决时限。Issue 分诊与支持取决于维护者可用时间。提交报告不代表承诺修复、回移植或支持特定版本/环境。
+
+没有付费支持档位、没有 SLA、没有私密支持邮箱、没有支持群。不要凭空造一个，也不要因为某份文档提到维护者就假定私密渠道已存在。
+
+## What to include in a report / 报告里放什么
+
+| Useful | Not useful (and unsafe) |
+| --- | --- |
+| SwarmOps version, DSH desktop version, Windows build | Screenshots of an entire desktop |
+| The exact command or sentence you sent, and the exact `RELAY_*` / error line | Raw session logs or full handoff files |
+| Which layer you think failed: host load, MCP tools, skills, CLI, or the model route | Credentials, tokens, cookies, login state |
+| What you already checked (preflight output, `swarmops doctor` if it runs in your build) | A single line saying "it doesn't work" with no version |
+
+| 有用 | 无用（且不安全） |
+| --- | --- |
+| SwarmOps 版本、DSH 桌面版本、Windows 构建号 | 整屏桌面截图 |
+| 你发出去的确切命令或那句话，以及确切的 `RELAY_*` / 报错行 | 原始会话日志、完整交接档 |
+| 你判断是哪一层出的问题：宿主加载、MCP 工具、技能、CLI、还是模型路由 | 凭据、token、cookie、登录态 |
+| 你已经查过什么（前置检查输出、`swarmops doctor` 若你的构建里有） | 只有一句"用不了"、没有版本 |
+
+**Note on `swarmops doctor`**: it exists in `src/cli.ts` and is **not** in the currently compiled `dist/cli.js`, so it only runs after you build from source. / **关于 `swarmops doctor`**：它在 `src/cli.ts` 里，**当前编译产物 `dist/cli.js` 里没有**，只有你从源码构建后才能跑。

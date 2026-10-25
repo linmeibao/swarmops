@@ -1,38 +1,101 @@
 # SwarmOps DSH bundle patch.
 #
-# Installing this bundle registers the SwarmOps MCP server with the host. The
-# host's `@deepseek-ai/dsh-mcp-client` connects to it over stdio and bridges its
-# tools into the native tool surface, exactly as a hand-written profile patch
-# entry would.
+# Two rows are inserted, in this order:
 #
-# Two things here are load-bearing and easy to get wrong:
+#   1. The bundle's own host half (`swarmops/dsh`), which registers the three
+#      batch-protocol skills as a bundled skill provider.
+#   2. The MCP server, via the host's `@deepseek-ai/dsh-mcp-client`, which
+#      connects over stdio and bridges its tools into the native tool surface,
+#      exactly as a hand-written profile patch entry would.
 #
-#   1. `args` must resolve to THIS package's own dist/, wherever the bundle is
+# Four things here are load-bearing and easy to get wrong:
+#
+#   1. The `swarmops/dsh` row must exist at all. A bundle contributes only the
+#      rows its patch file inserts, so without it the package is a patch file
+#      and nothing more: `lib/index.js` is never loaded, no skill provider is
+#      registered, and the skills never appear. The MCP server still comes up
+#      and the tools still work, which makes the omission invisible.
+#
+#   2. That row's specifier must be the `./dsh` subpath, not the bare package
+#      name. `exports["."]` points at the library API (`dist/index.js`), which
+#      exports neither `apply` nor `inject` and therefore registers nothing.
+#      `./dsh` resolves to the Cordis entry. This is the only place where the
+#      `exports` map matters.
+#
+#   3. `args` must resolve to THIS package's own dist/, wherever the bundle is
 #      installed. `baseUrl` in a bundle patch is the *profile* directory, not
 #      this package, so it is used only as an anchor for module resolution:
 #      createRequire(baseUrl).resolve('swarmops/package.json') finds the
 #      installed package, and the path is built from there.
 #
-#   2. `env.DSH_HOME` must be passed explicitly. The host's subprocess runtime
-#      scrubs every DSH_* variable (and anything matching KEY|PASSWORD|SECRET|
-#      TOKEN) from the inherited environment, so a child process would otherwise
-#      start without DSH_HOME and fail to locate the session store.
+#   4. `command` must NOT be a bare `node` (OB2.3, 方案 A). Measured facts:
+#      - on Windows a bare `node` resolves through the system PATH, so a clean
+#        machine without Node fails to spawn at all;
+#      - `failOnStartupError` defaults to `false`, so the host starts normally
+#        and the ten tools simply do not exist — the only symptom is a warn line;
+#      - `.desktop-bin\node.cmd` is written *after* the MCP children are
+#        spawned (measured ~100 ms gap), so it never helps the MCP child;
+#      - `process.execPath` here is `DSH Desktop.exe`; with
+#        `ELECTRON_RUN_AS_NODE=1` it is a full Node (measured v24.17.0, ABI 148)
+#        that matches the host's own ABI, and without that variable it starts
+#        Electron's single-instance path and exits 0 silently.
+#      Hence: absolute `process.execPath` + `ELECTRON_RUN_AS_NODE=1`.
+#
+#   5. `env` must pass the host's locating values explicitly. The host's
+#      subprocess runtime scrubs every DSH_* variable (and anything matching
+#      KEY|PASSWORD|SECRET|TOKEN) from the inherited environment, so a child
+#      would otherwise start without them. Only non-sensitive locators are
+#      passed: DSH_HOME / DSH_PROFILE / DSH_PROFILE_DIR / DSH_SESSION_ID.
+#      No tokens, no cookies, no wholesale `process.env` forwarding.
+#
+#      DSH_SESSION_ID is included since OB3.2, and only for what OB1 §4.2 says
+#      it may be used for: the **main session anchor** (the session that spawned
+#      this MCP process), which the first-run check cross-checks against
+#      `session/list` (id must exist, cwd must match) before trusting it. It is
+#      explicitly NOT treated as "the caller of this tool call": one MCP process
+#      serves every workspace, so a tool call from another window would get the
+#      wrong answer. Callers that need the caller's identity must pass it.
+#
+#      `ELECTRON_RUN_AS_NODE` is *not* matched by the host's sensitive-name
+#      pattern, but it is set explicitly anyway so the contract does not depend
+#      on the child inheriting it.
 #
 # `!!js` expressions are evaluated against the patch row's context, which
 # provides `baseUrl` plus the Node globals. There is no `require`, `__dirname`
 # or `import.meta` there, hence the process.getBuiltinModule calls.
 
 - insert:
+    # The bundle's own host half. Without this row the package is only a patch
+    # file, so `lib/index.js` is never loaded and the bundled skill provider is
+    # never registered — the MCP server would still come up (the row below does
+    # that) and the tools would still work, which makes the omission invisible.
+    #
+    # The specifier must be the `./dsh` subpath, not the bare package name:
+    # `exports["."]` points at the library API (`dist/index.js`), which has no
+    # `apply`/`inject` and therefore registers nothing. `./dsh` resolves to the
+    # Cordis entry. This is the one place where `exports` matters.
+    - id: swarmops
+      name: 'swarmops/dsh'
+      config: {}
+    # The MCP server. The host's mcp-client owns this connection.
     - id: mcp-swarmops
       name: '@deepseek-ai/dsh-mcp-client'
       config:
         transport: stdio
         serverName: swarmops
-        command: node
+        # 方案 A：宿主自己的运行时，绝对路径，不依赖系统 PATH 上的 node。
+        command: !!js process.execPath
         args:
           - !!js process.getBuiltinModule('node:path').join(
               process.getBuiltinModule('node:path').dirname(
                 process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('swarmops/package.json')
               ), 'dist', 'mcp', 'server.js')
         env:
+          # Electron 二进制只有在 Node 模式下才是 node；缺它会静默 exit 0。
+          ELECTRON_RUN_AS_NODE: '1'
+          # 宿主注入的定位值（子进程默认拿不到，必须显式传回）。
           DSH_HOME: !!js process.env.DSH_HOME
+          DSH_PROFILE: !!js process.env.DSH_PROFILE
+          DSH_PROFILE_DIR: !!js process.env.DSH_PROFILE_DIR
+          # OB3.2：主会话锚点（**不是**每次调用的调用方身份）。用法见上方注释第 5 条。
+          DSH_SESSION_ID: !!js process.env.DSH_SESSION_ID
