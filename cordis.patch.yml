@@ -32,7 +32,8 @@
 #      - on Windows a bare `node` resolves through the system PATH, so a clean
 #        machine without Node fails to spawn at all;
 #      - `failOnStartupError` defaults to `false`, so the host starts normally
-#        and the ten tools simply do not exist — the only symptom is a warn line;
+#        and the twelve default tools simply do not exist — the only symptom is
+#        a warn line;
 #      - `.desktop-bin\node.cmd` is written *after* the MCP children are
 #        spawned (measured ~100 ms gap), so it never helps the MCP child;
 #      - `process.execPath` here is `DSH Desktop.exe`; with
