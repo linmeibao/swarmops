@@ -21,7 +21,8 @@
  *
  * 护栏三层（D6，用户拍板"护栏必须配"）：
  *   ① 工作区动态定位：所有建窗工具 cwd 必传（JSON Schema required），workspaceId 由 server 按
- *      cwd 本地解析（缓存 harness/workspace-map.json → GUI 排序表桥接 profiles/web/desktop-storage.json），
+ *      cwd 本地解析（缓存 harness/workspace-map.json → DSH 后端存储 harness/storages/workspace.json
+ *      → GUI 排序表桥接 profiles/web/desktop-storage.json，D48 补第三来源），
  *      server 内不写死任何项目/workspace；解析失败显式报错并带修复指引，不猜、不取默认
  *      （错开到别的项目比报错更坏；上游无反查通道：session/list 无该字段、workspace/list 全 404）。
  *   ② 危险动作确认门：写类六工具（Open/Create/SelectModel/Rename/SetPermission/Prompt）默认
@@ -64,9 +65,10 @@ import { DshRpc } from '../adapters/dsh/rpc.js';
 import { DshSessions } from '../adapters/dsh/sessions.js';
 import type { PromptDelivery } from '../adapters/dsh/sessions.js';
 import {
+  lookupBackendWorkspace,
+  lookupBridgedWorkspace,
   lookupCachedWorkspace,
   rememberWorkspace,
-  resolveWorkspaceIdByCwd,
 } from '../adapters/dsh/workspace.js';
 import { formatOnceResultLine, locateSessionDir, readBodies, readLastTurn, readState, readTurnRange } from '../adapters/dsh/watch.js';
 import type { LogBody, WatchState } from '../adapters/dsh/watch.js';
@@ -283,17 +285,25 @@ function resolveProfileDir(): string {
 
 /**
  * 按 cwd 解析 workspaceId（sessionCreate/sessionOpen 建窗前调用）。
- * 顺序：缓存 → GUI 排序表桥接（workspace.ts resolveWorkspaceIdByCwd 同序）；
- * 返回解析来源供预演摘要展示。两路都未命中返回 null——由调用方走显式报错（带修复指引）。
+ * 顺序：缓存 → 后端权威存储 → GUI 排序表桥接（与 workspace.ts resolveWorkspaceIdByCwd 同序）；
+ * 返回解析来源供预演摘要展示。三路都未命中返回 null——由调用方走显式报错（带修复指引）。
+ *
+ * 分来源逐路查（而非调一次 resolveWorkspaceIdByCwd 再猜来源）：来源必须是**实际命中那一层**，
+ * 猜会把"后端存储命中"误标成 bridge，进而触发不该有的桥接晋升写缓存。
+ * 后端存储是同步文件读，放在拉 session/list 之前——它命中时省掉一次全量会话清单拉取。
  */
 async function resolveWorkspaceForCwd(
   ctx: ToolContext,
   cwd: string,
-): Promise<{ workspaceId: string; source: 'cache' | 'bridge' } | null> {
+): Promise<{ workspaceId: string; source: 'cache' | 'store' | 'bridge' } | null> {
   const cached = lookupCachedWorkspace(ctx.harnessHome, cwd);
   if (cached !== undefined) return { workspaceId: cached, source: 'cache' };
+  // 后端权威存储（D48）：harness/storages/workspace.json 的 tables.workspaces[].path，
+  // path → workspaceId 直接映射，不依赖前端 flush，也不需 sessionId 中转。
+  const stored = lookupBackendWorkspace(ctx.harnessHome, cwd);
+  if (stored !== undefined) return { workspaceId: stored, source: 'store' };
   // 桥接数据源：sessionId → cwd 全量映射（内部直拉，不过 MCP 返回通道，无 895 条 spill 问题）。
-  // 拉取失败不抛——按"未命中"继续走，让上层报错信息如实反映两路皆空。
+  // 拉取失败不抛——按"未命中"继续走，让上层报错信息如实反映三路皆空。
   const sessionCwds = new Map<string, string>();
   try {
     for (const session of await ctx.sessions.sessionList()) {
@@ -301,9 +311,9 @@ async function resolveWorkspaceForCwd(
       if (typeof cwdOf === 'string' && cwdOf.length > 0) sessionCwds.set(session.sessionId, cwdOf);
     }
   } catch {
-    // 桥接数据源不可用：交由 resolveWorkspaceIdByCwd 以空映射返回 undefined
+    // 桥接数据源不可用：交由 lookupBridgedWorkspace 以空映射返回 undefined
   }
-  const bridged = resolveWorkspaceIdByCwd(ctx.harnessHome, ctx.profileDir, cwd, sessionCwds);
+  const bridged = lookupBridgedWorkspace(ctx.profileDir, cwd, sessionCwds);
   return bridged !== undefined ? { workspaceId: bridged, source: 'bridge' } : null;
 }
 
@@ -312,8 +322,10 @@ function workspaceResolveError(cwd: string, ctx: ToolContext): ToolOutcome {
   const message =
     `无法解析 workspaceId：cwd = ${cwd}。`
     + `未找到唯一有效映射（缺失、结构无效或候选有歧义）：① 缓存 ${join(ctx.harnessHome, 'workspace-map.json')}；`
-    + `② GUI 排序表桥接 ${join(ctx.profileDir, 'desktop-storage.json')}（纯 API 建的会话不进 GUI 排序表）。`
-    + `修复：确认该工作区对应的 workspace UUID 后，将其写入 workspace-map.json 的 byCwd：`
+    + `② DSH 后端工作区存储 ${join(ctx.harnessHome, 'storages', 'workspace.json')}（tables.workspaces[].path）；`
+    + `③ GUI 排序表桥接 ${join(ctx.profileDir, 'desktop-storage.json')}（纯 API 建的会话不进 GUI 排序表）。`
+    + `修复：先在 ② 里核对该 cwd 是否已有条目（新工作区应有）；若 ② 缺失或指向别的 UUID，`
+    + `则确认该工作区对应的 workspace UUID 后，将其写入 workspace-map.json 的 byCwd：`
     + `{ "${cwd.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase()}": "<完整UUID>" }，然后重试。`
     + `server 不猜测、不取默认工作区（错开到别的项目比报错更坏）。`;
   return invalidOutcome(message);
@@ -514,13 +526,13 @@ const TOOLS: readonly Tool[] = [
     name: 'sessionCreate',
     description:
       '在指定工作区新建会话，返回新 sessionId。写类工具：默认 dry_run=true 仅返回待确认摘要，confirm=true 才真正创建。'
-      + '工作区由 cwd 指定：server 按 cwd 本地解析 workspaceId（缓存 → GUI 排序表桥接），不接受调用方传 UUID；解析失败显式报错并带修复指引。',
+      + '工作区由 cwd 指定：server 按 cwd 本地解析 workspaceId（缓存 → DSH 后端工作区存储 → GUI 排序表桥接），不接受调用方传 UUID；解析失败显式报错并带修复指引。',
     inputSchema: {
       type: 'object',
       properties: {
         cwd: {
           type: 'string',
-          description: '调用方所在工作区路径（必传；server 据此解析 workspaceId：缓存 harness/workspace-map.json → GUI 排序表桥接 profiles/web/desktop-storage.json）',
+          description: '调用方所在工作区路径（必传；server 据此解析 workspaceId：缓存 harness/workspace-map.json → DSH 后端存储 harness/storages/workspace.json → GUI 排序表桥接 profiles/web/desktop-storage.json）',
         },
         dry_run: { type: 'boolean', description: '显式声明预演；默认即预演（true 语义）' },
         confirm: { type: 'boolean', description: '确认执行（true 才真正调用 session/create）' },
@@ -541,7 +553,7 @@ const TOOLS: readonly Tool[] = [
       properties: {
         cwd: {
           type: 'string',
-          description: '调用方所在工作区路径（必传；server 据此解析 workspaceId：缓存 → GUI 排序表桥接，不接受调用方传 UUID）',
+          description: '调用方所在工作区路径（必传；server 据此解析 workspaceId：缓存 → DSH 后端工作区存储 → GUI 排序表桥接，不接受调用方传 UUID）',
         },
         title: { type: 'string', description: '会话标题（语义标题合同：<项目>-<批次>-<主题>）' },
         provider: { type: 'string', description: '模型提供方（如 modelreply）' },
@@ -1049,7 +1061,7 @@ async function toolSessionCreate(args: Record<string, unknown>, ctx: ToolContext
  * ② 不下判定：只回报各步事实（含 permission 回读值），"这批能不能开跑"归调度者（D9）；
  * ③ 不假装原子：某步失败即停并**如实列出已完成步骤**，已建的窗不静默回收——
  *    回滚会抹掉"已经发生过的事实"，比部分成功更坏。
- * ④ 工作区定位：workspaceId 不来自调用方——server 按 cwd 解析（缓存 → GUI 桥接），
+ * ④ 工作区定位：workspaceId 不来自调用方——server 按 cwd 解析（缓存 → DSH 后端工作区存储 → GUI 桥接），
  *    解析失败直接报错（带修复指引），不带病进确认门。
  * ⑤ 权限固定：preset 不从调用方收取，一律 DEFAULT_PERMISSION_PRESET（DSH 完全控制）——
  *    workspace-write 本机实测瘫 pwsh 通道（D36），且权限属环境相关决策，

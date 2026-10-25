@@ -501,9 +501,56 @@ test('workspace 解析三态：缓存命中 / GUI 桥接命中并自动落缓存
     assert.ok(missText.includes('无法解析 workspaceId'), '报错应点明无法解析');
     assert.ok(missText.includes('workspace-map.json'), '报错应带缓存文件路径');
     assert.ok(missText.includes('desktop-storage.json'), '报错应带桥接文件路径');
+    assert.ok(missText.includes('storages'), 'D48：报错应带第三来源（后端存储）路径');
     assert.equal(countOf('/api/session/create'), beforeCreate, '解析失败不得触上游建窗');
   }, [() => probe.close(), () => mock.stop()]);
   void port;
+});
+
+test('D48: 后端权威存储命中——source=store、真发带该 UUID、不落缓存', { timeout: 30_000 }, async () => {
+  const scratch = makeScratch('d48-store-source');
+  const mock = new MockDshServer();
+  await withMockProbe(mock, async (useProbe) => {
+    const cwd = join(scratch, 'swarmops_demo');
+    await mock.start(cwd, join(scratch, 'other'));
+    mock.rpcOk = true;
+    const env = deliveryEnv(scratch);
+    mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
+    // 只给后端存储，缓存与 GUI 排序表都不给：这正是 D48 实测的失败现场（新工作区）
+    const storeFile = join(env.SWARMOPS_HARNESS_HOME, 'storages', 'workspace.json');
+    mkdirSync(join(env.SWARMOPS_HARNESS_HOME, 'storages'), { recursive: true });
+    const uuid = '2c0cf04c-6774-41b6-95a8-2e7e523a2513';
+    writeFileSync(storeFile, JSON.stringify({
+      unit: { name: 'workspace', version: 2 },
+      global: { initialized: true, workspaceIds: [uuid], archivedSessionIds: [], pinnedSessionIds: [] },
+      tables: { workspaces: { [uuid]: { path: cwd, title: 'swarmops_demo', sessionIds: [], createdAt: '2026-10-24T17:25:01.316Z', updatedAt: '2026-10-24T18:04:09.393Z' } } },
+    }), 'utf8');
+    const storeBefore = readFileSync(storeFile, 'utf8');
+    const received = [];
+    const original = mock.handle.bind(mock);
+    mock.handle = (req, res) => {
+      if (req.method === 'POST' && req.url === '/api/session/create') {
+        let raw = '';
+        req.on('data', (chunk) => { raw += chunk; });
+        req.once('end', () => { received.push(JSON.parse(raw)); });
+      }
+      original(req, res);
+    };
+    await p2Probe(useProbe, env, async (probe) => {
+      const dry = await probe.request('tools/call', { name: 'sessionCreate', arguments: { cwd } });
+      assert.ok(!dry.result.isError, `后端存储命中预演不应报错：${dry.result.content?.[0]?.text?.slice(0, 300)}`);
+      const dryPayload = JSON.parse(dry.result.content[0].text);
+      assert.deepEqual(dryPayload.wouldExecute.workspaceResolution, { cwd, workspaceId: uuid, source: 'store' });
+      assert.equal(received.length, 0, '预演不得触上游');
+      const real = await probe.request('tools/call', { name: 'sessionCreate', arguments: { cwd, confirm: true } });
+      assert.ok(!real.result.isError, `后端存储命中真发不应报错：${real.result.content?.[0]?.text?.slice(0, 300)}`);
+      assert.equal(received.length, 1);
+      assert.equal(received[0].payload.args.request.workspaceId, uuid, '真发必须带后端存储解析出的 UUID');
+      // 后端存储是权威直接映射：不需要像桥接那样"回读匹配后晋升缓存"
+      assert.equal(existsSync(join(env.SWARMOPS_HARNESS_HOME, 'workspace-map.json')), false, 'store 命中不写缓存');
+      assert.equal(readFileSync(storeFile, 'utf8'), storeBefore, '后端存储只读，绝不被改写');
+    });
+  });
 });
 
 test('IT01/C03: sessionOpen 只聚合原始权限检查和实际模型，不裁决可用性', async () => {
