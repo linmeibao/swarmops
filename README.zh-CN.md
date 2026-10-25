@@ -10,13 +10,13 @@
 
 确实获证的部分，只限本机：
 
-- **Windows 桌面 DSH，2026-10-24 留存记录** —— `tsc` 加全量：**315 项 = 313 pass / 0 fail / 2 symlink-EPERM skip，exit 0**。两项 skip 是环境不支持创建符号链接，不是通过。
+- **Windows 桌面 DSH，2026-10-25 留存记录** —— `tsc` 加全量：**405 项 = 403 pass / 0 fail / 2 symlink-EPERM skip，exit 0**（45.25 秒）。两项 skip 是环境不支持创建符号链接，不是通过。更早的 2026-10-24 那次在候选测试加入前记的是 315 项 = 313 pass；以新的为准。
 - **2026-10-25 宿主日志** —— 插件的 host 半侧能在宿主里加载，并走到 skill provider 注册。但那行日志来自**旧**代码路径，只证明调用发生了：不证明三份文件可读，也不证明 agent 选中的是哪一份。替换后的 `readable N/3` 逐份 locator 日志**尚未在真实宿主里出现过**。
 - **只有定向测试** —— 首次体验流程、证据阶梯、恢复卡片。
 
 **没有**获证、不能从上面读出来的：
 
-- **端到端演示闭环本身 —— worker + 看守 + 主窗回读，从未跑过。**
+- **端到端闭环只跑过唯一一次，在作者本机，记录于 2026-10-25** —— worker + 看守 + 主窗回读，即下面那段录屏。一次、一台机器，不等于可复现结果，更不等于跨机结果。
 - 干净机器冷安装；包内声明的最低 Node.js 版本；任何其他 OS 或 DSH 版本。
 - npm/registry 安装、市场上架、市场审核通过。
 
@@ -58,7 +58,7 @@ to the result. Do not overwrite anything; state permissions and write targets fi
 
 `runId` = `<yyyyMMdd-HHmmss>-<6位随机>`，由代码按本地时钟生成 —— 绝不用模型起的名字。目录已存在就换新 `runId`：不覆盖、不删除。这一轮不会 `init` 你的项目、不改既有 `AGENTS.md`、不往你的用户目录复制技能、不 stage Git、不改忽略规则。
 
-**这套合同已经写定并有单元测试，但闭环还没跑过。** 在 OB5/OB6 收口之前，别把上面读成"已验证可用"；本 README 也不会这么写。
+**这套合同已经写定并有单元测试；闭环在作者本机跑通过唯一一次（2026-10-25，见下方录屏）。** 一次单机运行不等于"已验证可用"，也不等于跨机可用；本 README 不会把单次运行写成稳定性承诺。
 
 `/swarmops check` 与 `/swarmops guide` 就是为这条首次体验流程实现的，有定向测试覆盖，但该命令**尚未在真实宿主里被点到**，且当前检出的 `dist/` 里没有编译产物 —— 所以从当前源码树跑起来时，命令会以降级形态注册并返回一段说明。上面那条自然语言路径才是写定的入口；斜杠命令请当候选看待。
 
@@ -96,13 +96,40 @@ to the result. Do not overwrite anything; state permissions and write targets fi
 
 `swarmops firstrun templates` 会把三个模板连同白名单与验收一起打印出来。第二次运行永远用新 `runId`、新目录；旧成果不动，前置检查与一次性说明照旧；多窗并行从来不是默认。
 
-## 六格看懂一个批次
+## 一个批次的全貌
 
-![六格编号漫画：1 授权、2 开窗、3 执行、4 看守、5 核验、6 验收](<docs/assets/batch-round-strip.numbered.zh.jpg>)
+![SwarmOps 批次流程图：人授权范围，总调度一批一窗，执行窗到达终态，只读看守报告 RELAY_* 终态行，总调度定向回取锁定区间，然后分态为读档待命、需人拍板、或候选交付加独立文件核对，最后本机归档进入下一批](<docs/assets/flow-batch-round.zh.png>)
 
-*1 授权 → 2 开窗 → 3 执行 → 4 看守 → 5 核验 → 6 验收。猫头鹰（第 4 格）看守；工头（第 5 格）核验；人（第 6 格）验收。英文标注版：[numbered en](<docs/assets/batch-round-strip.numbered.en.jpg>)。*
+*一个批次的一轮全貌。总调度是唯一的写入方；看守只报告，不给交付物打分；人掌握两端的授权。英文标注版：[flow-batch-round.en.png](<docs/assets/flow-batch-round.en.png>)。*
 
-完整流程 —— 包括一轮可以在哪里停下来而不是继续 —— 见[架构](<docs/ARCHITECTURE.md>)。文字等价版如下，图看不了时以它为准：
+三个分支就是真正重要的三种结局 —— **读档待命**（还没有可交付的东西）、**需人拍板**、**候选交付**（再走交接档 + 独立文件核对）。
+
+**一轮会在哪里停下来。** 轮次以 `aborted` 或 `error` 结束、或者还没有终态时，**不会**进入候选交付分支：原样上报并停在原地。看守读取失败意味着"终态未知"，不等于"worker 失败"；停看守不等于停 worker。同一轮在[架构](<docs/ARCHITECTURE.md>)里还给出了组件边界。
+
+同一轮还有六格漫画版 —— 面向人的概括，不是连线图：[numbered zh](<docs/assets/batch-round-strip.numbered.zh.jpg>) · [numbered en](<docs/assets/batch-round-strip.numbered.en.jpg>)。
+
+<details>
+<summary>同一轮的文本版（github.com 上可渲染，图看不了时也能读）</summary>
+
+```mermaid
+flowchart LR
+  H["人<br>授权范围"] --> D["总调度<br>一批一窗"]
+  D -->|"sessionOpen：预演 → 确认 → 逐值回读<br>再冻结 afterSeq 并投递"| W["执行窗<br>DSH 完全控制，走你自己的模型路由"]
+  D -->|"派发，只读"| S["独立看守<br>watch --relay"]
+  W --> T["轮次终态<br>completed / aborted / error"]
+  S -->|"RELAY_* 终态行"| T
+  T --> R["定向回取<br>冻结值+1 → turn_end_seq"]
+  R --> C{"分态"}
+  C -->|"读档待命"| W2["等待指令"]
+  C -->|"需人拍板"| H2["人来决定"]
+  C -->|"候选交付"| V["交接档 + 独立文件核对"]
+  V --> A["本机归档<br>不提交"]
+  A --> N["下一批"]
+```
+
+</details>
+
+图渲染不出来时，下面是纯文字等价版：
 
 ```text
 人授权范围
@@ -118,14 +145,7 @@ to the result. Do not overwrite anything; state permissions and write targets fi
   → 停看守不等于停 worker
 ```
 
-<details>
-<summary>一轮完整流程（进阶）</summary>
-
-![一个批次一轮的漫画流程图：人授权、总调度一批一窗、执行窗到达终态、只读看守报告 RELAY_* 终态行、总调度定向回取锁定区间，然后分叉为读档待命、人拍板、或候选交付加文件核对，最后本机归档进入下一批](<docs/assets/flow-comic-round.png>)
-
-*一个批次的一轮全貌：看守只读，总调度核验，人做授权。三个分支才是要点 —— **读档待命**（还没有可交付的东西）、**需人决策**、**候选交付**（再走交接档 + 独立文件核验）。`aborted`、`error` 或尚无终态的轮次**不会**进入候选交付分支：原样上报并停在原地。上方文字块是等价说明，这张图不新增任何步骤。*
-
-</details>
+*一个批次的一轮全貌：看守只读，总调度核验，人做授权。`aborted`、`error` 或尚无终态的轮次**不会**进入候选交付分支：原样上报并停在原地。上面的 mermaid 图是等价说明，这张漫画不新增任何步骤。*
 
 ## 排错、更新、卸载
 
@@ -148,9 +168,9 @@ to the result. Do not overwrite anything; state permissions and write targets fi
 
 ## 现在有什么（v0.2.0 候选，源码预览）
 
-**MCP 工具** —— 默认暴露 12 个：`sessionCreate`、`sessionOpen`、`sessionSelectModel`、`sessionRename`、`sessionSetPermission`、`sessionPrompt`、`sessionAnswerQuestion`、`sessionList`、`sessionLastReply`、`sessionTurnRange`，以及两个只读的 `sessionFirstRunCheck`、`sessionDemoVerify`。最后一次编译的 `dist/` 只有 **10** 个 —— 两个只读首次体验工具尚未编译进去。
+**MCP 工具** —— 编译产物 `dist/` 里**默认暴露 12 个**：`sessionCreate`、`sessionOpen`、`sessionSelectModel`、`sessionRename`、`sessionSetPermission`、`sessionPrompt`、`sessionAnswerQuestion`、`sessionList`、`sessionLastReply`、`sessionTurnRange`，以及两个只读的 `sessionFirstRunCheck`、`sessionDemoVerify`。**另有 2 个默认隐藏**，需设 `SWARMOPS_MCP_EXTRA_TOOLS` 才放出：`sessionWatch`（`--once` 单次巡检；持续看守走 CLI）与 `sessionDoctor`（只读环境诊断 —— CLI 的 `swarmops doctor` 覆盖同样内容，不必开这个环境变量）。
 
-**CLI** —— `src/` 里 7 条：`init`、`status`、`watch`、`register`、`doctor`、`launcher`、`firstrun`。最后一次编译的 `dist/` 只有 **4** 条：`init`、`status`、`watch`、`register`。
+**CLI** —— **7 条命令，编译产物 `dist/` 里全部齐备**：`init`、`status`、`watch`、`register`、`doctor`、`launcher`、`firstrun`。`swarmops --help` 会列出它们及参数。
 
 **技能**（源本）—— [batch-dispatch-dsh](<skills/batch-dispatch-dsh/SKILL.md>) · [session-log-watch-dsh](<skills/session-log-watch-dsh/SKILL.md>) · [session-handoff](<skills/session-handoff/SKILL.md>)；同样三份随包。
 
@@ -169,7 +189,7 @@ to the result. Do not overwrite anything; state permissions and write targets fi
 <details>
 <summary>维护者备注：市场投稿与模拟演示</summary>
 
-市场截图在 [`screenshots.json`](<screenshots.json>) 里声明，让市场按固定顺序展示真实 UI，而不是从本 README 里随机抽图：总调度回读、看守报告 + 决策卡、核验表。三张都是上面那段录屏的裁切，会话 id、本机路径、模型路由已打码；列出本地工作区名的侧边栏整块被裁掉。图标候选：[`docs/assets/market/icon-180.png`](<docs/assets/market/icon-180.png>)。投稿动作本身没有做。
+市场截图在仓库根的 `screenshots.json` 里声明 —— 那是仓库级投稿材料，**有意不随 npm 包分发** —— 让市场按固定顺序展示真实 UI，而不是从本 README 里随机抽图：总调度回读、看守报告 + 决策卡、核验表。三张都是上面那段录屏的裁切，会话 id、本机路径、模型路由已打码；列出本地工作区名的侧边栏整块被裁掉。图标候选：[`docs/assets/market/icon-180.png`](<docs/assets/market/icon-180.png>)。投稿动作本身没有做。
 
 下面两段动图是**模拟**，不是真实 DSH 界面，绝不能当证据展示：
 

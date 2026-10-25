@@ -43,13 +43,13 @@ GitHub Issues（[问题跟踪页](https://github.com/linmeibao/swarmops/issues)�
 | SwarmOps version, DSH desktop version, Windows build | Screenshots of an entire desktop |
 | The exact command or sentence you sent, and the exact `RELAY_*` / error line | Raw session logs or full handoff files |
 | Which layer you think failed: host load, MCP tools, skills, CLI, or the model route | Credentials, tokens, cookies, login state |
-| What you already checked (preflight output, `swarmops doctor` if it runs in your build) | A single line saying "it doesn't work" with no version |
+| What you already checked (preflight output, `swarmops doctor --json`) | A single line saying "it doesn't work" with no version |
 
 | 有用 | 无用（且不安全） |
 | --- | --- |
 | SwarmOps 版本、DSH 桌面版本、Windows 构建号 | 整屏桌面截图 |
 | 你发出去的确切命令或那句话，以及确切的 `RELAY_*` / 报错行 | 原始会话日志、完整交接档 |
 | 你判断是哪一层出的问题：宿主加载、MCP 工具、技能、CLI、还是模型路由 | 凭据、token、cookie、登录态 |
-| 你已经查过什么（前置检查输出、`swarmops doctor` 若你的构建里有） | 只有一句"用不了"、没有版本 |
+| 你已经查过什么（前置检查输出、`swarmops doctor --json`） | 只有一句"用不了"、没有版本 |
 
-**Note on `swarmops doctor`**: it exists in `src/cli.ts` and is **not** in the currently compiled `dist/cli.js`, so it only runs after you build from source. / **关于 `swarmops doctor`**：它在 `src/cli.ts` 里，**当前编译产物 `dist/cli.js` 里没有**，只有你从源码构建后才能跑。
+**Note on `swarmops doctor`**: it is compiled into `dist/cli.js` — the `doctor` case is registered there — so it runs from the shipped package without building from source. It is read-only: it reports where each path came from and whether it exists, what the host injected, and whether the native dependency loads. It never deletes or rewrites anything. / **关于 `swarmops doctor`**：它已编译进 `dist/cli.js`（`doctor` 分支已注册），装好的包直接就能跑，不需要从源码构建。它只读：报告每个路径的来源与是否存在、宿主注入了什么、原生依赖能否加载，不删除也不改写任何东西。

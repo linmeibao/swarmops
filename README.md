@@ -10,13 +10,13 @@ English | [简体中文](<README.zh-CN.md>)
 
 What is actually verified, on this machine only:
 
-- **Windows desktop DSH, recorded 2026-10-24** — `tsc` plus the full suite: **315 tests = 313 pass / 0 fail / 2 symlink-EPERM skips, exit 0**. The two skips are symlink-creation cases blocked by the environment, not passes.
+- **Windows desktop DSH, recorded 2026-10-25** — `tsc` plus the full suite: **405 tests = 403 pass / 0 fail / 2 symlink-EPERM skips, exit 0** (45.25 s). The two skips are symlink-creation cases blocked by the environment, not passes. The earlier 2026-10-24 run recorded 315 = 313 pass before this candidate's tests were added; the newer number is the current one.
 - **2026-10-25 host log** — the bundle's host half loads in the host and reaches its skill-provider registration. That log line came from the **old** code path and only proves the call ran: not that the three files were readable, and not which copy an agent picks. The replacement line (`readable N/3` with a per-file locator) has **not** been observed in a real host log.
 - **Targeted tests only** — the first-run flow, the evidence ladder and the recovery cards.
 
 What is **not** verified, and must not be read into the above:
 
-- **The end-to-end demo loop itself — worker + watcher + main-window read-back — has never been run.**
+- **The end-to-end loop has run exactly once, on the author's machine, recorded 2026-10-25** — worker + watcher + main-window read-back, captured in the clip below. One run on one machine is not a repeatable result, and it is not a cross-machine result.
 - Cold install on a clean machine; the declared Node.js minimum; any other OS or DSH version.
 - npm/registry install, a market listing, or approval by a market reviewer.
 
@@ -98,13 +98,40 @@ Once a demo has gone through, replace the task — keep it inside one window and
 
 `swarmops firstrun templates` prints all three with their allowlists and acceptance rules. A second run always uses a new `runId` and a new directory; old results are untouched, the same preflight and one-time briefing still apply, and multi-window parallelism is never the default.
 
-## The batch round in six panels
+## The batch round, end to end
 
-![Six numbered comic panels: 1 authorize, 2 open window, 3 execute, 4 watch, 5 verify, 6 accept](<docs/assets/batch-round-strip.numbered.en.jpg>)
+![SwarmOps batch round flowchart: the human authorizes scope, the dispatcher opens one window per batch, the worker session reaches a terminal state, the read-only watcher reports RELAY_* terminal lines, the dispatcher retrieves the locked range, then classifies into wait-for-orders, human decision, or candidate delivery plus independent file checks, then local archive and the next batch](<docs/assets/flow-batch-round.en.png>)
 
-*1 authorize → 2 open window → 3 execute → 4 watch → 5 verify → 6 accept. The owl (panel 4) watches; the foreman inspects (panel 5); the human accepts (panel 6). Chinese labels: [numbered zh](<docs/assets/batch-round-strip.numbered.zh.jpg>).*
+*One batch round, end to end. The dispatcher is the only writer; the watcher only reports and never grades the deliverable; the human owns authorization at both ends. Chinese labels: [flow-batch-round.zh.png](<docs/assets/flow-batch-round.zh.png>).*
 
-The full flow — including where a round can stop instead of proceeding — lives in [ARCHITECTURE](<docs/ARCHITECTURE.md>). Its textual equivalent, which is what matters if images are unavailable:
+The three branches are the three outcomes that matter — **wait for orders** (nothing to deliver yet), **human decides**, and **candidate delivery** (which then goes through a handoff plus independent file checks).
+
+**Where a round stops instead of proceeding.** A turn that ends `aborted` or `error`, or that has no terminal state yet, does **not** reach the candidate-delivery branch: it is reported verbatim and stops there. A watcher read failure means "terminal state unknown", not "the worker failed", and stopping the watcher does not stop the worker. The same round appears in [ARCHITECTURE](<docs/ARCHITECTURE.md>) with the component boundaries.
+
+The same round in six comic panels — the human-facing summary rather than the wiring: [numbered en](<docs/assets/batch-round-strip.numbered.en.jpg>) · [numbered zh](<docs/assets/batch-round-strip.numbered.zh.jpg>).
+
+<details>
+<summary>Same round as a text diagram (renders on github.com, and readable without images) / 同一轮的文本版</summary>
+
+```mermaid
+flowchart LR
+  H["Human maintainer<br>authorizes scope"] --> D["Dispatcher<br>one batch = one window"]
+  D -->|"sessionOpen: preview → confirm → read back<br>then freeze afterSeq and deliver"| W["Worker session<br>DSH full control, your model route"]
+  D -->|"dispatch, read-only"| S["Independent watcher<br>watch --relay"]
+  W --> T["Turn terminal<br>completed / aborted / error"]
+  S -->|"RELAY_* terminal line"| T
+  T --> R["Targeted retrieval<br>frozen+1 → turn_end_seq"]
+  R --> C{"Classify"}
+  C -->|"read-and-hold"| W2["Wait for orders"]
+  C -->|"needs a decision"| H2["Human decides"]
+  C -->|"candidate delivery"| V["Handoff + independent file checks"]
+  V --> A["Local archive<br>not committed"]
+  A --> N["Next batch"]
+```
+
+</details>
+
+If diagrams do not render for you, this is the plain-text equivalent:
 
 ```text
 human authorizes scope
@@ -119,15 +146,6 @@ human authorizes scope
   → watcher read failure ≠ worker failure: report "watch failed, terminal state unknown"
   → stopping the watcher does not stop the worker
 ```
-
-<details>
-<summary>Full round, end to end (advanced) / 一轮完整流程（进阶）</summary>
-
-![Comic flowchart of one batch round: human authorizes, dispatcher runs one window per batch, the worker session reaches a terminal state, the read-only watcher reports RELAY_* terminal lines, the dispatcher retrieves the locked range, then branches into hold-for-orders, human decision, or candidate delivery plus file checks before local archiving and the next batch](<docs/assets/flow-comic-round.png>)
-
-*One batch round end to end: the watcher reads, the chief verifies, the human authorizes. The branch labels are the three outcomes that matter — **hold for orders** (nothing to deliver yet), **human decision needed**, and **candidate delivery** (which then goes through handoff plus independent file checks). A round that ends `aborted` or `error`, or that has no terminal state yet, does **not** reach the candidate-delivery branch: it is reported verbatim and stops there. The text block above is the equivalent statement; this figure adds no step that is not in it. / 一个批次的一轮全貌：看守只读，总调度核验，人做授权。三个分支才是要点 —— **读档待命**、**需人决策**、**候选交付**（再走交接档 + 独立文件核验）。`aborted`、`error` 或尚无终态的轮次**不会**进入候选交付分支：原样上报并停在原地。上方文字块是等价说明，这张图不新增任何步骤。*
-
-</details>
 
 ## Troubleshooting, updates, uninstalling
 
@@ -150,9 +168,9 @@ Three layers, which are often confused:
 
 ## What ships today (v0.2.0 candidate, source preview)
 
-**MCP tools** — 12 exposed by default: `sessionCreate`, `sessionOpen`, `sessionSelectModel`, `sessionRename`, `sessionSetPermission`, `sessionPrompt`, `sessionAnswerQuestion`, `sessionList`, `sessionLastReply`, `sessionTurnRange`, plus the read-only `sessionFirstRunCheck` and `sessionDemoVerify`. The last compiled `dist/` has **10** — the two read-only first-run tools are not compiled in yet.
+**MCP tools** — **12 exposed by default** in the compiled `dist/`: `sessionCreate`, `sessionOpen`, `sessionSelectModel`, `sessionRename`, `sessionSetPermission`, `sessionPrompt`, `sessionAnswerQuestion`, `sessionList`, `sessionLastReply`, `sessionTurnRange`, plus the read-only `sessionFirstRunCheck` and `sessionDemoVerify`. **Two more exist but stay hidden unless you opt in** via `SWARMOPS_MCP_EXTRA_TOOLS`: `sessionWatch` (single-shot `--once` inspection; continuous watching goes through the CLI) and `sessionDoctor` (read-only environment diagnosis — `swarmops doctor` on the CLI covers the same ground without the env var).
 
-**CLI** — 7 commands in `src/`: `init`, `status`, `watch`, `register`, `doctor`, `launcher`, `firstrun`. The last compiled `dist/` has **4**: `init`, `status`, `watch`, `register`.
+**CLI** — **7 commands**, all present in the compiled `dist/`: `init`, `status`, `watch`, `register`, `doctor`, `launcher`, `firstrun`. `swarmops --help` lists them with their arguments.
 
 **Skills** (source of truth) — [batch-dispatch-dsh](<skills/batch-dispatch-dsh/SKILL.md>) · [session-log-watch-dsh](<skills/session-log-watch-dsh/SKILL.md>) · [session-handoff](<skills/session-handoff/SKILL.md>); the same three are packaged with the bundle.
 
@@ -171,7 +189,7 @@ Contributions follow [CONTRIBUTING](<CONTRIBUTING.md>) and the [code of conduct]
 <details>
 <summary>Maintainer notes: market submission and simulated demos</summary>
 
-Market screenshots are declared in [`screenshots.json`](<screenshots.json>) so the storefront shows real UI in a fixed order instead of sampling images out of this README: dispatcher read-back, watcher report plus decision card, verification table. They are crops of the recording above with session ids, local paths and the model route redacted; the sidebar, which lists local workspace names, is cropped out entirely. Icon candidate: [`docs/assets/market/icon-180.png`](<docs/assets/market/icon-180.png>). The submission itself is not made.
+Market screenshots are declared in `screenshots.json` at the repository root — a repository-level submission file that is deliberately **not** shipped in the npm package — so the storefront shows real UI in a fixed order instead of sampling images out of this README: dispatcher read-back, watcher report plus decision card, verification table. They are crops of the recording above with session ids, local paths and the model route redacted; the sidebar, which lists local workspace names, is cropped out entirely. Icon candidate: [`docs/assets/market/icon-180.png`](<docs/assets/market/icon-180.png>). The submission itself is not made.
 
 Two clips are **simulated**, not real DSH UI, and must never be presented as evidence:
 

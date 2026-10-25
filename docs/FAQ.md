@@ -54,7 +54,7 @@ Probably not. A user copy in `%USERPROFILE%\.agents\skills\` sits at rank 500 an
 
 ### Does a green test run mean the host setup is accepted?
 
-No. The recorded second full run was 313 pass / 0 fail / 2 symlink EPERM skips, exit 0, including TypeScript compilation; it is not all-branch, cold-install, or real-host acceptance. The original 283-test run (280 pass / 1 fail / 2 skips, exit 1) remains historical, and its timeout root cause is unknown. See [VALIDATION](<VALIDATION.md>).
+No. The current recorded full run (2026-10-25, this candidate) was **405 tests = 403 pass / 0 fail / 2 symlink EPERM skips, exit 0**, including TypeScript compilation; it is not all-branch, cold-install, or real-host acceptance. The earlier 2026-10-24 run recorded 315 = 313 pass before this candidate's tests existed, and the original 283-test run (280 pass / 1 fail / 2 skips, exit 1) remains historical with an unknown timeout root cause. See [VALIDATION](<VALIDATION.md>).
 
 ### Is `register --write` safe to run automatically?
 
@@ -114,7 +114,7 @@ Removing the plugin removes the bundled skills and the MCP registration. It does
 
 ### 测试全绿就代表宿主接入验收通过吗？
 
-不代表。留档的第二次全量为 313 pass / 0 fail / 2 symlink EPERM skip，exit 0，含 TypeScript 编译；它不是全分支、冷安装或真实宿主验收。原 283 项全量（280 pass / 1 fail / 2 skip，exit 1）仍是历史事实，超时根因未知。见[验证摘要](<VALIDATION.md>)。
+不代表。当前留档的全量（2026-10-25，本候选）为 **405 项 = 403 pass / 0 fail / 2 symlink EPERM skip，exit 0**，含 TypeScript 编译；它不是全分支、冷安装或真实宿主验收。更早的 2026-10-24 那次在本候选测试加入前记的是 315 = 313 pass；原 283 项全量（280 pass / 1 fail / 2 skip，exit 1）仍是历史事实，超时根因未知。见[验证摘要](<VALIDATION.md>)。
 
 ### `register --write` 可以自动执行吗？
 

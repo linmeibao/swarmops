@@ -184,10 +184,10 @@ The shape is real; the values are placeholders. `/swarmops watch` output is mach
 
 | Item | Status |
 | --- | --- |
-| Source build (`tsc`) + full suite, dev machine | **Tested**: 315 tests = 313 pass / 0 fail / 2 symlink-EPERM skips, exit 0 (2026-10-24) |
+| Source build (`tsc`) + full suite, dev machine | **Tested**: 405 tests = 403 pass / 0 fail / 2 symlink-EPERM skips, exit 0 (2026-10-25, 45.25 s) |
 | First stdio handshake (real child → mock host) | Tested in-suite; the original timeout root cause remains unknown |
 | First-run flow, evidence ladder, recovery cards | Targeted tests only — **the end-to-end loop has never run** |
-| `/swarmops check` / `/swarmops guide` in a real host | **Not exercised**; `dist/host/commands.js` is not in the current build |
+| `/swarmops check` / `/swarmops guide` in a real host | Compiled and shipped (`dist/host/commands.js`); **not exercised in a real host** |
 | Cold install, `npm link` on a clean machine, minimum Node version | **Not verified** |
 | Real-host registration write (`--write`), DSH restart loading | Not performed; separate authorization required |
 | Skill deployment/loading on a user host | Manual step; loading acceptance not performed |

@@ -2,6 +2,8 @@
   "name": "swarmops",
   "version": "0.2.0",
   "description": "Batch-dispatch DSH agent sessions: open a worker window, watch its execution log with an independent read-only watcher, and verify the result from the main window.",
+  "license": "MIT",
+  "author": "Alfred <getanny@163.com>",
   "repository": {
     "type": "git",
     "url": "https://github.com/linmeibao/swarmops.git"
@@ -19,7 +21,12 @@
     "cordis.patch.yml",
     "README.md",
     "README.zh-CN.md",
-    "LICENSE"
+    "LICENSE",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "CODE_OF_CONDUCT.md",
+    "SUPPORT.md",
+    "CHANGELOG.md"
   ],
   "type": "module",
   "bin": {
@@ -55,7 +62,6 @@
     "governance",
     "mcp"
   ],
-  "license": "MIT",
   "devDependencies": {
     "@types/node": "^20.19.43",
     "typescript": "^7.0.2"
