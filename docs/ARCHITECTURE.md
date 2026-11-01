@@ -12,7 +12,7 @@
 6. A watcher runs `swarmops watch --relay` read-only. / 看守以只读方式运行 `swarmops watch --relay`。
 7. **Evidence plane / 证据面:** session logs are held by the harness. / 会话日志由 harness 保存。
 8. Reports and handoffs in `.agents/` are local-only. / `.agents/` 中的报告与交接档仅留本机。
-9. Runtime artifacts in `tmp/` are isolated on the E drive. / `tmp/` 中的运行证据隔离在 E 盘。
+9. Runtime artifacts belong at the task's explicit target paths; directories do not provide sandbox isolation. / 运行产物使用任务指定路径；目录不提供沙箱隔离。
 10. The maintainer authorizes scope and answers decision questions from the dispatcher. / 维护者授权范围，并回应总调度的决策问题。
 
 <details><summary>mermaid source / mermaid 源码</summary>
@@ -32,13 +32,13 @@ flowchart TB
   subgraph EVID["Evidence plane / 证据面"]
     L["Session logs<br>会话日志（harness）"]
     F["Reports & handoffs (.agents/, local-only)<br>报告与交接档（本机留存）"]
-    T["Runtime artifacts (tmp/, E-drive)<br>运行证据（E 盘隔离）"]
+    T["Runtime artifacts (task paths)<br>运行产物（任务指定路径）"]
   end
   U -->|"scope + authorization<br>范围与授权"| D
   D -->|"sessionOpen preview→confirm<br>先预演后确认"| W
   D -->|"spawn one watcher per window<br>一窗一看守"| WV
   W --> L
-  WV -->|"RELAY_* terminal line only<br>只报终态行"| D
+  WV -->|"RELAY_* state and boundary<br>报告状态与边界"| D
   D -->|"sessionTurnRange [frozen+1, turn_end_seq]<br>定向回取"| L
   D --> F
   D --> T
@@ -63,7 +63,7 @@ Key separation / 关键分界：**the watcher reads, the chief verifies, the hum
 4. The dispatcher sends the task order to the worker with `sessionPrompt`. / 总调度用 `sessionPrompt` 向 worker 投递任务单。
 5. The dispatcher starts one independent read-only watcher using `watch --relay`. / 总调度启动一个独立只读看守，使用 `watch --relay`。
 6. The dispatcher stands by without polling. / 总调度交还待命，不轮询。
-7. The watcher relays until terminal state and reports `RELAY_END turn_end_seq`. / 看守接力直到终态，并报告 `RELAY_END turn_end_seq`。
+7. The watcher reports the matching `RELAY_*` outcome: a terminal state, input/stall handover, read failure or time limit; only terminal reports supply `turn_end_seq`. / 看守报告对应 RELAY_* 结果：终态、挂起/停滞交接、读取失败或时限；仅终态报告提供 turn_end_seq。
 8. The dispatcher retrieves the locked round with `sessionTurnRange [frozen+1, turn_end_seq]`. / 总调度用 `sessionTurnRange [frozen+1, turn_end_seq]` 回取锁定轮。
 9. For completed candidate delivery, check round, terminal state, handoff, then independently verify files. / completed 候选交付需核对轮次、终态、交接，再独立核验文件。
 10. Deliver candidates to the human for review; ask the human when a decision is needed. / 候选交人工审阅；需要决策时由总调度询问维护者。
@@ -78,19 +78,23 @@ sequenceDiagram
   participant D as Dispatcher 总调度
   participant W as Worker 执行窗
   participant WV as Watcher 看守
+  participant L as Session logs 会话日志
+  participant F as Local handoff 本机交接
   U->>D: scope & authorization 授权范围
   D->>D: sessionOpen preview → confirm → read back values<br>开窗：预演→确认→逐值回读
   D->>D: freeze afterSeq BEFORE delivery (new=-1 / continue=lastSeq)<br>投递前冻结游标（新窗-1 / 续轮=lastSeq）
   D->>W: sessionPrompt task order<br>投递任务单
   D->>WV: one read-only watcher (watch --relay)<br>派一个只读看守
   D->>D: stand by (no polling)<br>交还待命（不轮询）
-  WV->>L: relay hops until terminal<br>接力守到终态
-  WV-->>D: RELAY_END turn_end_seq<br>只报终态行
+  WV->>L: bounded read-only relay<br>有界只读接力
+  WV-->>D: RELAY_* state; turn_end_seq when terminal<br>报告状态；终态时附区间终点
   D->>L: sessionTurnRange [frozen+1, turn_end_seq]<br>定向回取锁定轮
   alt completed 且候选交付
     D->>D: 3-state check: handoff + file checks<br>三查：轮次/终态/交接落地
     D->>D: independent file acceptance<br>独立文件核验（指定路径/本轮证据/内容一致）
     D->>U: deliver candidates for human review<br>候选交人工验收
+  else completed 读档待命
+    D->>D: wait for the next task; no delivery yet<br>等下一条任务，不造完成交接
   else completed 需决策
     D->>U: question with options (main window)<br>主窗口问人
     U-->>D: choice → relay back 抉择回投
@@ -111,7 +115,7 @@ sequenceDiagram
 5. **Convergence & read layer / 收敛与读取层:** `STALLED` and `IDLE_STALL` converge to the dispatcher. / `STALLED` 与 `IDLE_STALL` 收敛回总调度。
 6. `READ_ERROR` reports that watching failed and terminal state is unknown. / `READ_ERROR` 表示看守读取失败、终态未知。
 7. `WAITING_INPUT` watcher exit 0 means handover, not success; it returns to the dispatcher. / `WAITING_INPUT` 下看守 exit 0 表示交接而非成功，回到总调度。
-8. Only `TURN_END` permits targeted retrieval. / 只有 `TURN_END` 允许定向回取。
+8. Terminal-round verification requires the watcher-reported `turn_end_seq`; do not invent a terminal boundary for an intermediate state. / 终态轮验收须有看守报告的 `turn_end_seq`；不为中间态补造终态区间。
 
 <details><summary>mermaid source / mermaid 源码</summary>
 
@@ -132,7 +136,7 @@ flowchart LR
   ST --> D2
   IS --> D2
   RE -->|"report: watch failed, terminal state unknown<br>报看守失败，终态未知"| D2
-  TE -->|"targeted retrieval only<br>只有终态允许定向回取"| D2
+  TE -->|"verify the locked terminal range<br>核验锁定的终态区间"| D2
 ```
 
 </details>
@@ -141,6 +145,6 @@ Rules the diagrams encode / 图中固化的规则：
 
 1. `completed` ≠ acceptance. / `completed` 不等于验收通过。
 2. `sessionLastReply` returns the **latest** round; only `sessionTurnRange` verifies the relay-locked round. / `sessionLastReply` 取最新轮；核验 relay 锁定轮必须用 `sessionTurnRange`。
-3. Write tools default to preview; `confirm: true` executes; explicit `dry_run: true` always wins. Confirm flags are not human authorization. / 写类工具默认预演；`confirm: true` 执行；显式 `dry_run: true` 恒优先。confirm 不证明人类授权。
+3. Guarded writes default to preview; remove `dry_run` before executing with `confirm: true`. Only `sessionPrompt` guarantees that explicit `dry_run: true` wins over confirm; `sessionAnswerQuestion` has its own answer contract. Caller flags are not human authorization. / 受确认门保护的写工具默认预演；执行时去掉 dry_run 并传 confirm。显式预演冲突优先仅为 sessionPrompt 的保证；答卡另有合同。参数不证明人类授权。
 4. Same-turn card answers and relay hops keep the frozen cursor; a new text message starts a new round. / 同轮答卡与接力不前移游标；文字停轮后的新消息才是新轮。
 5. Read failures must be reported as "watch failed, terminal state unknown" — never flattened into a worker verdict. / 读取失败必须报"看守失败、终态未知"，不得折算成执行窗结论。

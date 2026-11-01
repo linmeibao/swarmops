@@ -1,16 +1,16 @@
 # SwarmOps FAQ / 常见问题
 
-> Answers reflect the documented v0.2.0 (candidate) source-preview scope; they are not installation or runtime support promises. / 回答以 v0.2.0（候选）文档化源码预览范围为准，不构成安装或运行支持承诺。
+> Answers reflect the documented v0.1.0 (candidate) source-preview scope; they are not installation or runtime support promises. / 回答以 v0.1.0（候选）文档化源码预览范围为准，不构成安装或运行支持承诺。
 >
-> **The first-run answers below describe a candidate that has not been executed end to end.** / **下面关于首次体验的回答描述的是尚未端到端执行过的候选**：已实现并有定向测试，**没有真实 LLM 闭环**，也**没有在真实宿主里点到过 `/swarmops`**。
+> **The standard first-run demo has not passed its four-level end-to-end verification.** / **标准首次体验尚未通过四级端到端核验。** Limited real-host records exist for a micro-task, `check`/`guide`/empty-argument entries, direct-MCP cases, and a medium single-window write; these do not prove the full GUI slash chain or standard demo.
 
 ## English
 
 ### Is there a one-sentence first experience?
 
-Yes, as a specified contract: say "run a SwarmOps demo batch…" in a workspace you can write to. It does a read-only preflight, states everything once, opens one worker window, dispatches one independent watcher, then reads the artifact back from disk. `/swarmops check` and `/swarmops guide` are the same flow behind a command and create nothing.
+The documented demo request describes a read-only preflight, one worker window, one independent watcher, and artifact readback. `/swarmops check` and `/swarmops guide` are separate read-only command paths; they create nothing and do not run the demo.
 
-Two honest limits: the end-to-end loop **has never been run**, and the command has **never been exercised in a real host** — with the current tree's `dist/` it registers in degraded form and returns an explanation. Do not read this as "verified working".
+Two limits: the standard demo has **not passed the four-level independent verification**, and the full GUI slash handoff→worker→watcher→readback chain remains unverified. `check`, `guide` and empty-argument command paths have real-host records; separate direct-MCP runs do not count as GUI command execution. Do not read these partial results as a verified standard demo.
 
 ### Will it open windows without asking?
 
@@ -18,7 +18,7 @@ No. The first run does a read-only preflight and then states, **once**, everythi
 
 ### Why does it say "not run" instead of "passed"?
 
-Because the states are kept separate on purpose: *visible* / *static check passed* / *missing prerequisite* / *unverifiable* / *not run* / *last real demo passed*. A loop that has never been executed is never displayed as verified. `completed` is a turn ending, not acceptance; `accepted` only means the delivery was admitted upstream; a watcher reports, it does not judge.
+Because the states are kept separate on purpose: *visible* / *static check passed* / *missing prerequisite* / *unverifiable* / *not run* / *last real demo passed*. The standard first-run demo has not passed its four-level verification; partial real-host exercises are not shown as that demo passing. `completed` is a turn ending, not acceptance; `accepted` only means the delivery was admitted upstream; a watcher reports, it does not judge.
 
 ### Do I need DSH to use SwarmOps?
 
@@ -34,7 +34,7 @@ No. Nothing is published and no market entry has been submitted, so there is no 
 
 ### Why do the docs mention commands I cannot run?
 
-Because the compiled artifact in this checkout is older than the source. `doctor`, `launcher` and `firstrun` exist in `src/cli.ts` and not in `dist/cli.js`; `sessionFirstRunCheck` and `sessionDemoVerify` exist in `src/mcp/server.ts` and not in `dist/mcp/server.js`; `/swarmops` needs `dist/host/commands.js`, which is not built at all. A run from the current tree therefore behaves like the previous version plus a degraded command. Rebuilding is a separate, authorized step.
+A compiled artifact can differ from source, so check which checkout and revision supplied the running package before diagnosing missing commands. The current candidate has been compiled and the host process reloaded, but this does not prove a clean install or GUI end-to-end acceptance. Rebuilding remains a separate authorized step; see [VALIDATION](<VALIDATION.md>) for the evidence layers.
 
 ### What does it cost?
 
@@ -54,7 +54,7 @@ Probably not. A user copy in `%USERPROFILE%\.agents\skills\` sits at rank 500 an
 
 ### Does a green test run mean the host setup is accepted?
 
-No. The current recorded full run (2026-10-25, this candidate) was **405 tests = 403 pass / 0 fail / 2 symlink EPERM skips, exit 0**, including TypeScript compilation; it is not all-branch, cold-install, or real-host acceptance. The earlier 2026-10-24 run recorded 315 = 313 pass before this candidate's tests existed, and the original 283-test run (280 pass / 1 fail / 2 skips, exit 1) remains historical with an unknown timeout root cause. See [VALIDATION](<VALIDATION.md>).
+No. The 2026-10-31 full `npm test` (including TypeScript compilation) was **456 tests = 452 pass / 2 fail / 2 skip, exit 1**. After correcting stale assertions, only the associated tests were rerun: **30/30 pass, exit 0**; that is not a new full run and must not be added to 456. The two skips were terminal-file symlink cases blocked by `EPERM`; see [VALIDATION](<VALIDATION.md>) for historic failures and limits.
 
 ### Is `register --write` safe to run automatically?
 
@@ -68,9 +68,9 @@ Removing the plugin removes the bundled skills and the MCP registration. It does
 
 ### 有没有"一句话"的首次体验？
 
-有，作为**写定的合同**：在你有写权限的工作区里说"用 SwarmOps 跑一个演示批次……"。它先做只读前置检查，把要发生的事一次说清，然后开一个执行窗、派一个独立看守，再从磁盘回读产物。`/swarmops check` 与 `/swarmops guide` 是同一流程的命令形态，不创建任何东西。
+文档定义了演示请求：先做只读前置检查，再说明将开一个执行窗、派一个独立看守并回读产物。`/swarmops check` 与 `/swarmops guide` 是独立的只读命令入口，不创建内容，也不运行演示。
 
-两条必须一起说的局限：端到端闭环**从未跑过**，命令**从未在真实宿主里被点到过** —— 用当前源码树的 `dist/` 跑，它只会以降级形态注册并返回说明。别读成"已验证可用"。
+两条局限：标准演示尚未通过**四级独立核验**；GUI slash 的 handoff→开窗→看守→回读完整链仍未验证。微任务、`check`/`guide`/空参数入口有真机记录；另有直接 MCP 案例，但不算 GUI 命令执行。较早一次中任务被前置门阻断；之后另有 medium 单窗写入回读记录、无 watcher，不是前述任务的续跑或闭环。不要把这些局部记录读成标准演示已验证。
 
 ### 它会不问就开窗吗？
 
@@ -78,7 +78,7 @@ Removing the plugin removes the bundled skills and the MCP registration. It does
 
 ### 为什么写"未跑过"而不是"通过"？
 
-因为状态是刻意分开的：*可见* / *静态检查通过* / *缺前置* / *无法核实* / *未跑过* / *最近一次真实演示通过*。从没跑过的闭环，绝不显示成已验证。`completed` 只是轮次结束，不是验收；`accepted` 只表示上游受理；看守只报不判。
+因为状态是刻意分开的：*可见* / *静态检查通过* / *缺前置* / *无法核实* / *未跑过* / *最近一次真实演示通过*。标准首次体验尚未通过四级核验；局部真机记录不显示成标准演示已通过。`completed` 只是轮次结束，不是验收；`accepted` 只表示上游受理；看守只报不判。
 
 ### 使用 SwarmOps 必须有 DSH 吗？
 
@@ -94,9 +94,9 @@ Removing the plugin removes the bundled skills and the MCP registration. It does
 
 ### 文档里提到的命令我跑不了，为什么？
 
-先跑 `swarmops doctor` 看它报什么。**当前检出的 `dist/` 与 `src/` 是同步的**（2026-10-25 构建）：`doctor`、`launcher`、`firstrun` 都已编译进 `dist/cli.js`，`sessionFirstRunCheck` 与 `sessionDemoVerify` 都在 `dist/mcp/server.js` 里，`dist/host/commands.js` 也存在，`/swarmops` 有实现。
+先确认运行中的插件来自哪个检出与修订，再核 CLI 帮助、MCP 工具和宿主命令入口。当前候选已编译并受控重载，但这不证明干净安装或 GUI slash 完整链通过。
 
-如果你拿到的是**更早的检出**，那可能是旧 `dist/` —— 那种情况下这些命令确实不存在，需要从源码重新构建（属单独授权动作）。判断办法：`swarmops --help` 是否列出这 7 条命令。
+如果拿到的是**更早的检出**，可能存在旧 `dist/`；从源码重新构建属于单独授权动作。不要用当前候选的编译记录替代目标安装的核对。
 
 ### 要花多少钱？
 
@@ -116,7 +116,7 @@ Removing the plugin removes the bundled skills and the MCP registration. It does
 
 ### 测试全绿就代表宿主接入验收通过吗？
 
-不代表。当前留档的全量（2026-10-25，本候选）为 **405 项 = 403 pass / 0 fail / 2 symlink EPERM skip，exit 0**，含 TypeScript 编译；它不是全分支、冷安装或真实宿主验收。更早的 2026-10-24 那次在本候选测试加入前记的是 315 = 313 pass；原 283 项全量（280 pass / 1 fail / 2 skip，exit 1）仍是历史事实，超时根因未知。见[验证摘要](<VALIDATION.md>)。
+不代表。2026-10-31 全量 `npm test`（含 TypeScript 编译）为 **456 项 = 452 pass / 2 fail / 2 skip，exit 1**。修正旧断言后，只复测关联用例 **30/30 通过，exit 0**；不能把定向结果累加成新全量。2 项 skip 是末级文件 symlink 遇 `EPERM`；历史失败与超时边界仍按[验证摘要](<VALIDATION.md>)保留。
 
 ### `register --write` 可以自动执行吗？
 
