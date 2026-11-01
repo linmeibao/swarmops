@@ -1,119 +1,119 @@
-<h1 align="center">SwarmOps：让 AI 干活，不是让你盯着 AI 干活</h1>
+<h1 align="center">SwarmOps: Let AI Do the Work, Not Make You Watch It</h1>
 
-<p align="center"><strong>把 AI 开发中的任务安排、进度跟踪和结果核对串起来，少催一次继续，少搬一轮消息。</strong></p>
+<p align="center"><strong>Connect task planning, progress tracking, and result checks in AI development—spend less time nudging work forward and copying messages around.</strong></p>
 
 <p align="center">
-  <a href="#why">为什么还在忙</a> ·
-  <a href="#handoff">怎样把任务交出去</a> ·
-  <a href="#flow">批次怎样跑</a> ·
-  <a href="#demo">看实际运行</a>
+  <a href="#why">Why are you still busy?</a> ·
+  <a href="#handoff">How do you hand off a task?</a> ·
+  <a href="#flow">How do batches run?</a> ·
+  <a href="#demo">See it in action</a>
 </p>
 
 <a id="why"></a>
 
-## 😵 任务交给 AI 了，你怎么还在忙？
+## 😵 You handed the task to AI—why are you still busy?
 
-计划排好了，任务也拆成了一批一批。交给 AI，过一会儿回来，却发现它只做完了第一批。
+The plan is ready, and the work has been split into batches. You hand it to AI and come back later, only to find that it finished the first batch and stopped.
 
-然后，你又得守在旁边：
+So you have to stay nearby:
 
-- ⏭️ **催下一批。** “这批做完了？那继续下一批啊。”
-- 🔍 **查上一批。** “说是完成了，改了哪些文件？检查过没有？”
-- 🧠 **补上下文。** 换个会话继续，还得重新交代做到哪了、哪些不能动。
+- ⏭️ **Nudge the next batch.** “This batch is done? Then move on to the next one.”
+- 🔍 **Check the last batch.** “You say it’s done, but which files changed? Was it checked?”
+- 🧠 **Fill in the context.** When you switch sessions, you have to explain again what’s done and what must not be touched.
 
-> **计划是排给 AI 的，进度却还得你盯。**
+> **The plan is for AI, but you still have to watch the progress.**
 
-![明亮色批次痛点场景：开发者扶额，机器人带回待核对和继续下一批的问题，计划板上还有未开始的任务](<docs/assets/ChatGPT 图像 2026年10月30日 16_06_15-7.png>)
+![Bright batch-work pain point: a developer holds their head as a robot brings back questions about checking the work and continuing to the next batch, while the plan board still has tasks not yet started](<docs/assets/ChatGPT 图像 2026年10月30日 16_06_15-7.png>)
 
 <a id="handoff"></a>
 
-## 🧑‍🔧 换一种方式，把任务交出去
+## 🧑‍🔧 A different way to hand off the work
 
-把批次计划交给 SwarmOps，让主对话接过派活、跟踪和核对这些事。你可以这样交代：
+Give the batch plan to SwarmOps and let the main conversation take over dispatching, tracking, and checking. You could say:
 
-> 按这份计划分批执行，先和我确认顺序、范围和每批要检查什么。
+> Execute this plan in batches. First, confirm the order, scope, and what needs to be checked in each batch.
 >
-> 在确认的范围内安排执行；每批结束后核对结果，告诉我做了什么、还有什么没做。需要我决定的事，带回来问我。
+> Arrange execution within the confirmed scope. After each batch, check the results and tell me what was done and what remains. Bring back anything that needs my decision.
 
-**主对话安排和检查，执行窗干活，看守跟踪状态。**
+**The main conversation plans and checks, execution windows do the work, and a watcher tracks status.**
 
-![明亮工作室中，开发者抱猫休息，工头安排任务，执行机器人工作，猫头鹰观察状态](<docs/assets/ChatGPT 图像 2026年10月30日 16_06_13-6.png>)
+![In a bright studio, a developer rests with a cat while a foreman assigns tasks, a robot executes work, and an owl watches the status](<docs/assets/ChatGPT 图像 2026年10月30日 16_06_13-6.png>)
 
-*场景示意，不代表已验证的无人值守能力。*
+*Scenario illustration; it does not represent verified unattended capability.*
 
 <a id="flow"></a>
 
-## 🔄 批次怎么跑，结果怎么看
+## 🔄 How batches run and how to review the results
 
-### 🧭 先看流程
+### 🧭 The workflow at a glance
 
-你交代范围，主对话派活，执行窗干活，看守回报，再由主对话取回记录、检查结果。
+You set the scope, the main conversation dispatches the work, execution windows do the work, a watcher reports back, and the main conversation retrieves the records and checks the results.
 
-![明亮色批次流程图：用户授权、总调度安排执行、看守回报，主对话回取结果并区分待命、需决策和候选交付](<docs/assets/ChatGPT 图像 2026年10月30日 16_06_19-9.png>)
+![Bright batch workflow diagram: user authorization, coordinator dispatch, watcher report, and the main conversation retrieving results and distinguishing standby, decisions needed, and candidate deliverables](<docs/assets/ChatGPT 图像 2026年10月30日 16_06_19-9.png>)
 
-> **看图时注意：** 待命、需决策、候选交付是不同情况，不是顺序步骤。
+> **When reading the diagram:** Standby, decisions needed, and candidate deliverables are different states, not sequential steps.
 >
-> 异常或状态未知时停下回报，不进入候选交付。看守报状态，主对话核对，最终由你验收。
+> Stop and report on errors or unknown status; do not proceed to candidate delivery. The watcher reports status, the main conversation checks it, and you make the final acceptance decision.
 
-每批回来，重点看三件事：**做了什么、检查了什么、还有什么没解决。** 不是拿一句“已完成”就接着往下跑。
+For every returned batch, focus on three things: **what was done, what was checked, and what remains unresolved.** Don’t move on based on a single “Done.”
 
-### 👷 一轮批次，六个环节
+### 👷 One batch run, six stages
 
-**授权 → 开窗 → 执行 → 看守 → 核验 → 验收**。工头负责安排和核对，猫头鹰观察状态，最后把结果交回给你。
+**Authorize → Open window → Execute → Watch → Verify → Accept**. The foreman dispatches and checks the work, the owl observes status, and the results are returned to you at the end.
 
-![明亮色六格流程漫画：授权、开窗、执行、看守、核对和接收；猫头鹰只观察，主对话核对，由用户验收](<docs/assets/ChatGPT 图像 2026年10月30日 16_06_20-10.png>)
+![Bright six-panel workflow comic: authorization, opening a window, execution, watching, verification, and handoff; the owl only observes, the main conversation checks, and the user accepts](<docs/assets/ChatGPT 图像 2026年10月30日 16_06_20-10.png>)
 
 <a id="demo"></a>
 
-### 🎬 再看实际运行
+### 🎬 See it in action
 
-旧真机录屏保留作历史记录，不用于公开页面或发布包；新的演示素材待重新制作并经审定后再考虑使用。
+Old real-device recordings are retained as historical records and are not used on public pages or in release packages; new demo material may be considered only after it is recreated and reviewed.
 
-SwarmOps 由 **MCP 工具、CLI 和技能规程**配合工作。当前调度 DSH 会话，后续计划兼容 OpenCode。一个短对话就能解决的问题，不必特意拆批次。
+SwarmOps works through **MCP tools, a CLI, and skill procedures**. It currently orchestrates DSH sessions, with OpenCode compatibility planned for later. A short conversation that can solve the problem on its own does not need to be split into batches.
 
 ---
 
 <a id="start"></a>
 
-## 🚀 想试一下？从这里开始
+## 🚀 Ready to try it? Start here
 
-> **[先跑一个小批次 → 快速开始](<docs/QUICKSTART-V2-implementation.md>)**
+> **[Run a small batch first → Quickstart](<docs/QUICKSTART-V2-implementation.md>)**
 
-- **已经接入：** 先做只读前置检查，不用重装。
-- **第一次接入：** 按快速开始中的源码步骤准备。
+- **Already integrated:** Run the read-only prerequisite check first; no reinstall is needed.
+- **Integrating for the first time:** Follow the source setup steps in the Quickstart.
 
-**当前是 v0.1.0 开发候选**，尚未发布到 npm、Release 或插件市场，已有验证主要来自 Windows 桌面 DSH。执行窗使用完全控制权限，不是沙箱；模型调用使用你的账户并产生费用。具体限制见[验证状态](<docs/VALIDATION.md>)与[安全说明](<SECURITY-V2-implementation.md>)。
+**The current version is a v0.1.0 development candidate** and has not been released on npm, as a Release, or in a plugin marketplace. Existing validation is primarily from Windows desktop DSH. Execution windows have full-control permissions and are not sandboxes; model calls use your account and incur costs. See [Validation status](<docs/VALIDATION.md>) and [Security](<SECURITY-V2-implementation.md>) for details and limitations.
 
 <a id="docs"></a>
 
-## 📚 按你想了解的内容，选一份文档
+## 📚 Choose a document by what you want to know
 
-| 你想了解什么 | 从这里看 |
+| What you want to know | Where to look |
 |---|---|
-| 怎么接入、检查条件、跑第一个小批次 | [快速开始](<docs/QUICKSTART-V2-implementation.md>) |
-| 主对话、执行窗和看守怎么配合 | [架构说明](<docs/ARCHITECTURE-V2-implementation.md>) |
-| 权限、数据保护和哪些操作要先问你 | [安全说明](<SECURITY-V2-implementation.md>) |
-| 测过什么，还有什么没验证 | [验证状态](<docs/VALIDATION.md>) |
+| How to integrate, check prerequisites, and run your first small batch | [Quickstart](<docs/QUICKSTART-V2-implementation.md>) |
+| How the main conversation, execution windows, and watcher work together | [Architecture](<docs/ARCHITECTURE-V2-implementation.md>) |
+| Permissions, data protection, and which actions require your approval | [Security](<SECURITY-V2-implementation.md>) |
+| What has been tested and what remains unverified | [Validation status](<docs/VALIDATION.md>) |
 
 <a id="support"></a>
 
-## 💬 反馈与联系
+## 💬 Feedback and support
 
-哪里不好用，或你也有一套想交给 AI 的批次，欢迎到 **[GitHub Issues](https://github.com/linmeibao/swarmops/issues)** 聊聊。复现步骤和诊断信息怎么整理，见[支持说明](<SUPPORT.md>)。
+If something is hard to use, or you have a batch you’d like to hand to AI, join the conversation in **[GitHub Issues](https://github.com/linmeibao/swarmops/issues)**. See [Support](<SUPPORT.md>) for how to prepare reproduction steps and diagnostic information.
 
-安全问题按[安全说明](<SECURITY-V2-implementation.md>)反馈，不要公开凭据、原始日志或漏洞利用细节。
+Report security issues according to [Security](<SECURITY-V2-implementation.md>); do not disclose credentials, raw logs, or exploit details publicly.
 
-## 🤝 参与贡献
+## 🤝 Contributing
 
-[贡献指南](<CONTRIBUTING.md>) · [行为公约](<CODE_OF_CONDUCT.md>) · [变更记录](<CHANGELOG.md>)
+[Contributing](<CONTRIBUTING.md>) · [Code of Conduct](<CODE_OF_CONDUCT.md>) · [Changelog](<CHANGELOG.md>)
 
 ---
 
 <p align="center">
-  <a href="docs/QUICKSTART-V2-implementation.md">快速开始</a> ·
-  <a href="docs/ARCHITECTURE-V2-implementation.md">架构说明</a> ·
-  <a href="SECURITY-V2-implementation.md">安全说明</a> ·
-  <a href="LICENSE">MIT 许可证</a>
+  <a href="docs/QUICKSTART-V2-implementation.md">Quickstart</a> ·
+  <a href="docs/ARCHITECTURE-V2-implementation.md">Architecture</a> ·
+  <a href="SECURITY-V2-implementation.md">Security</a> ·
+  <a href="LICENSE">MIT License</a>
 </p>
 
 <p align="center">© 2026 linmeibao</p>
