@@ -1,29 +1,31 @@
-# Changelog / 变更记录
+# Changelog
 
-此处记录面向使用者的变化，不是发布公告。**当前源码版本 0.1.0 是开发候选，未发布到 npm、GitHub Release 或插件市场。**
+English | [中文](<CHANGELOG.zh-CN.md>)
+
+This file records user-facing changes; it is not a release announcement. **The current source version, 0.1.0, is a development candidate and has not been released.**
 
 ## [Unreleased]
 
-### 新增
+### Added
 
-- DSH bundle 接线：宿主技能 provider 与 stdio MCP client 分别加载；技能三件套随包提供，用户副本仍优先，不自动覆盖或同步。
-- 首次体验入口：`/swarmops check|guide`，CLI `doctor`、`launcher`、`firstrun`，以及只读 `sessionFirstRunCheck`、`sessionDemoVerify`。
-- 路径来源诊断与宿主运行时启动合同，避免依赖 PATH 猜解释器；peer 声明提供技能服务兼容性提示，不保证加载或消费成功。
+- DSH bundle wiring: the host skill provider and stdio MCP client load separately; the three skills ship in the package, while user copies retain priority and are not automatically overwritten or synchronized.
+- First-run entry points: `/swarmops check|guide`, the CLI `doctor`, `launcher`, and `firstrun` commands, and the read-only `sessionFirstRunCheck` and `sessionDemoVerify` tools.
+- Path-origin diagnostics and a host-runtime startup contract to avoid guessing interpreters from PATH; the peer declaration provides a skills-service compatibility hint, but does not guarantee successful loading or use.
 
-### 调整
+### Changed
 
-- 首个公开候选版本号定为 0.1.0。此前记录的 0.2.0、0.1.5 均为从未发布的源码候选，本次调整不构成对已发布版本的回退。
-- 收敛 `package.files` 为最小运行资源及完整根规范；普通说明文档、展示图片与截图索引不随包，README 与源素材保留。此元数据调整不表示已生成或验证实际安装包。
-- 投递尝试返回本地 `requestId` 与受理状态；显式预演优先、不凭 unknown 自动重发，审计失败警告与业务结果分块保留。见[投递合同](<docs/SESSION-PROMPT-DELIVERY.md>)。
-- 演示证据严格累进，缺明确受理或独立关联不升级；当前候选已写入独立关联核验代码，但标准 demo 四级实机核验仍未通过，不能仅因文件存在宣称演示通过。
-- 入口说明简化为问题、办法与接入，保留漫画；三张新市场图已通过限定像素/可读性复审，但不是完整版权/市场准入，最终包清单、版权/许可与市场仍未总放行。旧真机 GIF 原件保留但不用于公开页面或包；两旧模拟 GIF 已按用户确认删除，README.zh-CN.md 已改文字；新演示后补。规划稿、旧市场原图及未用未审媒体不纳入包。模拟动图不得充作运行证据。公开技术文档去除内部批次和测试流水账，保留机制与限制。
-- 仅增强集成测试诊断；未声称修复未复现失败。最新测试与跳过项统一见[验证状态](<docs/VALIDATION.md>)。
+- Set 0.1.0 as the first public candidate version. The previously recorded 0.2.0 and 0.1.5 were never-released source candidates; this change is not a rollback of a released version.
+- Narrowed `package.files` to the minimum runtime resources and complete root specifications; ordinary explanatory documents, showcase images, and the screenshot index are not included in the package, while the README and source assets remain. This metadata change does not mean an actual package was generated or verified.
+- Delivery attempts return a local `requestId` and acceptance state; explicit dry runs take precedence, unknown states do not trigger automatic retries, and audit-failure warnings remain separate from business results. See the [delivery contract](<docs/SESSION-PROMPT-DELIVERY.md>).
+- Demo evidence advances strictly in stages: without explicit acceptance or independent correlation it does not advance. The current candidate includes independent-correlation verification code, but the standard four-level real-machine demo verification has not passed; the mere presence of files cannot be claimed as a successful demo.
+- Simplified the entry-point explanation to problem, approach, and integration while retaining the comic. Three new marketplace images passed a limited pixel/readability review, not a full copyright or marketplace-eligibility review; the final package manifest, copyright/licensing, and marketplace have not received overall clearance. The original real-machine GIFs remain but are not used on public pages or in the package; two old simulated GIFs were deleted with user confirmation, and `README.zh-CN.md` was changed to text; a new demo will be added later. Planning drafts, old marketplace originals, and unused/unreviewed media are excluded from the package. Simulated animations must not be presented as runtime evidence. Public technical documents have had internal batch identifiers and test logs removed while retaining mechanisms and limitations.
+- Enhanced only integration-test diagnostics; no fix is claimed for failures that were not reproduced. The latest tests and skips are consolidated in [validation status](<docs/VALIDATION.md>).
 
-## [0.1.5] — 源码开发者预览候选（未发布）
+## [0.1.5] — Source developer-preview candidate (unreleased)
 
-- MCP 提供开窗、模型/权限设置、任务投递、挂起卡应答、过滤会话列表和正文回取。
-- `sessionLastReply` 读取最新轮；`sessionTurnRange` 回取指定闭区间，用于核验看守锁定轮次。
-- CLI 提供 `init`、`status`、`watch`、`register`。relay 独立只读看守，注册默认预览，写入采用有限布局编辑、备份及条件恢复，不是通用 YAML 事务或无条件回滚。
-- 提供调度、独立看守与交接三份技能。`init` 只生成项目骨架，不安装技能或注册 MCP。
+- MCP provides session creation, model/permission settings, task delivery, suspended-card replies, filtered session listing, and body retrieval.
+- `sessionLastReply` reads the latest turn; `sessionTurnRange` retrieves a specified inclusive range for verifying the turn locked by a watcher.
+- The CLI provides `init`, `status`, `watch`, and `register`. The relay is an independent read-only watcher; registration defaults to a preview, and writes use bounded layout edits, backups, and conditional restoration—not a general-purpose YAML transaction or unconditional rollback.
+- Provides three skills for dispatch, independent watching, and handoff. `init` generates only a project skeleton; it does not install skills or register MCP.
 
-上述是源码能力变化，不证明当前安装、真实业务、冷安装、最低 Node.js、跨机或全平台通过；具体边界见[验证状态](<docs/VALIDATION.md>)。
+These are source capability changes; they do not prove the current installation, real-world operation, clean installation, minimum Node.js version, cross-machine use, or support on every platform. See [validation status](<docs/VALIDATION.md>) for specific boundaries.
