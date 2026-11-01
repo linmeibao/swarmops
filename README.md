@@ -1,3 +1,5 @@
+English | [中文](<README.zh-CN.md>)
+
 <h1 align="center">SwarmOps: Let AI Do the Work, Not Make You Watch It</h1>
 
 <p align="center"><strong>Connect task planning, progress tracking, and result checks in AI development—spend less time nudging work forward and copying messages around.</strong></p>
@@ -77,12 +79,12 @@ SwarmOps works through **MCP tools, a CLI, and skill procedures**. It currently 
 
 ## 🚀 Ready to try it? Start here
 
-> **[Run a small batch first → Quickstart](<docs/QUICKSTART-V2-implementation.md>)**
+> **[Run a small batch first → Quickstart](<docs/QUICKSTART-V2.md>)**
 
 - **Already integrated:** Run the read-only prerequisite check first; no reinstall is needed.
 - **Integrating for the first time:** Follow the source setup steps in the Quickstart.
 
-**The current version is a v0.1.0 development candidate** and has not been released on npm, as a Release, or in a plugin marketplace. Existing validation is primarily from Windows desktop DSH. Execution windows have full-control permissions and are not sandboxes; model calls use your account and incur costs. See [Validation status](<docs/VALIDATION.md>) and [Security](<SECURITY-V2-implementation.md>) for details and limitations.
+**The current version is a v0.1.0 development candidate** and has not been released on npm, as a Release, or in a plugin marketplace. Existing validation is primarily from Windows desktop DSH. Execution windows have full-control permissions and are not sandboxes; model calls use your account and incur costs. See [Validation status](<docs/VALIDATION.md>) and [Security](<SECURITY-V2.md>) for details and limitations.
 
 <a id="docs"></a>
 
@@ -90,9 +92,9 @@ SwarmOps works through **MCP tools, a CLI, and skill procedures**. It currently 
 
 | What you want to know | Where to look |
 |---|---|
-| How to integrate, check prerequisites, and run your first small batch | [Quickstart](<docs/QUICKSTART-V2-implementation.md>) |
-| How the main conversation, execution windows, and watcher work together | [Architecture](<docs/ARCHITECTURE-V2-implementation.md>) |
-| Permissions, data protection, and which actions require your approval | [Security](<SECURITY-V2-implementation.md>) |
+| How to integrate, check prerequisites, and run your first small batch | [Quickstart](<docs/QUICKSTART-V2.md>) |
+| How the main conversation, execution windows, and watcher work together | [Architecture](<docs/ARCHITECTURE-V2.md>) |
+| Permissions, data protection, and which actions require your approval | [Security](<SECURITY-V2.md>) |
 | What has been tested and what remains unverified | [Validation status](<docs/VALIDATION.md>) |
 
 <a id="support"></a>
@@ -101,7 +103,7 @@ SwarmOps works through **MCP tools, a CLI, and skill procedures**. It currently 
 
 If something is hard to use, or you have a batch you’d like to hand to AI, join the conversation in **[GitHub Issues](https://github.com/linmeibao/swarmops/issues)**. See [Support](<SUPPORT.md>) for how to prepare reproduction steps and diagnostic information.
 
-Report security issues according to [Security](<SECURITY-V2-implementation.md>); do not disclose credentials, raw logs, or exploit details publicly.
+Report security issues according to [Security](<SECURITY-V2.md>); do not disclose credentials, raw logs, or exploit details publicly.
 
 ## 🤝 Contributing
 
@@ -110,9 +112,9 @@ Report security issues according to [Security](<SECURITY-V2-implementation.md>);
 ---
 
 <p align="center">
-  <a href="docs/QUICKSTART-V2-implementation.md">Quickstart</a> ·
-  <a href="docs/ARCHITECTURE-V2-implementation.md">Architecture</a> ·
-  <a href="SECURITY-V2-implementation.md">Security</a> ·
+  <a href="docs/QUICKSTART-V2.md">Quickstart</a> ·
+  <a href="docs/ARCHITECTURE-V2.md">Architecture</a> ·
+  <a href="SECURITY-V2.md">Security</a> ·
   <a href="LICENSE">MIT License</a>
 </p>
 
