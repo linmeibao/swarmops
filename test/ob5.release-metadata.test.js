@@ -220,8 +220,8 @@ test('OB5.5 files 排除说明文档、展示图片与截图索引', () => {
       assert.ok(!entry.startsWith(bad), `files 不得包含排除目录 ${bad}`);
     }
   }
-  assert.equal(existsSync(join(PKG_ROOT, 'screenshots.json')), true,
-    '截图索引源文件保留在仓库，只是不进入运行包');
+  assert.equal(existsSync(join(PKG_ROOT, 'docs/archive')), false,
+    '旧版归档已移除，不再保留重复文档');
 });
 
 test('OB5.5 用 files 作为唯一打包口径：不存在竞争的 .npmignore', () => {

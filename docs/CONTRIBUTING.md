@@ -59,7 +59,7 @@ If a feature "does nothing" on a tree you did not build, check whether you built
 - Do not delete image sources. If an asset needs different framing, add a derivative next to the original with a clear suffix (`.opt.jpg`, `.numbered.zh.jpg`) and reference the derivative; the original stays.
 - Every image needs alt text describing what is actually in it, plus a text equivalent for anything the image carries as information. A reader without images must be able to complete the same steps.
 - Never present a mockup or a simulated panel as real UI. If a recording is simulated, label it at the point of use, not in a footnote.
-- Market screenshots are declared in `screenshots.json` so the order is fixed; keep the paths relative and inside the repository, and redact session ids, local paths and model routes before adding one.
+- Market screenshots live under `docs/assets/market/`; keep the paths relative and inside the repository, and redact session ids, local paths and model routes before adding one.
 
 ## Pull-request expectations
 
