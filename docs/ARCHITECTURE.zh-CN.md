@@ -124,7 +124,7 @@ DSH 宿主 → 你配置的模型服务
 - **批次有范围，不能无限往下跑。** 不承诺整夜托管、自动恢复、固定成功率或节省 token。执行、看守和复核都可能增加模型调用与协调成本。
 - **接入过，不等于所有环境都能用。** 已有验证主要来自 Windows 桌面 DSH；其他系统、最低依赖版本、干净安装和跨机仍有未验证项。OpenCode 原生调度目前仍是计划。
 
-权限和数据保护看[安全说明](<../SECURITY.zh-CN.md>)；运行记录和未验证项看[验证状态](<VALIDATION.md>)。
+权限和数据保护看[安全说明](<SECURITY.zh-CN.md>)；运行记录和未验证项看[验证状态](<VALIDATION.md>)。
 
 ## 继续深入，从哪里看
 
@@ -135,4 +135,4 @@ DSH 宿主 → 你配置的模型服务
 
 ---
 
-[首页](<../README.md>) · [快速开始](<QUICKSTART.zh-CN.md>) · [架构说明](<ARCHITECTURE.zh-CN.md>) · [安全说明](<../SECURITY.zh-CN.md>)
+[首页](<../README.md>) · [快速开始](<QUICKSTART.zh-CN.md>) · [架构说明](<ARCHITECTURE.zh-CN.md>) · [安全说明](<SECURITY.zh-CN.md>)

@@ -15,7 +15,7 @@ SwarmOps separates task execution, state observation, and delivery verification.
 - **Project scaffolding is optional.** `init` fills gaps only; it does not install skills, register MCP, or modify `.gitignore`. Use `--guide-to-root` explicitly for a root guide; subdirectory instructions are not guaranteed to load automatically. Unknown business placeholders remain for completion; fallback does not fabricate a complete guide.
 - **Keep local material private.** Keep `.agents/` handoffs, audits, and raw session content local, and check the project's ignore policy. Keep configuration, logs, and contribution material separate.
 
-Preview registration and verify the target first. Experimental `--write` is a limited layout edit, not a general YAML transaction, lock, or reliable rollback; do not use it for concurrent config writes. After failure, inspect the state and backup rather than retrying blindly. See [quick start](<QUICKSTART.md#permissions-and-cost>) and [security](<../SECURITY.md>) for permissions, network, cost, and security boundaries.
+Preview registration and verify the target first. Experimental `--write` is a limited layout edit, not a general YAML transaction, lock, or reliable rollback; do not use it for concurrent config writes. After failure, inspect the state and backup rather than retrying blindly. See [quick start](<QUICKSTART.md#permissions-and-cost>) and [security](<SECURITY.md>) for permissions, network, cost, and security boundaries.
 
 ## 1. Roles and separation of duties
 
@@ -172,7 +172,7 @@ Review against the task allowlist, candidate files, and acceptance criteria. Dis
 
 An error turn does not necessarily invalidate existing artifacts, but do not assume they are sound. Inventory actual files, previous handoff, and terminal evidence; classify work as done/partial/not started and report the first error and impact. The user or existing authorization decides whether to continue. Never automatically resend the original start order and risk duplicate writes. Respect `aborted`.
 
-`accepted` means delivery accepted, not completed; inspect an `unknown` delivery before deciding and never resend automatically. Treat business JSON and audit-failure warnings as separate content blocks; an audit failure does not undo `accepted` or trigger a resend. See the [delivery contract](<SESSION-PROMPT-DELIVERY.md>). Do not rely on a “restored” message to override the actual state after a registration/write failure; follow [security guidance](<../SECURITY.md>) and an authorized recovery plan.
+`accepted` means delivery accepted, not completed; inspect an `unknown` delivery before deciding and never resend automatically. Treat business JSON and audit-failure warnings as separate content blocks; an audit failure does not undo `accepted` or trigger a resend. See the [delivery contract](<SESSION-PROMPT-DELIVERY.md>). Do not rely on a “restored” message to override the actual state after a registration/write failure; follow [security guidance](<SECURITY.md>) and an authorized recovery plan.
 
 ## Implementation references and limits
 

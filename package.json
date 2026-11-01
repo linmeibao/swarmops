@@ -21,12 +21,12 @@
     "README.md",
     "README.zh-CN.md",
     "LICENSE",
-    "SECURITY.md",
-    "SECURITY.zh-CN.md",
-    "CONTRIBUTING.md",
-    "CODE_OF_CONDUCT.md",
-    "SUPPORT.md",
-    "CHANGELOG.md"
+    "docs/SECURITY.md",
+    "docs/SECURITY.zh-CN.md",
+    "docs/CONTRIBUTING.md",
+    "docs/CODE_OF_CONDUCT.md",
+    "docs/SUPPORT.md",
+    "docs/CHANGELOG.md"
   ],
   "type": "module",
   "bin": {

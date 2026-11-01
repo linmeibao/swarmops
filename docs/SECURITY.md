@@ -19,7 +19,7 @@ English | [中文](<SECURITY.zh-CN.md>)
 - **Separate conversations can still change the same things.** Role separation does not isolate files, processes or accounts. Before working across multiple windows, make clear what each one can change.
 - **Model calls use your account.** SwarmOps does not provide a model. Worker and watcher activity may incur charges. Check the route and billing first, and monitor usage while it runs.
 
-See [Validation status](<docs/VALIDATION.md>) for the versions, platforms and scope that have been checked.
+See [Validation status](<VALIDATION.md>) for the versions, platforms and scope that have been checked.
 
 <a id="data"></a>
 
@@ -51,4 +51,4 @@ If you suspect credentials have leaked, contact the account owner to revoke or r
 
 ---
 
-[Home](<README.md>) · [Quick start](<docs/QUICKSTART.md>) · [Architecture](<docs/ARCHITECTURE.md>) · **Security (this page)**
+[Home](<../README.md>) · [Quick start](<QUICKSTART.md>) · [Architecture](<ARCHITECTURE.md>) · **Security (this page)**

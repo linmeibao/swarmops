@@ -2,7 +2,7 @@
 
 # SwarmOps 快速开始
 
-v0.1.0 开发候选，尚未公开发布；见[当前验证状态](<VALIDATION.zh-CN.md>)。
+v0.1.0 开发候选，尚未公开发布；见[当前验证状态](<../VALIDATION.zh-CN.md>)。
 
 ## 0. 你走哪条路
 
@@ -89,7 +89,7 @@ node dist/cli.js register
 
 ### DSH bundle
 
-现有 bundle 分别接入 `swarmops/dsh`（宿主技能 provider）与 `@deepseek-ai/dsh-mcp-client`（stdio client）。使用 bundle 时不要重复手工注册 MCP；工具出现不证明技能已加载。见[打包说明](<PLUGIN-PACKAGING.zh-CN.md>)。
+现有 bundle 分别接入 `swarmops/dsh`（宿主技能 provider）与 `@deepseek-ai/dsh-mcp-client`（stdio client）。使用 bundle 时不要重复手工注册 MCP；工具出现不证明技能已加载。见[打包说明](<../PLUGIN-PACKAGING.zh-CN.md>)。
 
 <a id="mcp-client"></a>
 
@@ -158,11 +158,11 @@ node dist/cli.js watch --session-dir <session-dir> --session-id <session-id> --c
 node dist/cli.js launcher --session-dir <session-dir> --session-id <session-id> --cwd <project-root> --after-seq <frozen-cursor>
 ```
 
-此命令只打印、不执行，输出交给独立看守。缺会话身份或冻结边界就停下，不猜。按状态回报判断，不只看退出码；见[工作手册](<PLAYBOOK.zh-CN.md#3-目标状态收敛与读取分层>)。
+此命令只打印、不执行，输出交给独立看守。缺会话身份或冻结边界就停下，不猜。按状态回报判断，不只看退出码；见[工作手册](<../PLAYBOOK.zh-CN.md#3-目标状态收敛与读取分层>)。
 
 ## 9. 限制与排错
 
-- **未验证：**干净安装、Node.js 最低版本、其他 OS/DSH 版本及跨机操作。当前为开发候选，见[当前验证状态](<VALIDATION.zh-CN.md>)。
+- **未验证：**干净安装、Node.js 最低版本、其他 OS/DSH 版本及跨机操作。当前为开发候选，见[当前验证状态](<../VALIDATION.zh-CN.md>)。
 - **工具缺失：**检查启动错误、解释器与 server 路径。协议走 stdout，诊断走 stderr。`node dist/cli.js doctor` 会报告路径来源与原生依赖可用性；原始输出应保密。
 - **状态未知：**看守读取失败不证明执行窗失败；投递未知时不得盲目重投。
 - **更新/解除：**按实际接线处理，目前没有自动更新通道。日志、本机 `.agents/` 材料及手工技能副本与 bundle 相互独立。
@@ -171,7 +171,7 @@ node dist/cli.js launcher --session-dir <session-dir> --session-id <session-id> 
 
 执行窗当前固定为 DSH 完全控制（`danger-full-access`），不是沙箱。上下文分开不隔离文件、进程或账户：只运行可信任务并避免写面重叠。执行窗和看守的模型调用使用你的路由与账户；SwarmOps 不提供模型。下载与模型调用需要网络。
 
-在授权范围内推进；调用参数（`confirm`、`dry_run`、`--yes`）不代替真实授权。注册和报告边界见[安全说明](<../SECURITY.md>)，使用帮助见[常见问题](<FAQ.zh-CN.md>)，贡献步骤见[贡献指南](<../CONTRIBUTING.md>)。
+在授权范围内推进；调用参数（`confirm`、`dry_run`、`--yes`）不代替真实授权。注册和报告边界见[安全说明](<../SECURITY.md>)，使用帮助见[常见问题](<../FAQ.zh-CN.md>)，贡献步骤见[贡献指南](<../CONTRIBUTING.md>)。
 
 ![装饰分隔图：三名执行机器人把面板运向举着绿色面板的工头机器人，猫头鹰看守站在台上举起状态读数牌](<assets/divider-grid.opt.jpg>)
 

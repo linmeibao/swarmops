@@ -124,7 +124,7 @@ These are practices to follow when checking results, not guarantees that all of 
 - **Batches have scope; they do not run indefinitely.** There is no promise of overnight hosting, automatic recovery, a fixed success rate, or token savings. Execution, watching, and review may all add model calls and coordination costs.
 - **Successful integration does not mean every environment is supported.** Existing verification is primarily from DSH Desktop on Windows. Other operating systems, minimum dependency versions, clean installations, and cross-machine setups still have unverified items. Native OpenCode orchestration remains planned.
 
-See [security](<../SECURITY.md>) for permissions and data protection, and [verification status](<VALIDATION.md>) for operational records and unverified items.
+See [security](<SECURITY.md>) for permissions and data protection, and [verification status](<VALIDATION.md>) for operational records and unverified items.
 
 ## Where to go for more detail
 
@@ -135,4 +135,4 @@ See [security](<../SECURITY.md>) for permissions and data protection, and [verif
 
 ---
 
-[Home](<../README.md>) · [Quickstart](<QUICKSTART.md>) · [Architecture](<ARCHITECTURE.md>) · [Security](<../SECURITY.md>)
+[Home](<../README.md>) · [Quickstart](<QUICKSTART.md>) · [Architecture](<ARCHITECTURE.md>) · [Security](<SECURITY.md>)

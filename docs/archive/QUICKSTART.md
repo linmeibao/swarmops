@@ -2,7 +2,7 @@ English | [中文](<QUICKSTART.zh-CN.md>)
 
 # SwarmOps quick start
 
-Development candidate v0.1.0, not publicly released; see [current validation status](<VALIDATION.md>).
+Development candidate v0.1.0, not publicly released; see [current validation status](<../VALIDATION.md>).
 
 ## 0. Which path are you on?
 
@@ -89,7 +89,7 @@ Preview does not write host configuration. Check the absolute interpreter/server
 
 ### DSH bundle
 
-The existing bundle wires `swarmops/dsh` (host skill provider) and `@deepseek-ai/dsh-mcp-client` (stdio client) separately. Do not duplicate the manual MCP entry when using it; tools appearing does not prove skills loaded. See [packaging](<PLUGIN-PACKAGING.md>).
+The existing bundle wires `swarmops/dsh` (host skill provider) and `@deepseek-ai/dsh-mcp-client` (stdio client) separately. Do not duplicate the manual MCP entry when using it; tools appearing does not prove skills loaded. See [packaging](<../PLUGIN-PACKAGING.md>).
 
 <a id="mcp-client"></a>
 
@@ -158,11 +158,11 @@ For a continuous watcher, obtain an absolute-path launcher rather than relying o
 node dist/cli.js launcher --session-dir <session-dir> --session-id <session-id> --cwd <project-root> --after-seq <frozen-cursor>
 ```
 
-This prints, but does not execute, the command for the independent watcher. Missing session identity or frozen boundary means stop, not guess. Read the returned status, not just the exit code; see [PLAYBOOK](<PLAYBOOK.md#3-state-model>).
+This prints, but does not execute, the command for the independent watcher. Missing session identity or frozen boundary means stop, not guess. Read the returned status, not just the exit code; see [PLAYBOOK](<../PLAYBOOK.md#3-state-model>).
 
 ## 9. Limits and troubleshooting
 
-- **Not verified:** clean installation, minimum Node.js, other OS/DSH versions and cross-machine operation. Development candidate; see [current validation status](<VALIDATION.md>).
+- **Not verified:** clean installation, minimum Node.js, other OS/DSH versions and cross-machine operation. Development candidate; see [current validation status](<../VALIDATION.md>).
 - **Missing tools:** inspect start errors, interpreter and server paths. Protocol is on stdout, diagnostics on stderr. `node dist/cli.js doctor` reports path sources and native dependency availability; keep raw output private.
 - **Unknown state:** a watcher read failure does not prove worker failure; an unknown delivery must not be blindly resent.
 - **Update/remove:** change the connection you actually configured; no auto-update channel. Logs, local `.agents/` material and manual skill copies remain separate from the bundle.
@@ -171,7 +171,7 @@ This prints, but does not execute, the command for the independent watcher. Miss
 
 Workers currently run with DSH full control (`danger-full-access`), not a sandbox. Separate contexts do not isolate files, processes or accounts: use trusted tasks and non-overlapping write scopes. Worker and watcher model calls use your route and account; SwarmOps supplies no model. Downloads and model calls require network access.
 
-Stay within authorized scope; caller flags (`confirm`, `dry_run`, `--yes`) are not human authorization. See [SECURITY](<../SECURITY.md>) for registration and reporting boundaries, [FAQ](<FAQ.md>) for help, and [CONTRIBUTING](<../CONTRIBUTING.md>) for contribution steps.
+Stay within authorized scope; caller flags (`confirm`, `dry_run`, `--yes`) are not human authorization. See [SECURITY](<../SECURITY.md>) for registration and reporting boundaries, [FAQ](<../FAQ.md>) for help, and [CONTRIBUTING](<../CONTRIBUTING.md>) for contribution steps.
 
 ![Decorative divider: three worker robots carrying panels toward a foreman robot holding a green panel, with the owl watcher on a stand holding up a status readout](<assets/divider-grid.opt.jpg>)
 

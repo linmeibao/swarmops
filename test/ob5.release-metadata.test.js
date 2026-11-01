@@ -186,11 +186,12 @@ test('OB5.7 scripts 无生命周期安装钩子（安装时不执行任意脚本
 test('OB5.5 files 白名单精确覆盖运行入口与完整根规范', () => {
   const expected = [
     'dist/', 'lib/', 'skills/', 'templates/', 'cordis.patch.yml',
-    'README.md', 'README.zh-CN.md', 'LICENSE', 'SECURITY.md', 'SECURITY.zh-CN.md',
-    'CONTRIBUTING.md', 'CODE_OF_CONDUCT.md', 'SUPPORT.md', 'CHANGELOG.md',
+    'README.md', 'README.zh-CN.md', 'LICENSE',
+    'docs/SECURITY.md', 'docs/SECURITY.zh-CN.md',
+    'docs/CONTRIBUTING.md', 'docs/CODE_OF_CONDUCT.md', 'docs/SUPPORT.md', 'docs/CHANGELOG.md',
   ];
   assert.deepEqual(pkg.files, expected, 'files 必须是精确文件集合；禁止 docs/ 或 docs/assets/ 目录兜底');
-  assert.ok(pkg.files.includes('SECURITY.zh-CN.md'), '安全规范必须中英成对随包');
+  assert.ok(pkg.files.includes('docs/SECURITY.zh-CN.md'), '安全规范必须中英成对随包');
   for (const entry of pkg.files) {
     assert.equal(typeof entry, 'string');
     assert.ok(!entry.startsWith('!'), `files 不支持否定项：${entry}`);
@@ -202,9 +203,18 @@ test('OB5.5 files 白名单精确覆盖运行入口与完整根规范', () => {
 
 test('OB5.5 files 排除说明文档、展示图片与截图索引', () => {
   const banned = ['test/', 'tmp/', '.agents/', 'node_modules/', '.git', 'profiles/', 'screenshots.json'];
+  // 根规范文档已迁入 docs/；只允许这些显式条目的文件进入运行包，
+  // 不允许 docs/ 目录整体兜底，也不允许草稿、归档或说明文档混入。
+  const allowedDocs = [
+    'docs/SECURITY.md', 'docs/SECURITY.zh-CN.md', 'docs/CONTRIBUTING.md',
+    'docs/CODE_OF_CONDUCT.md', 'docs/SUPPORT.md', 'docs/CHANGELOG.md',
+  ];
   for (const entry of pkg.files) {
     for (const bad of banned) assert.notEqual(entry, bad, `files 不得纳入明确排除项：${bad}`);
-    assert.ok(!entry.startsWith('docs/'), `普通说明文档不进运行包：${entry}`);
+    if (entry.startsWith('docs/')) {
+      assert.ok(allowedDocs.includes(entry), `docs/ 下只允许显式根规范文件：${entry}`);
+    }
+    assert.ok(!entry.startsWith('docs/archive/'), `归档文档不进运行包：${entry}`);
     assert.ok(!/\.(?:png|jpe?g|gif|webp|svg)$/i.test(entry), `展示图片不进运行包：${entry}`);
     for (const bad of banned.filter((item) => item.endsWith('/'))) {
       assert.ok(!entry.startsWith(bad), `files 不得包含排除目录 ${bad}`);

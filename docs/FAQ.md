@@ -42,7 +42,7 @@ Whatever your own model route charges. Every worker and watcher turn is a real m
 
 ## Do data or logs leave my machine?
 
-This preview is designed around local DSH session interfaces and local audit/log paths; that is not a blanket guarantee that all data stays local. Audit entries and session/log content can contain sensitive prompts, paths, results, and metadata. Installing a plugin or a package **does** download code over the network, and the native dependency may fetch a prebuilt binary. Keep credentials out of task text, control local access and retention, and do not publish raw handoffs, audits, host configuration, or session dumps. See [SECURITY.md](<../SECURITY.md>).
+This preview is designed around local DSH session interfaces and local audit/log paths; that is not a blanket guarantee that all data stays local. Audit entries and session/log content can contain sensitive prompts, paths, results, and metadata. Installing a plugin or a package **does** download code over the network, and the native dependency may fetch a prebuilt binary. Keep credentials out of task text, control local access and retention, and do not publish raw handoffs, audits, host configuration, or session dumps. See [SECURITY.md](<SECURITY.md>).
 
 ## What should I check first when something goes wrong?
 
@@ -58,7 +58,7 @@ No. The latest full run was **458 tests = 456 pass / 0 fail / 2 skip, exit 0**. 
 
 ## Is `register --write` safe to run automatically?
 
-Treat registration as experimental. Prefer the `swarmops register` preview and manual review. `--write`/`--force` require explicit authorization and are not a general YAML transaction or lock. A permitted conditional recovery can still exit 1; do not reopen or retry-close, and inspect the actual file and backup after a failure. See [SECURITY.md](<../SECURITY.md#experimental-host-registration--实验性宿主注册>).
+Treat registration as experimental. Prefer the `swarmops register` preview and manual review. `--write`/`--force` require explicit authorization and are not a general YAML transaction or lock. A permitted conditional recovery can still exit 1; do not reopen or retry-close, and inspect the actual file and backup after a failure. See [SECURITY.md](<SECURITY.md#experimental-host-registration--实验性宿主注册>).
 
 ## What survives uninstalling?
 
@@ -66,4 +66,4 @@ Removing the plugin removes the bundled skills and the MCP registration. It does
 
 ## Related docs
 
-[README](<../README.md>) · [Quick start](<QUICKSTART.md>) · [Architecture](<ARCHITECTURE.md>) · [Glossary](<GLOSSARY.md>) · [Validation](<VALIDATION.md>) · [Security](<../SECURITY.md>)
+[README](<../README.md>) · [Quick start](<QUICKSTART.md>) · [Architecture](<ARCHITECTURE.md>) · [Glossary](<GLOSSARY.md>) · [Validation](<VALIDATION.md>) · [Security](<SECURITY.md>)

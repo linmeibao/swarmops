@@ -216,7 +216,7 @@ To check paths or native dependencies, run this in the **SwarmOps source directo
 node dist/cli.js doctor
 ```
 
-Diagnostic output may include local paths; redact them before sharing. For more troubleshooting and help, see the [FAQ](<FAQ.md>) and [support information](<../SUPPORT.md>).
+Diagnostic output may include local paths; redact them before sharing. For more troubleshooting and help, see the [FAQ](<FAQ.md>) and [support information](<SUPPORT.md>).
 
 ---
 
@@ -224,7 +224,7 @@ Diagnostic output may include local paths; redact them before sharing. For more 
 
 - [Architecture](<ARCHITECTURE.md>): How the main conversation, executor, and watcher work together.
 - [Operating principles](<PLAYBOOK.md>): Procedures for batch planning, observation, and result checking.
-- [Security](<../SECURITY.md>): Permission, data, and authorization requirements.
+- [Security](<SECURITY.md>): Permission, data, and authorization requirements.
 - [Verification status](<VALIDATION.md>): What has been tested and what remains unverified.
 
-[Home](<../README.md>) · **Quickstart (this page)** · [Architecture](<ARCHITECTURE.md>) · [Security](<../SECURITY.md>)
+[Home](<../README.md>) · **Quickstart (this page)** · [Architecture](<ARCHITECTURE.md>) · [Security](<SECURITY.md>)

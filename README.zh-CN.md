@@ -84,7 +84,7 @@ SwarmOps 由 **MCP 工具、CLI 和技能规程**配合工作。当前调度 DSH
 - **已经接入：** 先做只读前置检查，不用重装。
 - **第一次接入：** 按快速开始中的源码步骤准备。
 
-**当前是 v0.1.0 开发候选**，尚未发布到 npm、Release 或插件市场，已有验证主要来自 Windows 桌面 DSH。执行窗使用完全控制权限，不是沙箱；模型调用使用你的账户并产生费用。具体限制见[验证状态](<docs/VALIDATION.md>)与[安全说明](<SECURITY.md>)。
+**当前是 v0.1.0 开发候选**，尚未发布到 npm、Release 或插件市场，已有验证主要来自 Windows 桌面 DSH。执行窗使用完全控制权限，不是沙箱；模型调用使用你的账户并产生费用。具体限制见[验证状态](<docs/VALIDATION.md>)与[安全说明](<docs/SECURITY.md>)。
 
 <a id="docs"></a>
 
@@ -94,27 +94,27 @@ SwarmOps 由 **MCP 工具、CLI 和技能规程**配合工作。当前调度 DSH
 |---|---|
 | 怎么接入、检查条件、跑第一个小批次 | [快速开始](<docs/QUICKSTART.md>) |
 | 主对话、执行窗和看守怎么配合 | [架构说明](<docs/ARCHITECTURE.md>) |
-| 权限、数据保护和哪些操作要先问你 | [安全说明](<SECURITY.md>) |
+| 权限、数据保护和哪些操作要先问你 | [安全说明](<docs/SECURITY.md>) |
 | 测过什么，还有什么没验证 | [验证状态](<docs/VALIDATION.md>) |
 
 <a id="support"></a>
 
 ## 💬 反馈与联系
 
-哪里不好用，或你也有一套想交给 AI 的批次，欢迎到 **[GitHub Issues](https://github.com/linmeibao/swarmops/issues)** 聊聊。复现步骤和诊断信息怎么整理，见[支持说明](<SUPPORT.md>)。
+哪里不好用，或你也有一套想交给 AI 的批次，欢迎到 **[GitHub Issues](https://github.com/linmeibao/swarmops/issues)** 聊聊。复现步骤和诊断信息怎么整理，见[支持说明](<docs/SUPPORT.md>)。
 
-安全问题按[安全说明](<SECURITY.md>)反馈，不要公开凭据、原始日志或漏洞利用细节。
+安全问题按[安全说明](<docs/SECURITY.md>)反馈，不要公开凭据、原始日志或漏洞利用细节。
 
 ## 🤝 参与贡献
 
-[贡献指南](<CONTRIBUTING.md>) · [行为公约](<CODE_OF_CONDUCT.md>) · [变更记录](<CHANGELOG.md>)
+[贡献指南](<docs/CONTRIBUTING.md>) · [行为公约](<docs/CODE_OF_CONDUCT.md>) · [变更记录](<docs/CHANGELOG.md>)
 
 ---
 
 <p align="center">
   <a href="docs/QUICKSTART.md">快速开始</a> ·
   <a href="docs/ARCHITECTURE.md">架构说明</a> ·
-  <a href="SECURITY.md">安全说明</a> ·
+  <a href="docs/SECURITY.md">安全说明</a> ·
   <a href="LICENSE">MIT 许可证</a>
 </p>
 

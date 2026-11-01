@@ -84,7 +84,7 @@ SwarmOps works through **MCP tools, a CLI, and skill procedures**. It currently 
 - **Already integrated:** Run the read-only prerequisite check first; no reinstall is needed.
 - **Integrating for the first time:** Follow the source setup steps in the Quickstart.
 
-**The current version is a v0.1.0 development candidate** and has not been released on npm, as a Release, or in a plugin marketplace. Existing validation is primarily from Windows desktop DSH. Execution windows have full-control permissions and are not sandboxes; model calls use your account and incur costs. See [Validation status](<docs/VALIDATION.md>) and [Security](<SECURITY.md>) for details and limitations.
+**The current version is a v0.1.0 development candidate** and has not been released on npm, as a Release, or in a plugin marketplace. Existing validation is primarily from Windows desktop DSH. Execution windows have full-control permissions and are not sandboxes; model calls use your account and incur costs. See [Validation status](<docs/VALIDATION.md>) and [Security](<docs/SECURITY.md>) for details and limitations.
 
 <a id="docs"></a>
 
@@ -94,27 +94,27 @@ SwarmOps works through **MCP tools, a CLI, and skill procedures**. It currently 
 |---|---|
 | How to integrate, check prerequisites, and run your first small batch | [Quickstart](<docs/QUICKSTART.md>) |
 | How the main conversation, execution windows, and watcher work together | [Architecture](<docs/ARCHITECTURE.md>) |
-| Permissions, data protection, and which actions require your approval | [Security](<SECURITY.md>) |
+| Permissions, data protection, and which actions require your approval | [Security](<docs/SECURITY.md>) |
 | What has been tested and what remains unverified | [Validation status](<docs/VALIDATION.md>) |
 
 <a id="support"></a>
 
 ## 💬 Feedback and support
 
-If something is hard to use, or you have a batch you’d like to hand to AI, join the conversation in **[GitHub Issues](https://github.com/linmeibao/swarmops/issues)**. See [Support](<SUPPORT.md>) for how to prepare reproduction steps and diagnostic information.
+If something is hard to use, or you have a batch you’d like to hand to AI, join the conversation in **[GitHub Issues](https://github.com/linmeibao/swarmops/issues)**. See [Support](<docs/SUPPORT.md>) for how to prepare reproduction steps and diagnostic information.
 
-Report security issues according to [Security](<SECURITY.md>); do not disclose credentials, raw logs, or exploit details publicly.
+Report security issues according to [Security](<docs/SECURITY.md>); do not disclose credentials, raw logs, or exploit details publicly.
 
 ## 🤝 Contributing
 
-[Contributing](<CONTRIBUTING.md>) · [Code of Conduct](<CODE_OF_CONDUCT.md>) · [Changelog](<CHANGELOG.md>)
+[Contributing](<docs/CONTRIBUTING.md>) · [Code of Conduct](<docs/CODE_OF_CONDUCT.md>) · [Changelog](<docs/CHANGELOG.md>)
 
 ---
 
 <p align="center">
   <a href="docs/QUICKSTART.md">Quickstart</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
-  <a href="SECURITY.md">Security</a> ·
+  <a href="docs/SECURITY.md">Security</a> ·
   <a href="LICENSE">MIT License</a>
 </p>
 

@@ -216,7 +216,7 @@ node dist/cli.js status --cwd "E:\work\my-project"
 node dist/cli.js doctor
 ```
 
-诊断输出可能带本机路径，脱敏后再反馈。更多排查和求助方式见[常见问题](<FAQ.md>)与[支持说明](<../SUPPORT.md>)。
+诊断输出可能带本机路径，脱敏后再反馈。更多排查和求助方式见[常见问题](<FAQ.md>)与[支持说明](<SUPPORT.md>)。
 
 ---
 
@@ -224,7 +224,7 @@ node dist/cli.js doctor
 
 - [架构说明](<ARCHITECTURE.zh-CN.md>)：主对话、执行窗和看守怎样配合。
 - [工作原理](<PLAYBOOK.md>)：批次安排、观察与结果核对的规程。
-- [安全说明](<../SECURITY.zh-CN.md>)：权限、数据和授权要求。
+- [安全说明](<SECURITY.zh-CN.md>)：权限、数据和授权要求。
 - [验证状态](<VALIDATION.md>)：测过什么，还有什么没验证。
 
-[首页](<../README.md>) · **快速开始（本页）** · [架构说明](<ARCHITECTURE.zh-CN.md>) · [安全说明](<../SECURITY.zh-CN.md>)
+[首页](<../README.md>) · **快速开始（本页）** · [架构说明](<ARCHITECTURE.zh-CN.md>) · [安全说明](<SECURITY.zh-CN.md>)

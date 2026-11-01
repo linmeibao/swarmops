@@ -21,7 +21,7 @@
 - **分开对话，仍可能改到同一处。** 角色划分不会隔离文件、进程或账户。多窗一起做事前，先分清各自能改哪里。
 - **模型调用使用你的账户。** SwarmOps 不提供模型，执行和看守都可能产生调用费用。先确认路由与计费，执行时留意用量。
 
-版本、平台和已验证范围见[验证状态](<docs/VALIDATION.md>)。
+版本、平台和已验证范围见[验证状态](<VALIDATION.md>)。
 
 <a id="data"></a>
 
@@ -53,4 +53,4 @@
 
 ---
 
-[首页](<README.md>) · [快速开始](<docs/QUICKSTART.zh-CN.md>) · [架构说明](<docs/ARCHITECTURE.zh-CN.md>) · **安全说明（本页）**
+[首页](<../README.md>) · [快速开始](<QUICKSTART.zh-CN.md>) · [架构说明](<ARCHITECTURE.zh-CN.md>) · **安全说明（本页）**
