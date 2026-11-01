@@ -84,7 +84,7 @@ SwarmOps works through **MCP tools, a CLI, and skill procedures**. It currently 
 - **Already integrated:** Run the read-only prerequisite check first; no reinstall is needed.
 - **Integrating for the first time:** Follow the source setup steps in the Quickstart.
 
-**The current version is a v0.1.0 development candidate** and has not been released on npm, as a Release, or in a plugin marketplace. Existing validation is primarily from Windows desktop DSH. Execution windows have full-control permissions and are not sandboxes; model calls use your account and incur costs. See [Validation status](<docs/VALIDATION.md>) and [Security](<docs/SECURITY.md>) for details and limitations.
+**The current version is a v0.1.0 development candidate** and has not been released on npm, as a Release, or in a plugin marketplace. Existing validation is primarily from Windows desktop DSH. Execution windows have full-control permissions and are not sandboxes; model calls use your account and incur costs. See Validation status and [Security](<docs/SECURITY.md>) for details and limitations.
 
 <a id="docs"></a>
 
@@ -95,7 +95,7 @@ SwarmOps works through **MCP tools, a CLI, and skill procedures**. It currently 
 | How to integrate, check prerequisites, and run your first small batch | [Quickstart](<docs/QUICKSTART.md>) |
 | How the main conversation, execution windows, and watcher work together | [Architecture](<docs/ARCHITECTURE.md>) |
 | Permissions, data protection, and which actions require your approval | [Security](<docs/SECURITY.md>) |
-| What has been tested and what remains unverified | [Validation status](<docs/VALIDATION.md>) |
+| What has been tested and what remains unverified | Validation status |
 
 <a id="support"></a>
 

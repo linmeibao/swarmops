@@ -35,7 +35,7 @@ SwarmOps currently orchestrates **DSH sessions**. Existing verification is prima
 
 ## 2. 🔌 Connect SwarmOps
 
-This guide follows **build from source → manually integrate MCP → integrate the three skills**. If SwarmOps is already connected through a DSH bundle, skip this section and do not register it again. See the [plugin integration guide](<PLUGIN-PACKAGING.md>) for the difference between the two approaches.
+This guide follows **build from source → manually integrate MCP → integrate the three skills**. If SwarmOps is already connected through a DSH bundle, skip this section and do not register it again. See the plugin integration guide for the difference between the two approaches.
 
 First, distinguish the two directories:
 
@@ -173,7 +173,7 @@ Open the file link returned by the main conversation. Check that `hello.txt` con
 
 **The standard first-use experience has not yet passed four-level end-to-end verification.** The current candidate includes independent correlation-verification code, but the existence of code does not mean real-machine verification passed. Even if the file is correct, do not immediately claim “the demo passed.”
 
-The main conversation should explain what has been confirmed and what is still missing. See [verification status](<VALIDATION.md>).
+The main conversation should explain what has been confirmed and what is still missing. See verification status.
 
 The demo and handoff materials remain on this machine. The project does not automatically set ignore rules; check them yourself before committing.
 
@@ -225,6 +225,6 @@ Diagnostic output may include local paths; redact them before sharing. For more 
 - [Architecture](<ARCHITECTURE.md>): How the main conversation, executor, and watcher work together.
 - [Operating principles](<PLAYBOOK.md>): Procedures for batch planning, observation, and result checking.
 - [Security](<SECURITY.md>): Permission, data, and authorization requirements.
-- [Verification status](<VALIDATION.md>): What has been tested and what remains unverified.
+- Verification status: What has been tested and what remains unverified.
 
 [Home](<../README.md>) · **Quickstart (this page)** · [Architecture](<ARCHITECTURE.md>) · [Security](<SECURITY.md>)

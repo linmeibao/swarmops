@@ -4,7 +4,7 @@ English | [中文](<PLAYBOOK.zh-CN.md>)
 
 > **Purpose:** This is a reference, not an executable procedure replacing the skills. The current executable contracts are [batch-dispatch-dsh](<../skills/batch-dispatch-dsh/SKILL.md>) (dispatcher), [session-log-watch-dsh](<../skills/session-log-watch-dsh/SKILL.md>) (watcher), and [session-handoff](<../skills/session-handoff/SKILL.md>) (handoff). Each role loads its skill first. The project PLAN defines scope, gates, and acceptance criteria; it does not replace actual user authorization.
 > **Companion files:** [PLAN template](<../templates/PLAN.md.tmpl>), [AGENT_GUIDE template](<../templates/AGENT_GUIDE.md.tmpl>), and [HANDOFF template](<../templates/HANDOFF.md.tmpl>). `init` places templates and a copy of this document in the project's local `.agents/`; it does not install skills, register MCP, or ensure subdirectory instructions load automatically.
-> **Current scope:** v0.1.0 development candidate, not publicly released; see [current validation status](<VALIDATION.md>). Designed for DSH; it does not provide native OpenCode orchestration. See [quick start](<QUICKSTART.md>) for setup.
+> **Current scope:** v0.1.0 development candidate, not publicly released; see current validation status. Designed for DSH; it does not provide native OpenCode orchestration. See [quick start](<QUICKSTART.md>) for setup.
 
 SwarmOps separates task execution, state observation, and delivery verification. A message being accepted, a turn ending, or a file existing does not by itself mean the task succeeded. It suits work that needs multi-batch alignment and handoff; simple, easily verified work does not need extra roles and context.
 

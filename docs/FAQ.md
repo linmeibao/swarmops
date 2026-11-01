@@ -34,7 +34,7 @@ No. Nothing is published and no market entry has been submitted, so there is no 
 
 ## Why do the docs mention commands I cannot run?
 
-A compiled artifact can differ from source, so check which checkout and revision supplied the running package before diagnosing missing commands. The current candidate has been compiled and the host process reloaded, but this does not prove a clean install or GUI end-to-end acceptance. Rebuilding remains a separate authorized step; see [VALIDATION](<VALIDATION.md>) for the evidence layers.
+A compiled artifact can differ from source, so check which checkout and revision supplied the running package before diagnosing missing commands. The current candidate has been compiled and the host process reloaded, but this does not prove a clean install or GUI end-to-end acceptance. Rebuilding remains a separate authorized step; see VALIDATION for the evidence layers.
 
 ## What does it cost?
 
@@ -54,7 +54,7 @@ Probably not. A user copy in `%USERPROFILE%\.agents\skills\` sits at rank 500 an
 
 ## Does a green test run mean the host setup is accepted?
 
-No. The latest full run was **458 tests = 456 pass / 0 fail / 2 skip, exit 0**. The two skips were terminal-file symlink cases blocked by `EPERM`; the initialization timeout root cause remains unidentified. Historical snapshots—459, 456, and 405 tests—are separate runs and must not be merged or substituted for one another. See [VALIDATION](<VALIDATION.md>) for the separately recorded snapshots and limits.
+No. The latest full run was **458 tests = 456 pass / 0 fail / 2 skip, exit 0**. The two skips were terminal-file symlink cases blocked by `EPERM`; the initialization timeout root cause remains unidentified. Historical snapshots—459, 456, and 405 tests—are separate runs and must not be merged or substituted for one another. See VALIDATION for the separately recorded snapshots and limits.
 
 ## Is `register --write` safe to run automatically?
 
@@ -66,4 +66,4 @@ Removing the plugin removes the bundled skills and the MCP registration. It does
 
 ## Related docs
 
-[README](<../README.md>) · [Quick start](<QUICKSTART.md>) · [Architecture](<ARCHITECTURE.md>) · [Glossary](<GLOSSARY.md>) · [Validation](<VALIDATION.md>) · [Security](<SECURITY.md>)
+[README](<../README.md>) · [Quick start](<QUICKSTART.md>) · [Architecture](<ARCHITECTURE.md>) · [Glossary](<GLOSSARY.md>) · Validation · [Security](<SECURITY.md>)

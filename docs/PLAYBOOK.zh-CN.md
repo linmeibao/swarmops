@@ -4,7 +4,7 @@
 
 > **定位**：原理参考，不是替代技能的执行规程。当前可执行合同是 [batch-dispatch-dsh](<../skills/batch-dispatch-dsh/SKILL.md>)（总调度）、[session-log-watch-dsh](<../skills/session-log-watch-dsh/SKILL.md>)（看守）、[session-handoff](<../skills/session-handoff/SKILL.md>)（交接）；各角色先加载对应技能。项目 PLAN 定义本批范围、门与验收判据，不替代真实用户授权。
 > **配套**：[PLAN 模板](<../templates/PLAN.md.tmpl>)、[AGENT_GUIDE 模板](<../templates/AGENT_GUIDE.md.tmpl>)、[HANDOFF 模板](<../templates/HANDOFF.md.tmpl>)。init 将模板和本文副本放入项目本地 `.agents/`；不安装技能、不注册 MCP、不保证子目录指令自动加载。
-> **当前范围**：v0.1.0 开发候选，尚未公开发布，见[当前验证状态](<VALIDATION.zh-CN.md>)。面向 DSH，不提供原生 OpenCode 调度。接入步骤见[快速开始](<QUICKSTART.zh-CN.md>)。
+> **当前范围**：v0.1.0 开发候选，尚未公开发布，见当前验证状态。面向 DSH，不提供原生 OpenCode 调度。接入步骤见[快速开始](<QUICKSTART.zh-CN.md>)。
 
 SwarmOps 把“执行任务”“观察状态”“核验交付”分开，避免把一次消息被受理、一个轮次结束或一个文件存在直接当成任务成功。它适合需要多批次成果对齐与交接的工作；简单易验任务不必增加角色和上下文。
 
