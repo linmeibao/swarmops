@@ -1,39 +1,41 @@
-# sessionPrompt 投递事实合同
+English | [中文](<SESSION-PROMPT-DELIVERY.zh-CN.md>)
 
-## 确认门（仅本工具）
+# sessionPrompt Delivery-Facts Contract
 
-- 默认不执行；`confirm: true` 且没有显式 `dry_run: true` 才投递。
-- 显式 `dry_run: true` 优先于 `confirm: true`；两字段只接受 boolean。参数非法、未确认或预演均不产生真实投递事实。
-- 这是 sessionPrompt 的安全优先规则；不据此推定其他写工具已经修改冲突参数优先级。调用其他工具仍遵循其各自合同，勿同时传相互冲突的标志。
+## Confirmation Gate (This Tool Only)
 
-## 本地关联与状态
+- Execution is off by default. Delivery occurs only with `confirm: true` and no explicit `dry_run: true`.
+- Explicit `dry_run: true` takes precedence over `confirm: true`; both fields accept booleans only. Invalid arguments, missing confirmation, and preview produce no real delivery facts.
+- This is the safety-priority rule for `sessionPrompt`. Do not infer that other write tools use the same precedence when flags conflict. Follow each tool's own contract and do not pass conflicting flags together.
 
-实际进入投递尝试时，工具生成本地 UUID `requestId`，贯穿上游请求、工具结果与审计顶层；调用方不能指定或伪造该键。
+## Local Correlation and State
 
-| deliveryState | 含义 | 不代表什么 |
+When an actual delivery attempt begins, the tool generates a local UUID `requestId` used across the upstream request, tool result, and top-level audit record. Callers cannot specify or forge this key.
+
+| `deliveryState` | Meaning | What it does not mean |
 |---|---|---|
-| accepted | 上游返回明确成功信封 | 不代表 worker 已开始或业务完成 |
-| unknown | 本地尝试未得到可确认的受理结果 | 不证明 HTTP 已发出，也不证明请求未到达或没有副作用 |
+| `accepted` | The upstream returned an explicit success envelope | It does not mean the worker has started or the business task is complete |
+| `unknown` | The local attempt did not obtain a confirmable acceptance result | It proves neither that an HTTP request was sent nor that it did not arrive or cause side effects |
 
-首版不产出 `rejected`：上游开放错误码缺少可信副作用合同，即使 `ok=false` 或名字像 `SESSION_NOT_FOUND`，仍保守标记 unknown。不从网络错误、HTTP状态或错误码名称推断“确定未投递”。认证准备失败也可能已有尝试ID，该ID不是发送证明。
+The initial implementation does not produce `rejected`: upstream open error codes lack a trustworthy side-effect contract. Even `ok=false` or a name such as `SESSION_NOT_FOUND` is conservatively marked `unknown`. Do not infer “definitely not delivered” from a network error, HTTP status, or error-code name. Authentication preparation may also fail after an attempt ID is created; that ID is not proof of sending.
 
-成功保留 `executed / mode / value / sessionDir` 旧字段。日志目录尚未生成时 `sessionDir` 为 null，不能拼造路径。`executed` 不等于任务执行完成。
+On success, retain the legacy fields `executed / mode / value / sessionDir`. If the log directory has not been created, `sessionDir` is null; do not fabricate a path. `executed` does not mean the task completed.
 
-## 重试
+## Retries
 
-unknown 后先核对目标会话状态、原冻结游标、日志及产物，禁止盲目重发原开工令。requestId 是关联证据，不是允许自动重放的凭证。
+After `unknown`, inspect the target session state, original frozen cursor, logs, and artifacts. Do not blindly resend the original kickoff instruction. `requestId` is correlation evidence, not authorization for automatic replay.
 
-保留原 RPC 401 自愈：刷新认证并原样重发一次，同一业务 requestId，外层 rpcId 可以变化。连续401有界失败；其他网络/超时/坏响应不新增自动重发。
+Retain the original RPC 401 recovery: refresh authentication and resend once unchanged under the same business `requestId`; the outer `rpcId` may change. Repeated 401s fail within a bound. Do not add automatic resend for other network errors, timeouts, or malformed responses.
 
-## 安全与审计
+## Security and Audit
 
-- 审计 schema=2；有实际尝试时顶层 requestId/deliveryState 来自本地执行事实，而非 args 或上游自由字段。
-- 预演、未确认、参数非法没有真实尝试字段；额外用户字段不能伪造证据。已知参数按预期类型投影，非法对象只记录固定 `[INVALID]`，不序列化其嵌套载荷。
-- 正常正文预览维持既有审计合同，并非允许把凭据写入正文；错误说明保持固定脱敏文案，不输出原异常、URL、cookie、token 或本地异常路径。
-- 已确认 accepted 后审计落盘失败，不推翻受理事实。`content[0].text` 保持完整业务 JSON；另加独立的 `content[1].text`，内容为固定脱敏 JSON 警告：`{"code":"AUDIT_WRITE_FAILED","message":"审计写入失败；异常详情已脱敏。"}`。消费者应逐块解析，不拼接两个 text 后再 JSON.parse。
-- 返回的 `isError` 保持业务结果，不被审计失败替换；业务失败也不会被警告洗成成功。审计失败不得默认为任务未投递，也不得据此重发已 accepted 的请求。
-- `confirm: true` 是调用参数，不证明人类已授权；调用者必须先取得对应动作的真实授权。正文、审计预览与日志仍可能含敏感信息，详见 [安全说明](../SECURITY.md)。
+- Audit schema is 2. When an actual attempt occurs, top-level `requestId` and `deliveryState` come from local execution facts, not arguments or arbitrary upstream fields.
+- Preview, missing confirmation, and invalid arguments have no real-attempt fields; additional user fields cannot forge evidence. Project known arguments to expected types; record an invalid object only as the fixed string `[INVALID]`, without serializing nested payloads.
+- Normal body previews retain the existing audit contract; this does not authorize writing credentials into the body. Error descriptions use fixed redacted text and do not expose the original exception, URL, cookie, token, or local exception path.
+- If audit persistence fails after confirmed acceptance, do not undo the acceptance fact. Keep the complete business JSON in `content[0].text` and add a separate `content[1].text` containing the fixed redacted JSON warning: `{"code":"AUDIT_WRITE_FAILED","message":"\u5ba1\u8ba1\u5199\u5165\u5931\u8d25\uff1b\u5f02\u5e38\u8be6\u60c5\u5df2\u8131\u654f\u3002"}` (the fixed Chinese warning text). Consumers must parse each block separately; do not concatenate the two text values before `JSON.parse`.
+- The returned `isError` continues to represent the business result and is not replaced by audit failure. A business failure must not be turned into success by the warning. Audit failure does not imply that a task was not delivered and must not trigger a resend of an accepted request.
+- `confirm: true` is a call argument, not proof of human authorization. The caller must obtain authorization for the action first. The body, audit preview, and logs may still contain sensitive information; see the [Security Policy](<../SECURITY.md>).
 
-## 证据边界
+## Evidence Boundary
 
-合成 HTTP/RPC、人工日志目录、替身 fetch 能验证状态与幂等键传播，不能冒充真实 DSH 业务端到端验证。部署后需另行核查工具可用与构建指纹；不得仅因测试绿就宣称真实任务已执行。
+Synthetic HTTP/RPC, manually created log directories, and a stub `fetch` can verify state handling and idempotency-key propagation; they cannot stand in for end-to-end verification against real DSH business endpoints. After deployment, separately verify tool availability and the build fingerprint. Do not claim that a real task executed solely because tests passed.
