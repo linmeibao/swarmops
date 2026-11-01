@@ -1,6 +1,6 @@
 {
   "name": "swarmops",
-  "version": "0.2.0",
+  "version": "0.1.0",
   "description": "Batch-dispatch DSH agent sessions: open a worker window, watch its execution log with an independent read-only watcher, and verify the result from the main window.",
   "license": "MIT",
   "author": "Alfred <getanny@163.com>",
@@ -14,7 +14,6 @@
   },
   "files": [
     "dist/",
-    "docs/",
     "lib/",
     "skills/",
     "templates/",
@@ -23,6 +22,7 @@
     "README.zh-CN.md",
     "LICENSE",
     "SECURITY.md",
+    "SECURITY-V2-实施版.zh-CN.md",
     "CONTRIBUTING.md",
     "CODE_OF_CONDUCT.md",
     "SUPPORT.md",
@@ -71,6 +71,12 @@
     "@mongodb-js/zstd": "^7.0.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-skill": "^0.2.0-rc.2"
+    "@deepseek-ai/dsh-skill": "^0.2.0-rc.2",
+    "@deepseek-ai/dsh-llm": "^0.2.0-rc.2"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-llm": {
+      "optional": true
+    }
   }
 }

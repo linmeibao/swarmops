@@ -45,8 +45,8 @@ function listFiles(relDir) {
 // OB5.1 版本与 lock 根元数据
 // ─────────────────────────────────────────────────────────────
 
-test('OB5.1 版本为 0.2.0 候选，且 package.json 与 lock 两处根版本一致', () => {
-  assert.equal(pkg.version, '0.2.0', 'OB5.1 的候选版本是 0.2.0');
+test('OB5.1 版本为 0.1.0 候选，且 package.json 与 lock 两处根版本一致', () => {
+  assert.equal(pkg.version, '0.1.0', 'OB5.1 的候选版本是 0.1.0');
   assert.equal(lock.version, pkg.version, 'package-lock.json 顶层 version 必须同步');
   assert.equal(lockRoot.version, pkg.version, 'package-lock.json packages[""].version 必须同步');
   assert.equal(lockRoot.name, pkg.name, 'lock 根 name 必须与 package.json 一致');
@@ -64,6 +64,9 @@ test('OB5.1 lock 只同步根元数据：依赖树、integrity 与 lockfileVersi
   );
   assert.deepEqual(normalizeBin(lockRoot.bin), normalizeBin(pkg.bin), 'lock 根 bin 指向同一产物');
   assert.deepEqual(lockRoot.engines, pkg.engines, 'lock 根 engines 一致');
+  assert.deepEqual(lockRoot.peerDependencies, pkg.peerDependencies, 'lock 根 peerDependencies 与 package.json 一致');
+  assert.deepEqual(lockRoot.peerDependenciesMeta, pkg.peerDependenciesMeta,
+    'lock 根 peerDependenciesMeta 与 package.json 一致');
 
   const resolved = Object.entries(lock.packages).filter(([key]) => key !== '');
   assert.ok(resolved.length > 50, `依赖条目应完整保留（实得 ${resolved.length}）`);
@@ -76,22 +79,36 @@ test('OB5.1 lock 只同步根元数据：依赖树、integrity 与 lockfileVersi
   }
 });
 
-test('OB5.1 peer 只声明**真实用到**的那一个，不抄他包的长列表', () => {
+test('OB5.1 peer 只声明**真实用到**的那些，不抄他包的长列表', () => {
   const peers = pkg.peerDependencies ?? {};
   const names = Object.keys(peers);
 
-  // SwarmOps 的宿主侧只 inject ['skills']，对应 @deepseek-ai/dsh-skill（实测 dsh-skill
-  // 的 Service 名就是 "skills"，见 tmp 提取的 dsh-skill/lib/index.js:132）。
-  assert.deepEqual(names, ['@deepseek-ai/dsh-skill'],
-    '唯一真实 peer 是 @deepseek-ai/dsh-skill；其余 dsh-* 包本包既不 import 也不 inject');
+  // 两个 peer，各自都有代码依据（2026-10-31 交接入口改造后新增第二个）：
+  //   ① @deepseek-ai/dsh-skill —— 宿主侧 `inject ['skills']`（该 Service 名就是 "skills"，
+  //      实测见 tmp 提取的 dsh-skill/lib/index.js:132）。
+  //   ② @deepseek-ai/dsh-llm   —— `/swarmops <要做的活>` 交接时**动态导入** createUserMessage，
+  //      用它把这一批交给当前会话。标为 optional：缺它只让交接降级报错，
+  //      check / guide / 三份 skill / MCP 工具都不受影响。
+  assert.deepEqual(names, ['@deepseek-ai/dsh-skill', '@deepseek-ai/dsh-llm'],
+    '只允许这两个真实用到的 peer；其余 dsh-* 包本包既不 import 也不 inject');
 
   // 反证：这条 peer 有代码依据，不是凑数。
   const hostEntry = readText('lib/index.js');
   assert.match(hostEntry, /export const inject = \['skills'\]/,
     'lib/index.js 必须 inject skills 服务，否则这条 peer 是虚假依赖');
 
+  // 反证：dsh-llm 这条 peer 同样有代码依据，且必须是**可选**的——
+  // 缺它时只影响交接，不能让插件整体加载失败。
+  const commandSource = readText('src/host/commands.ts');
+  assert.match(commandSource, /'@deepseek-ai\/dsh-llm'/u,
+    'commands.ts 必须真的引用 @deepseek-ai/dsh-llm，否则这条 peer 是虚假依赖');
+  const meta = pkg.peerDependenciesMeta ?? {};
+  assert.equal(meta['@deepseek-ai/dsh-llm']?.optional, true,
+    'dsh-llm 必须是 optional peer：缺它时应降级交接，而不是让插件加载失败');
+
   // 反证：本包源码里没有 import 任何 @deepseek-ai/* 运行时包（只有一处字符串常量，
   // 那是 register 生成的 mcp-client 条目里的 name 字段，不是 import）。
+  // 注意：交接那条用的是 `await import(变量说明符)`，不是静态 import，因此不在此列。
   const offenders = [];
   for (const rel of [...listFiles('src'), ...listFiles('lib')]) {
     if (!rel.endsWith('.ts') && !rel.endsWith('.js')) continue;
@@ -166,8 +183,14 @@ test('OB5.7 scripts 无生命周期安装钩子（安装时不执行任意脚本
 // OB5.5 发布文件集合
 // ─────────────────────────────────────────────────────────────
 
-test('OB5.5 files 白名单每一条都真实存在，且不含否定/通配写法', () => {
-  assert.ok(Array.isArray(pkg.files) && pkg.files.length > 0, 'files 必须显式列出');
+test('OB5.5 files 白名单精确覆盖运行入口与完整根规范', () => {
+  const expected = [
+    'dist/', 'lib/', 'skills/', 'templates/', 'cordis.patch.yml',
+    'README.md', 'README.zh-CN.md', 'LICENSE', 'SECURITY.md', 'SECURITY-V2-实施版.zh-CN.md',
+    'CONTRIBUTING.md', 'CODE_OF_CONDUCT.md', 'SUPPORT.md', 'CHANGELOG.md',
+  ];
+  assert.deepEqual(pkg.files, expected, 'files 必须是精确文件集合；禁止 docs/ 或 docs/assets/ 目录兜底');
+  assert.ok(pkg.files.includes('SECURITY-V2-实施版.zh-CN.md'), '完整根安全规范必须纳入');
   for (const entry of pkg.files) {
     assert.equal(typeof entry, 'string');
     assert.ok(!entry.startsWith('!'), `files 不支持否定项：${entry}`);
@@ -177,17 +200,18 @@ test('OB5.5 files 白名单每一条都真实存在，且不含否定/通配写�
   }
 });
 
-test('OB5.5 files 白名单不含本地材料、测试与临时物', () => {
+test('OB5.5 files 排除说明文档、展示图片与截图索引', () => {
   const banned = ['test/', 'tmp/', '.agents/', 'node_modules/', '.git', 'profiles/', 'screenshots.json'];
   for (const entry of pkg.files) {
-    for (const bad of banned) {
-      assert.ok(!entry.startsWith(bad),
-        `files 不得包含 ${bad}（实得 ${entry}）：本地计划/测试/临时物不能进包`);
+    for (const bad of banned) assert.notEqual(entry, bad, `files 不得纳入明确排除项：${bad}`);
+    assert.ok(!entry.startsWith('docs/'), `普通说明文档不进运行包：${entry}`);
+    assert.ok(!/\.(?:png|jpe?g|gif|webp|svg)$/i.test(entry), `展示图片不进运行包：${entry}`);
+    for (const bad of banned.filter((item) => item.endsWith('/'))) {
+      assert.ok(!entry.startsWith(bad), `files 不得包含排除目录 ${bad}`);
     }
   }
-  // screenshots.json 是市场投稿材料，不属于 npm 包内容；显式确认它没被顺手加进 files。
-  assert.ok(!pkg.files.some((entry) => entry.includes('screenshots')),
-    'screenshots.json 属仓库级市场材料，不进 npm 包');
+  assert.equal(existsSync(join(PKG_ROOT, 'screenshots.json')), true,
+    '截图索引源文件保留在仓库，只是不进入运行包');
 });
 
 test('OB5.5 用 files 作为唯一打包口径：不存在竞争的 .npmignore', () => {

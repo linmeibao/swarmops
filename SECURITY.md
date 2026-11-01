@@ -2,9 +2,9 @@
 
 ## Development preview / 开发预览
 
-SwarmOps 0.2.0 (candidate) is prepared only as a GitHub source development preview, not an accepted stable or production release. The second authorized `npm test` (including tsc) recorded **313 pass / 0 fail / 2 symlink EPERM skips, exit 0**, independently checked from saved evidence by PUBZ. This is not all-branch or real-host acceptance. The Windows desktop DSH layout is the main evidence base; other OS/DSH versions, cold installation and the declared minimum Node.js version are not verified support promises. Publishing, deployment and host changes require separate authorization. See [Validation](<docs/VALIDATION.md>) for the original failed run and unknown timeout root cause.
+SwarmOps 0.1.0 (candidate) is prepared only as a GitHub source development preview, not an accepted stable or production release. The second authorized `npm test` (including tsc) recorded **313 pass / 0 fail / 2 symlink EPERM skips, exit 0**, independently checked from saved evidence by PUBZ. This is not all-branch or real-host acceptance. The Windows desktop DSH layout is the main evidence base; other OS/DSH versions, cold installation and the declared minimum Node.js version are not verified support promises. Publishing, deployment and host changes require separate authorization. See [Validation](<docs/VALIDATION.md>) for the original failed run and unknown timeout root cause.
 
-SwarmOps 0.2.0（候选）仅作 GitHub 源码开发预览准备，不是已验收的稳定版或生产版本。第二次获准 `npm test`（含 tsc）为 **313 pass / 0 fail / 2 symlink EPERM skip，exit 0**，PUBZ 已独立核对留存证据，不是全分支或真实宿主验收。当前主要依据 Windows 桌面 DSH 布局；其他 OS/DSH 版本、冷安装与包声明的最低 Node.js 版本均未验证，不构成支持承诺。公开、部署和宿主改动分别另取授权。原失败历史与超时根因未知见[公共验证摘要](<docs/VALIDATION.md>)。
+SwarmOps 0.1.0（候选）仅作 GitHub 源码开发预览准备，不是已验收的稳定版或生产版本。第二次获准 `npm test`（含 tsc）为 **313 pass / 0 fail / 2 symlink EPERM skip，exit 0**，PUBZ 已独立核对留存证据，不是全分支或真实宿主验收。当前主要依据 Windows 桌面 DSH 布局；其他 OS/DSH 版本、冷安装与包声明的最低 Node.js 版本均未验证，不构成支持承诺。公开、部署和宿主改动分别另取授权。原失败历史与超时根因未知见[公共验证摘要](<docs/VALIDATION.md>)。
 
 ## Three risk layers, kept separate / 三层风险，分开说
 
