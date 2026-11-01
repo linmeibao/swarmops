@@ -1,178 +1,230 @@
 English | [中文](<QUICKSTART.zh-CN.md>)
 
-# SwarmOps quick start
+<h1 align="center">SwarmOps · Quickstart</h1>
 
-Development candidate v0.1.0, not publicly released; see [current validation status](<VALIDATION.md>).
+<p align="center">Connect the tools, run a small batch, then adapt it to your own task.</p>
 
-## 0. Which path are you on?
-
-| Situation | Next step |
-| --- | --- |
-| DSH bundle or MCP + three skills already wired | Do not reinstall; start with §1 preflight |
-| Installing or contributing from source | Read prerequisites (§2), then build and wire (§3–6) |
-| Waiting for a published plugin | No npm, Release or market entry yet |
-
-MCP connection and DSH session control are separate: another client can connect to the stdio server, but the backend still requires DSH. This is not native OpenCode scheduling, nor proof of loading inside an OpenCode instance.
-
-## 1. First run (path A)
-
-**For an already wired installation only.** Start with a read-only preflight: “Check SwarmOps prerequisites in this workspace; open no window and write no file.” If ready, use the demo request below.
-
-```text
-Run a SwarmOps demo batch in this workspace: create a new demo directory,
-have one worker window write "Hello from SwarmOps", dispatch an independent
-watcher to follow it, then come back here, verify the file and give me a link
-to the result. Do not overwrite anything; state permissions and write targets first.
-```
-
-In DSH, `/swarmops check` inspects and `/swarmops guide` explains without writing or opening windows; these paths have real-host records, as does the empty-argument entry. The full GUI slash handoff→worker→watcher→readback chain remains unverified. The MCP alternative is `sessionFirstRunCheck`.
-
-What happens next:
-
-1. **Preflight, read-only** — session, workspace, model route, bundled skills, where the demo would land, and whether Git would see it. Missing prerequisite or unverifiable fact ⇒ **no window is opened**; you get the specific gap.
-2. **One briefing** — 1 worker window, 1 independent watcher, the exact files written, the model route and its cost, and that the worker runs with full control. After that, it does not ask at every step.
-3. **Execute + independent watch**, then the main window reads the artifact back from disk.
-4. **Four-level evidence ladder** — `accepted` → `completed` → candidate delivery → verified. Only level 4 may be called “this demo passed.”
-
-Where it lands:
-
-```text
-<cwd>\.agents\demo\<runId>\hello.txt          content is exactly "Hello from SwarmOps"
-<cwd>\.agents\session\handoff-<date>-SwarmOps-demo-<runId>.md
-```
-
-The preflight generates `runId` and exact paths. Reuse neither an existing directory nor an invented identifier. The demo does not overwrite, delete, initialize the project, edit root instructions, copy skills or change Git tracking.
-
-**Verification boundary:** this standard fixed-`runId` demo has not passed real four-level end-to-end verification. The current candidate contains independent correlation code, but code presence is not real-host verification. Each upgrade requires explicit `accepted` plus complete evidence for the same worker and frozen turn range. `unknown`/`null` stay pending; a `rejected`/terminal-state conflict requires investigation, never automatic resending.
-
-For another small task, print the built-in documentation tidy-up, read-only review or serial-task templates, including scope and acceptance rules:
-
-```bash
-node dist/cli.js firstrun templates
-node dist/cli.js firstrun plan --cwd .   # plan only; no writes
-```
-
-A later demo uses a new `runId` and directory. Parallel windows are not the default.
+<p align="center">
+  <a href="#setup">Setup</a> · <a href="#check">Prerequisite check</a> · <a href="#demo">Small task</a> · <a href="#results">Results</a> · <a href="#help">Troubleshooting</a>
+</p>
 
 ---
 
-## 2. Before you start
+## First, find your starting point
 
-- Windows DSH Desktop; other OS/DSH combinations are unverified.
-- Node.js declares `>=20.19.0`; that minimum is not verified.
-- A writable project recognized by DSH as a workspace.
-- A working model route and paying account in DSH.
-- Network access for downloads and model calls.
+| Your situation | Next step |
+|---|---|
+| SwarmOps tools and skills are already available in DSH | Do not reinstall; go straight to the [prerequisite check](<#check>). |
+| First-time integration | Follow the source-based installation and configuration steps below. |
+| Want to install directly from a plugin marketplace | There is currently no npm, Release, or plugin marketplace installation entry point. |
 
-## 3. Path C: build from source
+SwarmOps currently orchestrates **DSH sessions**. Existing verification is primarily from DSH Desktop on Windows; OpenCode compatibility is planned for later.
 
-**Source path**
+<a id="prepare"></a>
 
-```bash
+## 1. 🧰 Get these things ready first
+
+- **DSH Desktop**: Running, with the target project added as a workspace.
+- **Node.js and Git**: The source requires Node.js `>=20.19.0`, but this minimum version and a clean installation have not been verified yet.
+- **A usable model account**: Configure model routing and an account in DSH, and confirm network access. Both the executor and watcher make model calls using your account; SwarmOps does not provide models.
+- **A test project**: Do not start with a workspace containing production credentials or important data.
+
+**The executor currently runs with full-control permissions; it is not a sandbox.** Separate conversations do not isolate files, processes, or accounts. During a trial, pay attention to what it can access.
+
+<a id="setup"></a>
+
+## 2. 🔌 Connect SwarmOps
+
+This guide follows **build from source → manually integrate MCP → integrate the three skills**. If SwarmOps is already connected through a DSH bundle, skip this section and do not register it again. See the [plugin integration guide](<PLUGIN-PACKAGING.md>) for the difference between the two approaches.
+
+First, distinguish the two directories:
+
+- **Source directory**: The SwarmOps repository you cloned; run the commands below here.
+- **Target project**: The project you want AI to work on; it must be open in DSH.
+
+### ① Download and build the source
+
+Open a terminal in the parent directory where you plan to store the source:
+
+```powershell
 git clone https://github.com/linmeibao/swarmops.git
 cd swarmops
 npm install
-npm run build        # tsc → dist/
+npm run build
 ```
 
-Use `node dist/cli.js <args>` from this repository; no global install is needed. Do not assume the unpublished `npm install -g swarmops` or `npx swarmops` works.
+If installation or build fails, resolve the issue before continuing; do not accidentally use an old build. Dependency installation accesses the network, and native dependencies may download binaries or require build permissions.
 
-## 4. Registration preview (zero write)
+A global installation is not needed here. The unpublished npm package and `npx swarmops` are not installation entry points either.
 
-The commands below run from the source repository after building. Use the matching build, not an old installed artifact.
+### ② Preview the MCP configuration, then integrate it manually
 
-```bash
+Run this in the **SwarmOps source directory**:
+
+```powershell
 node dist/cli.js register
 ```
 
-Preview does not write host configuration. Check the absolute interpreter/server paths and target DSH profile, then apply the entry through the host's configuration workflow. Experimental `--write` is not a transaction, lock or reliable rollback; avoid concurrent config edits and inspect the file and backup on failure.
+This prints a preview only; it does not write configuration. Check the **host configuration location, interpreter path, and server entry point** to confirm they point to the DSH you use and the build you just made.
 
-### DSH bundle
+Back up the host configuration file identified in the output, then follow the preview instructions to add an MCP entry: place it in the top-level `- insert:` list, using the same indentation as existing entries.
 
-The existing bundle wires `swarmops/dsh` (host skill provider) and `@deepseek-ai/dsh-mcp-client` (stdio client) separately. Do not duplicate the manual MCP entry when using it; tools appearing does not prove skills loaded. See [packaging](<PLUGIN-PACKAGING.md>).
+If a SwarmOps entry already exists, inspect it first. Do not add a duplicate or overwrite your configuration with the repository’s entire configuration file.
 
-<a id="mcp-client"></a>
+Afterward, follow DSH’s configuration-loading process to activate it. For first-time integration, use the preview and check it manually; the experimental `register --write` does not provide transactional or reliable rollback guarantees.
 
-### Other MCP clients
+### ③ Integrate the three skills
 
-Use the client's existing **local stdio server** configuration, mapping these fields into its own schema; this is not a client-specific configuration file.
-
-| Field | Value |
-| --- | --- |
-| `command` | Absolute path to your Node.js executable |
-| `args` | One argument: the absolute path to `dist/mcp/server.js` under this source build |
-| `env.DSH_HOME` | The target DSH harness root |
-| `env.DSH_PROFILE_DIR` | The target DSH profile directory |
-| `env.DSH_PROFILE` | The matching profile name |
-
-Keep paths with spaces as single arguments. Use no credentials in these fields. Node needs no `ELECTRON_RUN_AS_NODE`; the Desktop-executable path needs `1`, as set by the bundle.
-
-After loading, locate `sessionList` and `sessionFirstRunCheck` in **that client's** tool list. Make a read-only `sessionList` call with your DSH workspace `cwd` and check the reply. A standalone handshake or tool list does not prove in-client integration.
-
-DSH must be running, recognize the workspace and supply the model route. The controlled sessions remain DSH sessions, not native OpenCode sessions.
-
-## 5. Verify the CLI against a recognized workspace
-
-```bash
-node dist/cli.js status --cwd <project-root>   # lists sessions filtered by that cwd
-```
-
-`status` is read-only; it does not register anything.
-
-## 6. Manual wiring of the three skills
-
-This step is for manual wiring only. The DSH bundle provider instead reads the three skills from its installed package, without copying into your user directory. Copy the three skill directories, keeping the same revision:
+Copy the following three complete directories from this source, including each skill description and accompanying files:
 
 ```text
-skills/batch-dispatch-dsh/      →  %USERPROFILE%\.agents\skills\batch-dispatch-dsh\
-skills/session-log-watch-dsh/   →  %USERPROFILE%\.agents\skills\session-log-watch-dsh\
-skills/session-handoff/         →  %USERPROFILE%\.agents\skills\session-handoff\
+skills/batch-dispatch-dsh/     → %USERPROFILE%\.agents\skills\batch-dispatch-dsh\
+skills/session-log-watch-dsh/ → %USERPROFILE%\.agents\skills\session-log-watch-dsh\
+skills/session-handoff/       → %USERPROFILE%\.agents\skills\session-handoff\
 ```
 
-Check each copied skill against the same repository revision, then confirm actual host loading. Matching `Get-FileHash <SKILL.md> -Algorithm SHA256` values prove equality, not loading. User copies override bundled copies; installing the bundle does not update your manual copies.
+They handle **orchestration, watching, and handoff**, respectively. If same-named copies already exist, back them up and compare versions first; do not overwrite them directly.
 
-![Decorative comic strip: several foreman robots along a path with a magnifying glass, a document, check-marked blocks and scaffolding, while the owl watcher stands at the right with binoculars](<assets/quickstart-step-strip.opt.jpg>)
+A same-named user-level copy takes precedence over the bundled skill. Also confirm which copy the host actually loaded; the skill name alone is not enough.
 
-*Manual-path illustration only, not an installation result or a numbered procedure.*
+### ④ Check whether integration is complete
 
-## 7. Scaffold a target project
+In the target project in DSH, look for `sessionList`, `sessionFirstRunCheck`, and the three skills. Ask the main conversation to call the read-only `sessionList` once with the target project’s absolute path, then check the returned workspace.
 
-```bash
-node dist/cli.js init <project-root> --guide-to-root
+Alternatively, run this read-only command in the **SwarmOps source directory**, replacing the path with the project you opened in DSH:
+
+```powershell
+node dist/cli.js status --cwd "E:\work\my-project"
 ```
 
-- `init` fills bundled templates, keeps unknown business placeholders for manual editing, and never overwrites existing files (re-entry fills gaps only).
-- It installs no skills and registers no MCP server; **it does not modify the project's `.gitignore`** — check tracking/ignore policy yourself. `.agents/` material stays local.
+`status` reads sessions only; it does not register tools. **Confirm separately that the CLI can read sessions, MCP is connected, and the skills loaded correctly.**
 
-## 8. First watch (optional diagnostic)
+<a id="check"></a>
 
-```bash
-node dist/cli.js watch --session-dir <session-dir> --session-id <session-id> --cwd <project-root> --after-seq -1 --once
+## 3. 🔎 Check first, then start
+
+In the **main conversation for the DSH target workspace**, send:
+
+```text
+Check the SwarmOps prerequisites for the current workspace. Do not open a window or write files.
+List anything missing or unverifiable; do not run the demo yet.
 ```
 
-`--once` is a single read-only diagnostic. Persistent pipeline watching belongs to an **independent watcher** running `--relay` (per the `session-log-watch-dsh` skill), not to your main conversation.
+The main conversation will use a read-only prerequisite check to verify the session, workspace, model routing, skill source, watcher startup conditions, and demo destination.
 
-For a continuous watcher, obtain an absolute-path launcher rather than relying on a globally installed command:
+- **All conditions are met**: Review the model, permissions, and write location, then decide whether to proceed.
+- **A condition is missing or unverifiable**: Resolve the listed items first; do not force a window to open. A connected tool or existing directory is not enough.
 
-```bash
-node dist/cli.js launcher --session-dir <session-dir> --session-id <session-id> --cwd <project-root> --after-seq <frozen-cursor>
+The prerequisite check generates this demo’s `runId` and exact paths. Do not invent an identifier or reuse a previous directory.
+
+<a id="demo"></a>
+
+## 4. 🚀 Run your first small task
+
+First, ask the executor to write a file so you can see how task dispatch, watching, and result retrieval work together. This checks integration and execution flow; do not use it to judge performance on complex development tasks.
+
+The demo opens **one full-control executor window and assigns one independent watcher**. Model calls are charged to your account. Ask the main conversation to explain the write location and scope first, then confirm:
+
+```text
+Run a SwarmOps demo batch: create a new demo directory in the current workspace,
+have one executor write Hello from SwarmOps, assign an independent watcher,
+and when it finishes, return here, verify the file, and give me a link to open the result.
+Do not overwrite existing files; explain the permissions and write location before starting.
+If prerequisites are missing or cannot be verified, do not open a window.
 ```
 
-This prints, but does not execute, the command for the independent watcher. Missing session identity or frozen boundary means stop, not guess. Read the returned status, not just the exit code; see [PLAYBOOK](<PLAYBOOK.md#3-state-model>).
+Watch for three things while it runs:
 
-## 9. Limits and troubleshooting
+1. The main conversation checks the new executor window’s details before assigning the task.
+2. The executor works, the watcher observes status, and the main conversation does not repeatedly poll.
+3. After the watcher reports back, the main conversation retrieves the corresponding records and opens the actual file for inspection.
 
-- **Not verified:** clean installation, minimum Node.js, other OS/DSH versions and cross-machine operation. Development candidate; see [current validation status](<VALIDATION.md>).
-- **Missing tools:** inspect start errors, interpreter and server paths. Protocol is on stdout, diagnostics on stderr. `node dist/cli.js doctor` reports path sources and native dependency availability; keep raw output private.
-- **Unknown state:** a watcher read failure does not prove worker failure; an unknown delivery must not be blindly resent.
-- **Update/remove:** change the connection you actually configured; no auto-update channel. Logs, local `.agents/` material and manual skill copies remain separate from the bundle.
+![Illustration of a task handoff in a bright setting: the user gives a task plan, the foreman assigns work, and the owl observes status](<assets/ChatGPT 图像 2026年10月30日 16_09_30-6.png>)
 
-### Permissions and cost
+*Role illustration, not an actual operating interface. This section’s task uses one executor window.*
 
-Workers currently run with DSH full control (`danger-full-access`), not a sandbox. Separate contexts do not isolate files, processes or accounts: use trusted tasks and non-overlapping write scopes. Worker and watcher model calls use your route and account; SwarmOps supplies no model. Downloads and model calls require network access.
+### What if I want to adjust or stop it?
 
-Stay within authorized scope; caller flags (`confirm`, `dry_run`, `--yes`) are not human authorization. See [SECURITY](<../SECURITY.md>) for registration and reporting boundaries, [FAQ](<FAQ.md>) for help, and [CONTRIBUTING](<../CONTRIBUTING.md>) for contribution steps.
+In the main conversation, be specific. For example: “Do not schedule the next batch yet. Tell me what has been done; if this batch is still running, how can I stop it?”
 
-![Decorative divider: three worker robots carrying panels toward a foreman robot holding a green panel, with the owl watcher on a stand holding up a status readout](<assets/divider-grid.opt.jpg>)
+To stop immediately, use the host’s executor-session stop operation, then ask the main conversation to confirm whether the executor stopped and whether it changed any files again.
 
-*Decorative only — it carries no step. The watcher's sign is a status readout, not an approval mark: the watcher reports state, it does not grade the work.*
+**Stopping the watcher does not stop execution, and sending a stop message does not mean execution has stopped.** Existing changes are not automatically rolled back, and a stop is not guaranteed to take effect immediately.
+
+<a id="results"></a>
+
+## 5. 📄 Where are the results, and what counts as done?
+
+The demo is expected to write two files; use the paths provided by this run’s prerequisite check:
+
+```text
+<target project>/.agents/demo/<runId>/hello.txt
+<target project>/.agents/session/handoff-<date>-SwarmOps-demo-<runId>.md
+```
+
+Open the file link returned by the main conversation. Check that `hello.txt` contains exactly `Hello from SwarmOps`, then review which checks it performed and what remains unconfirmed.
+
+| Status | How to interpret it |
+|---|---|
+| `accepted` | The prompt was accepted for delivery; this does not mean execution is complete. |
+| `completed` | This turn ended; it may have delivered a result, be waiting for instructions, or be waiting for your decision. |
+| Candidate delivery | There is a result to inspect; still check whether it came from this run and whether its content is correct. |
+| Verified | Checks for the same executor, corresponding turn, and actual artifact are complete; file existence alone is insufficient. |
+
+**The standard first-use experience has not yet passed four-level end-to-end verification.** The current candidate includes independent correlation-verification code, but the existence of code does not mean real-machine verification passed. Even if the file is correct, do not immediately claim “the demo passed.”
+
+The main conversation should explain what has been confirmed and what is still missing. See [verification status](<VALIDATION.md>).
+
+The demo and handoff materials remain on this machine. The project does not automatically set ignore rules; check them yourself before committing.
+
+<a id="your-task"></a>
+
+## 6. 🛠️ Adapt it to your own task
+
+Choose a **small batch with an easy-to-check result** from your plan, and fill in these details:
+
+```text
+Goal for this batch: …
+Allowed read and modification scope: …
+Things not to do: …
+Checks to perform when done: …
+Results to return to me: …
+
+Confirm the plan with me first, then work within the confirmed scope.
+If an out-of-scope operation, blocker, or decision for me comes up, ask me.
+After each batch, check the result before scheduling the next one; do not assume multiple windows should run in parallel.
+```
+
+It is easier to specify “what to do, where to change it, and how to check it” up front than to add requirements halfway through execution.
+
+<a id="help"></a>
+
+## 7. 🧯 Didn’t work? Start here
+
+| Symptom | Where to look first |
+|---|---|
+| No SwarmOps tools | Check the host’s MCP startup errors and verify the absolute interpreter and server paths; do not rush to reinstall. |
+| Tools are available, but the skills are wrong | Check user-level copies and bundled skills; confirm the actual loaded source. |
+| The prerequisite check will not open a window | Address the missing items; do not guess the identity, model route, or workspace. |
+| Delivery is `unknown`, or a rejection conflicts with later status | Check the session and existing artifacts first; do not resend the same batch. |
+| Watcher read failed or it did not report back | Verify the executor’s status; do not declare it failed or open another window to repeat the work. |
+| A file exists, but verification did not pass | See what evidence is missing; correct file contents do not mean the entire process has been confirmed. |
+
+To check paths or native dependencies, run this in the **SwarmOps source directory**:
+
+```powershell
+node dist/cli.js doctor
+```
+
+Diagnostic output may include local paths; redact them before sharing. For more troubleshooting and help, see the [FAQ](<FAQ.md>) and [support information](<../SUPPORT.md>).
+
+---
+
+## What else can you learn next?
+
+- [Architecture](<ARCHITECTURE.md>): How the main conversation, executor, and watcher work together.
+- [Operating principles](<PLAYBOOK.md>): Procedures for batch planning, observation, and result checking.
+- [Security](<../SECURITY.md>): Permission, data, and authorization requirements.
+- [Verification status](<VALIDATION.md>): What has been tested and what remains unverified.
+
+[Home](<../README.md>) · **Quickstart (this page)** · [Architecture](<ARCHITECTURE.md>) · [Security](<../SECURITY.md>)

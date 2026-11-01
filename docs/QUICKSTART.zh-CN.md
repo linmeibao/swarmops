@@ -1,178 +1,230 @@
 [English](<QUICKSTART.md>) | 中文
 
-# SwarmOps 快速开始
+<h1 align="center">SwarmOps · 快速开始</h1>
 
-v0.1.0 开发候选，尚未公开发布；见[当前验证状态](<VALIDATION.zh-CN.md>)。
+<p align="center">先接好工具，跑一个小批次，再换成自己的任务。</p>
 
-## 0. 你走哪条路
+<p align="center">
+  <a href="#setup">接入</a> · <a href="#check">前置检查</a> · <a href="#demo">小任务</a> · <a href="#results">结果</a> · <a href="#help">排错</a>
+</p>
 
-| 情况 | 下一步 |
-| --- | --- |
-| 已有 DSH bundle 或 MCP＋技能三件套 | 不重装，先做第 1 节检查 |
-| 从源码接入或贡献 | 先看前提，再构建接线（第 2–6 节） |
-| 只想安装已发布插件 | 目前没有 npm、Release 或市场入口 |
+---
 
-MCP 连接与 DSH 会话控制分开：其他客户端可以接 stdio server，但后端仍依赖 DSH；这不是原生 OpenCode 调度，也不证明已在 OpenCode 实例内加载。
+## 先看看，你从哪里开始
 
-## 1. 首次体验（路径 A）
+| 你的情况 | 下一步 |
+|---|---|
+| DSH 里已经有 SwarmOps 工具和技能 | 不用重装，直接到[前置检查](<#check>)。 |
+| 第一次接入 | 按下面的源码步骤安装和配置。 |
+| 想从插件市场直接安装 | 目前还没有 npm、Release 或插件市场安装入口。 |
 
-**仅限已经接好的安装。**先做只读前置检查：“检查当前工作区的 SwarmOps 前置条件，不开窗、不写文件。”前置齐全后再使用以下演示请求。
+当前调度的是 **DSH 会话**，已有验证主要来自 Windows 桌面 DSH；OpenCode 计划后续兼容。
+
+<a id="prepare"></a>
+
+## 1. 🧰 开始前，准备好这些
+
+- **DSH Desktop**：已经启动，目标项目已添加为工作区。
+- **Node.js 和 Git**：源码要求 Node.js `>=20.19.0`，但这个最低版本和干净安装还没验证过。
+- **可用的模型账户**：在 DSH 中配置好模型路由和账户，确认网络可用。执行窗和看守的模型调用都使用你的账户，SwarmOps 不提供模型。
+- **一个测试项目**：先别用带生产凭据或重要数据的工作区。
+
+**执行窗当前使用完全控制权限，不是沙箱。** 分开对话不会隔离文件、进程或账户，试用时也要留意它能访问哪些内容。
+
+<a id="setup"></a>
+
+## 2. 🔌 把 SwarmOps 接进来
+
+这里按**源码构建 → 手工接入 MCP → 接入三份技能**来做。已经通过 DSH bundle 接好的用户跳过本节，不要重复注册。两种接法的区别见[插件接入说明](<PLUGIN-PACKAGING.md>)。
+
+先分清两个目录：
+
+- **源码目录**：你克隆的 SwarmOps 仓库，下面的命令在这里运行。
+- **目标项目**：准备交给 AI 干活的项目，需要在 DSH 中打开。
+
+### ① 下载并构建源码
+
+在准备存放源码的父目录打开终端：
+
+```powershell
+git clone https://github.com/linmeibao/swarmops.git
+cd swarmops
+npm install
+npm run build
+```
+
+如果安装或构建报错，先解决，再往下做，别误用旧构建。安装依赖会联网，原生依赖可能下载二进制或要求构建许可。
+
+这里不需要全局安装；未发布的 npm 包和 `npx swarmops` 也不能作为安装入口。
+
+### ② 预览 MCP 配置，再手工接入
+
+在 **SwarmOps 源码目录**运行：
+
+```powershell
+node dist/cli.js register
+```
+
+它只输出预览，不会写入配置。先核对 **宿主配置位置、解释器路径、server 入口**，确认指向你正在用的 DSH 和这次构建。
+
+备份输出指向的宿主配置文件，再按预览指引添加 MCP 条目：放进顶部的 `- insert:` 列表，与已有条目保持相同缩进。
+
+已有 SwarmOps 条目就先检查，不要重复添加，也不要用整个仓库配置覆盖自己的配置。
+
+完成后，按 DSH 的配置加载流程使它生效。第一次接入先用预览和人工核对；实验性的 `register --write` 不提供事务或可靠回滚保证。
+
+### ③ 接入三份技能
+
+从这份源码复制下面三个完整目录，包括各自的技能说明和随附文件：
+
+```text
+skills/batch-dispatch-dsh/     → %USERPROFILE%\.agents\skills\batch-dispatch-dsh\
+skills/session-log-watch-dsh/ → %USERPROFILE%\.agents\skills\session-log-watch-dsh\
+skills/session-handoff/       → %USERPROFILE%\.agents\skills\session-handoff\
+```
+
+它们分别负责**总调度、看守和交接**。已有同名副本时，先备份、核对版本，别直接覆盖。
+
+用户级同名副本优先于随包技能。还要确认宿主实际加载了哪一份，不能只看技能名称。
+
+### ④ 检查是否接好了
+
+在 DSH 的目标项目中，找一下 `sessionList`、`sessionFirstRunCheck` 和三份技能。让主对话用目标项目的绝对路径调用一次只读 `sessionList`，核对返回的工作区。
+
+也可以在 **SwarmOps 源码目录**运行下面的只读命令，把路径换成自己在 DSH 中打开的项目：
+
+```powershell
+node dist/cli.js status --cwd "E:\work\my-project"
+```
+
+`status` 只读会话，不注册工具。**CLI 能读到会话、MCP 连上了、技能加载正确，要分别确认。**
+
+<a id="check"></a>
+
+## 3. 🔎 先检查，再开始
+
+在 **DSH 目标工作区的主对话**发送：
+
+```text
+检查当前工作区的 SwarmOps 前置条件，不开窗、不写文件。
+列出还缺什么或无法核实什么，先不要执行演示。
+```
+
+主对话会通过只读前置检查，核对会话、工作区、模型路由、技能来源、看守启动条件和演示落点。
+
+- **条件齐全**：看清模型、权限和写入路径，再决定是否开始。
+- **缺条件或无法核实**：先解决列出的缺项，不强行开窗。工具连上了或目录存在，还不够。
+
+本次演示的 `runId` 和具体路径由前置检查生成，不要自编标识或复用上次的目录。
+
+<a id="demo"></a>
+
+## 4. 🚀 跑你的第一个小任务
+
+先让执行窗写一份文件，看看派活、看守和结果回读怎么配合。这一步检查接入和执行过程，不用它判断复杂开发任务的效果。
+
+演示会新开 **1 个完全控制权限的执行窗、安排 1 个独立看守**，模型调用记在你的账户上。请主对话先说明写入位置和操作范围，再由你确认：
 
 ```text
 用 SwarmOps 跑一个演示批次：在当前工作区创建一个新的演示目录，
 让一个执行窗写入 Hello from SwarmOps，派独立看守跟踪，
 结束后回到这里核验文件并给我打开结果的链接。
 不要覆盖已有文件；开始前说明权限和会写入的位置。
+前置条件缺失或无法核实时，不开窗。
 ```
 
-DSH 的 `/swarmops check` 只检查、`/swarmops guide` 只解释，不写入、不开窗；这几条及空参数入口有真机记录，但 GUI slash 完整 handoff→执行窗→看守→回读链仍未验证。也可调用 MCP 前置检查工具 `sessionFirstRunCheck`。
+运行时看三件事：
 
-接下来会发生什么：
+1. 主对话核对新执行窗的信息，再交代任务。
+2. 执行窗干活，看守观察状态，主对话不反复查询。
+3. 看守回报后，主对话取回对应记录，打开实际文件检查。
 
-1. **只读前置检查**——核对会话、工作区、模型路由、随包技能、产物落点及 Git 暴露面。缺前置或无法核实 ⇒ **不开窗**，只点名缺口。
-2. **一次说明**——说明 1 个执行窗、1 个独立看守、确切写入文件、模型路由与费用，以及执行窗完全控制。之后不再每步一问。
-3. **执行并独立看守**，然后主窗从磁盘回读产物。
-4. **四级证据阶梯**——`accepted` → `completed` → 候选交付 → verified。只有第 4 级可以称“本次演示通过”。
+![明亮场景中的任务交接示意：用户交出任务计划，工头安排执行，猫头鹰观察状态](<assets/ChatGPT 图像 2026年10月30日 16_09_30-6.png>)
 
-产物落点：
+*角色分工示意，非实际操作界面。本节任务使用一个执行窗。*
+
+### 想调整或中止怎么办？
+
+在主对话里说清楚，例如：“先别安排下一批，告诉我当前做到哪了；如果这批还在跑，怎样停止？”
+
+要立即中止，使用宿主提供的执行会话停止操作，再请主对话确认执行者是否停下、是否又改了文件。
+
+**停看守不等于停执行，发了停止消息也不等于已经停止。** 已有改动不会自动撤销，停止也不保证即时生效。
+
+<a id="results"></a>
+
+## 5. 📄 结果在哪里，怎样算完成
+
+演示预期写入两份文件，以本次前置检查给出的路径为准：
 
 ```text
-<cwd>\.agents\demo\<runId>\hello.txt          内容严格为 "Hello from SwarmOps"
-<cwd>\.agents\session\handoff-<date>-SwarmOps-demo-<runId>.md
+<目标项目>/.agents/demo/<runId>/hello.txt
+<目标项目>/.agents/session/handoff-<date>-SwarmOps-demo-<runId>.md
 ```
 
-前置检查生成 `runId` 与精确落点；不用旧目录或自造标识。演示不覆盖、删除、初始化项目、改根指引、复制技能或改 Git 跟踪。
+打开主对话返回的文件链接，看看 `hello.txt` 是否正好写着 `Hello from SwarmOps`，再看它做过哪些检查、还有什么没确认。
 
-**核验边界：**标准固定 `runId` 演示尚未通过四级端到端真机核验。当前候选已写入独立关联核验代码，但代码存在不等于真机核验通过。明确受理后，同一执行窗与冻结轮次区间的证据齐全才逐级升级；`unknown`/`null` 待核，`rejected` 与终态冲突须调查，禁止自动重投。
+| 状态 | 怎么理解 |
+|---|---|
+| `accepted` | 投递已受理，还不等于执行完成。 |
+| `completed` | 这一轮结束了，可能是交结果，也可能是等指令或等你决定。 |
+| 候选交付 | 有结果可检查，还要核对是不是本次执行的产物、内容是否正确。 |
+| 核验通过 | 同一执行窗、对应轮次和实际产物的检查齐全，不能只凭文件存在。 |
 
-换成小任务时，可打印内置的文档整理、只读审查或串行任务模板，包含写面与验收规则：
+**标准首次体验尚未通过四级端到端核验。** 当前候选已写入独立关联核验代码，但代码存在不等于真机核验通过；文件写对了仍不能直接说“本次演示通过”。
 
-```bash
-node dist/cli.js firstrun templates
-node dist/cli.js firstrun plan --cwd .   # 仅规划，不写入
+主对话应说明已经确认了什么、还缺什么，具体见[验证状态](<VALIDATION.md>)。
+
+演示和交接材料留在本机。项目不会自动设置忽略规则，提交前自己检查。
+
+<a id="your-task"></a>
+
+## 6. 🛠️ 换成你自己的任务
+
+从计划里挑出**范围小、结果容易检查的一批**，把下面几项填清楚：
+
+```text
+这一批的目标：……
+允许读取和修改的范围：……
+不能做的事：……
+做完后要检查：……
+需要交回给我的结果：……
+
+先和我确认安排，再在确认范围内执行。
+遇到范围外操作、阻塞或需要我取舍的事，回来问我。
+每批结束后先核对结果，再安排后面的批次；不要默认多窗并行。
 ```
 
-再次演示使用新 `runId` 和新目录。默认不并行开窗。
+把“做什么、改哪里、怎么检查”说清楚，比执行到一半再补要求省事。
+
+<a id="help"></a>
+
+## 7. 🧯 没跑通？先看这里
+
+| 现象 | 先查哪里 |
+|---|---|
+| 没有 SwarmOps 工具 | 看宿主 MCP 启动错误，核对解释器和 server 的绝对路径，不急着重装。 |
+| 工具在，技能却不对 | 查用户级副本和随包技能，确认实际加载来源。 |
+| 前置检查不让开窗 | 按缺项处理，不能猜身份、模型路由或工作区。 |
+| 投递是 `unknown`，或拒绝与后续状态冲突 | 先查会话和已有产物，别重发同一批。 |
+| 看守读取失败或没有回报 | 核实执行者状态，不直接判它失败，也不另开窗口重复执行。 |
+| 文件有了，却没核验通过 | 看还缺哪些证据，文件内容正确不等于整条过程已确认。 |
+
+检查路径或原生依赖时，在 **SwarmOps 源码目录**运行：
+
+```powershell
+node dist/cli.js doctor
+```
+
+诊断输出可能带本机路径，脱敏后再反馈。更多排查和求助方式见[常见问题](<FAQ.md>)与[支持说明](<../SUPPORT.md>)。
 
 ---
 
-## 2. 开始之前
+## 接下来，还可以了解什么
 
-- Windows DSH 桌面宿主；其他系统组合尚未验证。
-- Node.js 声明最低版本为 `>=20.19.0`；该下限尚未验证。
-- DSH 已识别且可写的项目工作区。
-- DSH 内可用的模型路由和付费账户。
-- 下载与模型调用所需网络。
+- [架构说明](<ARCHITECTURE.zh-CN.md>)：主对话、执行窗和看守怎样配合。
+- [工作原理](<PLAYBOOK.md>)：批次安排、观察与结果核对的规程。
+- [安全说明](<../SECURITY.zh-CN.md>)：权限、数据和授权要求。
+- [验证状态](<VALIDATION.md>)：测过什么，还有什么没验证。
 
-## 3. 路径 C：从源码构建
-
-**源码路径**
-
-```bash
-git clone https://github.com/linmeibao/swarmops.git
-cd swarmops
-npm install
-npm run build        # tsc → dist/
-```
-
-在本仓库直接运行 `node dist/cli.js <args>`，无需全局安装。不要假定未发布的 `npm install -g swarmops` 或 `npx swarmops` 可用。
-
-## 4. 注册预览（零写入）
-
-以下命令在源码仓库构建后执行。使用对应构建，不混用旧安装产物。
-
-```bash
-node dist/cli.js register
-```
-
-预览不写宿主配置。核对解释器、server 绝对路径与目标 DSH profile，再按宿主配置流程应用。实验性 `--write` 不是事务、锁或可靠回滚；避免并发改配置，失败先核对现场与备份。
-
-### DSH bundle
-
-现有 bundle 分别接入 `swarmops/dsh`（宿主技能 provider）与 `@deepseek-ai/dsh-mcp-client`（stdio client）。使用 bundle 时不要重复手工注册 MCP；工具出现不证明技能已加载。见[打包说明](<PLUGIN-PACKAGING.zh-CN.md>)。
-
-<a id="mcp-client"></a>
-
-### 其他 MCP 客户端
-
-使用客户端已有的**本地 stdio server**配置入口，按其 schema 填写下列字段；这不是某个客户端专用配置文件。
-
-| 字段 | 值 |
-| --- | --- |
-| `command` | 本机 Node.js 解释器绝对路径 |
-| `args` | 一个参数：本次源码构建中 `dist/mcp/server.js` 的绝对路径 |
-| `env.DSH_HOME` | 目标 DSH harness 根目录 |
-| `env.DSH_PROFILE_DIR` | 目标 DSH profile 目录 |
-| `env.DSH_PROFILE` | 对应 profile 名称 |
-
-空格路径保持单参数，不在这些字段填凭据。Node 无需 `ELECTRON_RUN_AS_NODE`；Desktop 可执行文件路径则需设为 `1`，bundle 已如此设置。
-
-加载后，在**该客户端实例内**找 `sessionList` 和 `sessionFirstRunCheck`。按 DSH 工作区 `cwd` 只读调用 `sessionList` 并核对回包。独立握手或工具清单不能证明客户端实例已接入。
-
-DSH 须运行、识别工作区并提供模型路由。受控会话仍是 DSH 会话，不是原生 OpenCode 会话。
-
-## 5. 用已识别工作区验证 CLI
-
-```bash
-node dist/cli.js status --cwd <project-root>   # 按 cwd 筛选会话
-```
-
-`status` 只读，不会注册任何东西。
-
-## 6. 手工接线技能三件套
-
-本步骤仅用于手工接线。DSH bundle provider 会直接读取已安装包内的三件套，不复制到用户目录。复制三个技能目录并保持同一修订：
-
-```text
-skills/batch-dispatch-dsh/      →  %USERPROFILE%\.agents\skills\batch-dispatch-dsh\
-skills/session-log-watch-dsh/   →  %USERPROFILE%\.agents\skills\session-log-watch-dsh\
-skills/session-handoff/         →  %USERPROFILE%\.agents\skills\session-handoff\
-```
-
-逐份核对副本与同一仓库修订，再确认宿主实际加载。`Get-FileHash <SKILL.md> -Algorithm SHA256` 哈希相同只证明文件一致，不证明已加载。用户同名副本优先；安装 bundle 不会更新手工副本。
-
-![装饰漫画：几名工头机器人沿路搬运放大镜、文档、勾选方块和脚手架，右侧猫头鹰看守拿着望远镜](<assets/quickstart-step-strip.opt.jpg>)
-
-*仅为手工路径配图，不是安装结果，也不承载步骤编号。*
-
-## 7. 生成目标项目骨架
-
-```bash
-node dist/cli.js init <project-root> --guide-to-root
-```
-
-- `init` 填充包内模板，未知业务占位保留待手工填写，绝不覆盖已有文件（重入只补缺）。
-- 它不安装技能、不注册 MCP；**也不修改项目的 `.gitignore`**——跟踪/忽略策略需自行核对。`.agents/` 材料只留本机。
-
-## 8. 首次看守（可选诊断）
-
-```bash
-node dist/cli.js watch --session-dir <session-dir> --session-id <session-id> --cwd <project-root> --after-seq -1 --once
-```
-
-`--once` 是单次只读诊断。流水线持续看守应由**独立看守**按 `session-log-watch-dsh` 技能运行 `--relay`，不放主对话轮询。
-
-持续看守应先获取绝对路径启动命令，不依赖全局安装命令：
-
-```bash
-node dist/cli.js launcher --session-dir <session-dir> --session-id <session-id> --cwd <project-root> --after-seq <frozen-cursor>
-```
-
-此命令只打印、不执行，输出交给独立看守。缺会话身份或冻结边界就停下，不猜。按状态回报判断，不只看退出码；见[工作手册](<PLAYBOOK.zh-CN.md#3-目标状态收敛与读取分层>)。
-
-## 9. 限制与排错
-
-- **未验证：**干净安装、Node.js 最低版本、其他 OS/DSH 版本及跨机操作。当前为开发候选，见[当前验证状态](<VALIDATION.zh-CN.md>)。
-- **工具缺失：**检查启动错误、解释器与 server 路径。协议走 stdout，诊断走 stderr。`node dist/cli.js doctor` 会报告路径来源与原生依赖可用性；原始输出应保密。
-- **状态未知：**看守读取失败不证明执行窗失败；投递未知时不得盲目重投。
-- **更新/解除：**按实际接线处理，目前没有自动更新通道。日志、本机 `.agents/` 材料及手工技能副本与 bundle 相互独立。
-
-### 权限与费用
-
-执行窗当前固定为 DSH 完全控制（`danger-full-access`），不是沙箱。上下文分开不隔离文件、进程或账户：只运行可信任务并避免写面重叠。执行窗和看守的模型调用使用你的路由与账户；SwarmOps 不提供模型。下载与模型调用需要网络。
-
-在授权范围内推进；调用参数（`confirm`、`dry_run`、`--yes`）不代替真实授权。注册和报告边界见[安全说明](<../SECURITY.md>)，使用帮助见[常见问题](<FAQ.zh-CN.md>)，贡献步骤见[贡献指南](<../CONTRIBUTING.md>)。
-
-![装饰分隔图：三名执行机器人把面板运向举着绿色面板的工头机器人，猫头鹰看守站在台上举起状态读数牌](<assets/divider-grid.opt.jpg>)
-
-*纯装饰，不承载任何步骤。看守举的是状态回读，不是验收符号——看守只报状态，不给产物打分。*
+[首页](<../README.md>) · **快速开始（本页）** · [架构说明](<ARCHITECTURE.zh-CN.md>) · [安全说明](<../SECURITY.zh-CN.md>)

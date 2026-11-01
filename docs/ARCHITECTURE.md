@@ -1,152 +1,138 @@
 English | [中文](<ARCHITECTURE.zh-CN.md>)
 
-# SwarmOps architecture
+<h1 align="center">SwarmOps · Architecture</h1>
 
-> These diagrams describe the documented execution contract; they add no new guarantees.
+<p align="center">You define the scope; the main conversation plans batches, the executor does the work, and the watcher reports status. Results return to the main conversation for review.</p>
 
-## 1. Components
+<p align="center"><a href="#overview">Overview</a> · <a href="#components">Components</a> · <a href="#roles">Roles</a> · <a href="#flow">Workflow</a> · <a href="#evidence">Checking results</a> · <a href="#limits">Capability boundaries</a></p>
 
-1. **Human layer:** the maintainer sets scope, makes business decisions, and gives final acceptance.
-2. **Control plane:** the main conversation acts as dispatcher (chief).
-3. The dispatcher opens windows, freezes cursors, delivers tasks, classifies results, and closes batches.
-4. **Execution plane:** DSH sessions host worker windows and watcher subagents.
-5. A worker performs only the work in its task order.
-6. A watcher runs `swarmops watch --relay` read-only.
-7. **Evidence plane:** session logs are held by the harness.
-8. Reports and handoffs in `.agents/` are local-only.
-9. Runtime artifacts belong at the task's explicit target paths; directories do not provide sandbox isolation.
-10. The maintainer authorizes scope and answers decision questions from the dispatcher.
+---
 
-<details><summary>Mermaid source</summary>
+<a id="overview"></a>
 
-```mermaid
-flowchart TB
-  subgraph HUMAN["Human layer"]
-    U["Maintainer<br>scope, business decisions, final acceptance"]
-  end
-  subgraph CTRL["Control plane (main conversation)"]
-    D["Dispatcher (chief)<br>open windows · freeze cursors · deliver · classify · close"]
-  end
-  subgraph EXEC["Execution plane (DSH sessions)"]
-    W["Worker session<br>task-order scope only"]
-    WV["Watcher subagent<br>read-only: swarmops watch --relay"]
-  end
-  subgraph EVID["Evidence plane"]
-    L["Session logs (harness)"]
-    F["Reports & handoffs (.agents/, local-only)"]
-    T["Runtime artifacts (task paths)"]
-  end
-  U -->|"scope + authorization"| D
-  D -->|"sessionOpen preview→confirm"| W
-  D -->|"one watcher per window"| WV
-  W --> L
-  WV -->|"RELAY_* state and boundary"| D
-  D -->|"sessionTurnRange [frozen+1, turn_end_seq]"| L
-  D --> F
-  D --> T
-  D -.->|"decision questions"| U
+## 1. 🧭 The big picture: where SwarmOps fits
+
+**SwarmOps organizes batches; it does not create a separate programming environment.** Sessions, tools, and model calls are still provided by the host. SwarmOps currently orchestrates DSH sessions; OpenCode compatibility is planned for later.
+
+```text
+You ↔ Main conversation: plan batches, check results, ask for decisions
+                         │ uses
+                      SwarmOps
+                         ├─ MCP tools → DSH session and workspace interfaces
+                         ├─ CLI       → read host logs and track execution status
+                         └─ Skill procedures → define orchestration, watching, and handoff practices
+
+DSH host → model services configured by you
+Executor → files and other artifacts under the paths specified for the task
 ```
 
-</details>
+The host runs the main conversation, executor, and watcher; model calls use your route and account. The separate boxes represent responsibilities, **not isolated machines or file systems**.
 
-Key separation: **the watcher reads, the chief verifies, the human authorizes.** A worker asking a question stops and surfaces it in its reply; it never pops a decision card in another window.
+<a id="components"></a>
 
-![SwarmOps roles lineup](<assets/roles-lineup.opt.jpg>)
+## 2. What’s inside
 
-*The cast: maintainer, dispatcher foreman (core), workers, and the owl watcher — wings never touch keyboards.*
+| Part | What it does |
+|---|---|
+| **MCP tools** | Open and configure windows, dispatch tasks, list sessions, retrieve the body of a specific turn, perform read-only prerequisite checks, and more. |
+| **CLI** | Provides integration, checking, project preparation, and log-watcher commands; continuous observation uses `watch --relay`. |
+| **Skill procedures** | The three-part set for orchestration, watching, and handoff defines how to assign tasks, report status, and check results. |
 
-![SwarmOps section divider](<assets/divider-grid.opt.jpg>)
+It also helps to distinguish where three kinds of things live:
 
-## 2. One batch round
+- **Configuration**: Points to the target host and workspace; model routing is configured in the host.
+- **Session logs**: Saved by the host for the watcher to read and the main conversation to look up.
+- **Task artifacts**: Written to the locations specified for the task. Handoff materials record progress and next steps; they are not automatically committed, published, or deployed.
 
-1. The maintainer gives the dispatcher scope and authorization.
-2. The dispatcher opens a window with `sessionOpen`, previews, confirms, and reads values back.
-3. Before delivery, freeze `afterSeq` (new window = -1; continuation = `lastSeq`).
-4. The dispatcher sends the task order to the worker with `sessionPrompt`.
-5. The dispatcher starts one independent read-only watcher using `watch --relay`.
-6. The dispatcher stands by without polling.
-7. The watcher reports the matching `RELAY_*` outcome: a terminal state, input/stall handover, read failure or time limit; only terminal reports supply `turn_end_seq`.
-8. The dispatcher retrieves the locked round with `sessionTurnRange [frozen+1, turn_end_seq]`.
-9. For completed candidate delivery, check round, terminal state, handoff, then independently verify files.
-10. Deliver candidates to the human for review; ask the human when a decision is needed.
-11. Report aborted, error, or nonterminal outcomes verbatim; do not auto-recover.
-12. Archive the handoff locally.
+<a id="roles"></a>
 
-<details><summary>Mermaid source</summary>
+## 3. 👥 Who does the work, and who makes the decisions?
 
-```mermaid
-sequenceDiagram
-  participant U as Maintainer
-  participant D as Dispatcher
-  participant W as Worker
-  participant WV as Watcher
-  participant L as Session logs
-  participant F as Local handoff
-  U->>D: scope & authorization
-  D->>D: sessionOpen preview → confirm → read back values
-  D->>D: freeze afterSeq BEFORE delivery (new=-1 / continue=lastSeq)
-  D->>W: sessionPrompt task order
-  D->>WV: one read-only watcher (watch --relay)
-  D->>D: stand by (no polling)
-  WV->>L: bounded read-only relay
-  WV-->>D: RELAY_* state; turn_end_seq when terminal
-  D->>L: sessionTurnRange [frozen+1, turn_end_seq]
-  alt completed candidate delivery
-    D->>D: check round, terminal state, handoff
-    D->>D: independently verify files (path, current-round evidence, content)
-    D->>U: deliver candidates for human review
-  else completed read-and-hold
-    D->>D: wait for next task; no handoff yet
-  else completed; decision needed
-    D->>U: question with options in main window
-    U-->>D: choice → relay back
-  else aborted / error / nonterminal
-    D->>U: report verbatim; no auto-recovery
-  end
-  D->>F: archive handoff (local only)
+![Bright role lineup: user, orchestrator, executor, and watcher, each labeled in Chinese and English](<assets/ChatGPT 图像 2026年10月30日 16_06_17-8.png>)
+
+*The foreman represents the main conversation, the small robot the executor, and the owl the read-only watcher.*
+
+| Role | Responsibility |
+|---|---|
+| **You** | Set goals and scope, authorize operations, make new trade-offs, and perform final acceptance. |
+| **Main conversation / orchestrator** | Plan batches, assign tasks, arrange the watcher, and look up records and results; ask you when a decision is needed. |
+| **Executor** | Perform this batch and report what changed, what was checked, and what remains unfinished. |
+| **Independent watcher** | Observe read-only and report completion, waiting for input, lack of progress, or read errors. It does not do the executor’s work or decide acceptance. |
+| **Independent reviewer** | Inspect files and evidence separately within the scope you agreed to, rather than relying only on the executor’s claim of completion. |
+
+Independent review is not the owl’s responsibility, nor is there necessarily a continuously running review service. Whether to arrange a separate reviewer and how deeply to inspect depend on the task.
+
+<a id="flow"></a>
+
+## 4. 🔄 How does a task travel through the full workflow?
+
+A plan may be long, but every batch sent to the executor must be specific: **what to do, where to change things, how to check them, and when to stop.**
+
+1. **Confirm the scope first.** The main conversation confirms batch order and check requirements with you, then checks whether work can begin. If prerequisites are missing or a key fact cannot be established, it reports that first.
+2. **Open a window and assign the task.** Verify the workspace, session, permissions, and model; record the log boundary before delivery; then send the task order.
+3. **Separate execution from observation.** The executor works while the watcher reads logs through the CLI. The main conversation need not hang or poll repeatedly, and you can still communicate here.
+4. **Retrieve this turn’s results.** After the watcher reports status, the main conversation retrieves the corresponding body using the terminal boundary and checks the actual files and verification records.
+5. **Only then plan what comes next.** Continue to later batches only if the results and existing authorization allow it. Ask you when a new decision is needed; report exceptions, stops, or unknown status truthfully without resuming or resending on your own.
+
+![Bright batch flow diagram: user authorization, foreman orchestration, executor work, watcher observation, and the main conversation retrieving results and handling different statuses](<assets/ChatGPT 图像 2026年10月30日 16_06_19-9.png>)
+
+*Standby, decision required, and candidate delivery are different situations, not sequential steps. On `aborted`, `error`, or an unknown terminal state, stop and report; do not enter candidate delivery. The watcher only observes and reports.*
+
+A normal end may still yield no result to deliver: the executor may have read the materials and be waiting for instructions, or may be waiting for you to decide an issue. A watcher read failure alone cannot be used to declare the executor failed.
+
+<a id="evidence"></a>
+
+## 5. How do tasks, statuses, and results line up?
+
+**Acceptance, the end of a turn, and the existence of a file are not the same thing.**
+
+| What you see | What it confirms | What still needs checking |
+|---|---|---|
+| `accepted` | The prompt was accepted for delivery. | Whether work started or finished. |
+| `completed` | The turn ended normally. | Whether it delivered a result, is waiting for instructions, or is waiting for a decision. |
+| Candidate artifact and handoff | There is something to inspect. | Whether it was written in this turn and whether its contents are correct. |
+| Verification result | The listed scope was checked. | Scenarios not covered and whether the user accepts it. |
+| User acceptance | The user accepts this delivery. | A tool cannot make this judgment on the user’s behalf. |
+
+### Retrieve this turn, not just the latest reply
+
+Before delivery, the main conversation must record **which executor, which workspace, and where in the log to start**. After the watcher reports a terminal state, retrieve the records up to the endpoint it provides:
+
+```text
+Same executor + workspace + start frozen before delivery + this turn’s terminal endpoint
+                                      ↓
+                     This turn’s body, artifacts, and check records
 ```
 
-</details>
+`sessionTurnRange` retrieves a specified range; `sessionLastReply` retrieves only the latest turn, which may already belong to a later task. Without a terminal endpoint, do not invent one.
 
-## 3. State model
+Check the files too: verify the paths, evidence that they were written during this run, and whether their contents match the report. **Old files, old handoffs, and test results from another turn do not count as this batch’s results.**
 
-1. **Target states:** `TURN_END` may be `completed`, `aborted`, or `error`.
-2. `RUNNING` is an active target state.
-3. `WAITING_START` means waiting to start.
-4. `WAITING_INPUT` means waiting for input.
-5. **Convergence and read layer:** `STALLED` and `IDLE_STALL` converge to the dispatcher.
-6. `READ_ERROR` reports that watching failed and terminal state is unknown.
-7. A watcher exit code of 0 for `WAITING_INPUT` means handover, not success; it returns to the dispatcher.
-8. Terminal-round verification requires the watcher-reported `turn_end_seq`; do not invent a terminal boundary for an intermediate state.
+### When status is unknown, investigate; do not resend
 
-<details><summary>Mermaid source</summary>
+`unknown` or `null` cannot be upgraded to `accepted` merely because a file or terminal state appears later. If `rejected` conflicts with a later terminal state, investigate the cause first; do not treat it as success or automatically resend.
 
-```mermaid
-flowchart LR
-  subgraph TARGET["Target states"]
-    TE["TURN_END completed | aborted | error"]
-    RN["RUNNING"]
-    WS["WAITING_START"]
-    WI["WAITING_INPUT"]
-  end
-  subgraph CONV["Convergence and read layer"]
-    ST["STALLED"]
-    IS["IDLE_STALL"]
-    RE["READ_ERROR"]
-  end
-  WI -->|"watcher exits 0 = handover, NOT success"| D2((Dispatcher))
-  ST --> D2
-  IS --> D2
-  RE -->|"report: watch failed, terminal state unknown"| D2
-  TE -->|"verify the locked terminal range"| D2
-```
+These are practices to follow when checking results, not guarantees that all of them are already enforced automatically by the tools. **The current candidate includes independent correlation-verification code, but that does not mean real-machine verification has passed. The standard demo has still not passed four-level end-to-end verification, and file existence alone is not a pass.** See [verification status](<VALIDATION.md>) for what has been verified so far.
 
-</details>
+<a id="limits"></a>
 
-Rules the diagrams encode:
+## 6. Capability boundaries: what it can do and what it cannot guarantee
 
-1. `completed` does not mean accepted.
-2. `sessionLastReply` returns the **latest** round; only `sessionTurnRange` verifies the relay-locked round.
-3. Guarded writes default to preview; remove `dry_run` before executing with `confirm: true`. Only `sessionPrompt` guarantees that explicit `dry_run: true` wins over confirm; `sessionAnswerQuestion` has its own answer contract. Caller flags are not human authorization.
-4. Same-turn card answers and relay hops keep the frozen cursor; a new text message starts a new round.
-5. Read failures must be reported as “watch failed, terminal state unknown”—never flattened into a worker verdict.
+- **Sessions are separate, but resources may be shared.** Files, processes, accounts, and permissions may still be shared. The executor currently has full-control permissions and is not a sandbox; clarify scope before multiple windows write.
+- **Procedures are not enforcement barriers.** A model may not follow instructions, and parameters such as `confirm` do not prove user consent.
+- **Stopping the watcher does not stop execution.** The executor may still be running after the watcher exits. Adjustments and stops take effect through host mechanisms; they are not guaranteed to be immediate and do not roll back existing changes.
+- **Batches have scope; they do not run indefinitely.** There is no promise of overnight hosting, automatic recovery, a fixed success rate, or token savings. Execution, watching, and review may all add model calls and coordination costs.
+- **Successful integration does not mean every environment is supported.** Existing verification is primarily from DSH Desktop on Windows. Other operating systems, minimum dependency versions, clean installations, and cross-machine setups still have unverified items. Native OpenCode orchestration remains planned.
+
+See [security](<../SECURITY.md>) for permissions and data protection, and [verification status](<VALIDATION.md>) for operational records and unverified items.
+
+## Where to go for more detail
+
+- [Quickstart](<QUICKSTART.md>): Run a small batch first.
+- [Operating principles](<PLAYBOOK.md>): Practices for orchestration, watching, and checking.
+- [Plugin integration guide](<PLUGIN-PACKAGING.md>): Integration details.
+- [Prompt delivery contract](<SESSION-PROMPT-DELIVERY.md>): Acceptance, unknown status, and retry requirements.
+
+---
+
+[Home](<../README.md>) · [Quickstart](<QUICKSTART.md>) · [Architecture](<ARCHITECTURE.md>) · [Security](<../SECURITY.md>)
