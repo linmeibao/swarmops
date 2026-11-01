@@ -25,11 +25,17 @@ description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次�
 
 ## 流程
 
+**支持边界**：worker 的完全控制不证明 watcher 的权限同样可用。遇 `grantWrite` / Win32 5 / sandbox 或管道拒绝，保留错误并停止，禁止自行提权、修 ACL、换通道绕过或静默免除看守；只读回取不是独立看守。当前尚未重新验证受限权限组合，不能称根因已修。
+
+`RELAY_BEGIN` 新增 `started_at_ms`（同机毫秒时间戳）是已定义字段：独立核验用它拒绝 worker 终态后的回放冒充事前看守。旧版本无此字段仍可观察状态，但不能据此通过新版完整演示核验。
+
+**完整命令**：优先使用 `sessionPrompt.watcherCommand`，否则使用同一安装的 `swarmops launcher --json` 返回的 `command`。这是**整条后台命令**，已经含 `watch`、全部参数和 PowerShell 等待/退出结尾；不得再追加 `watch`、参数或漏掉结尾。必须在总调度的子代理任务单中逐字给出，供独立关联核对。
+
 0. 若总调度没给 `sessionDir`：先调一次 `sessionLastReply({sessionId, cwd})`，取返回里的 `sessionDir`。
 1. **启动**：用 **pwsh** 工具跑这条命令，**必须带 `run_in_background: true`**（不带就是前台跑，会撞命令超时）。跑完记下返回的 **job id**。
 
    ```text
-   <launcher> watch --session-dir <sessionDir> --session-id <sessionId> --cwd <cwd> --after-seq <afterSeq> --relay
+   <watchCommand：插件输出的整条后台命令，原样执行>
    ```
 
    **`<launcher>` 由总调度在任务单里给出，不许自己拼**（OB2.3/OB2.4）。它形如
@@ -75,6 +81,8 @@ description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次�
 **停看守 ≠ 停业务**：本作业结束（墙钟到期/停滞/被叫停）只说明**看守**停了，
 目标会话可能仍在跑。回报里必须照实写"目标可能仍在跑"，不许写成"任务已停止/已完成"；
 主窗要用**同一冻结游标**补派新看守时，游标不前移、不重新冻结。
+
+**watcher 进程自身失联同样适用"看守失败 ≠ 会话终态"（2026-10-26 A02 实证）**：watcher 中途死掉、未留终报时，总调度应以 `sessionLastReply` / `sessionTurnRange` 直核目标窗终态并验收磁盘产物；轮已终态的**不为它重挂看守**，未终态的按未终态流程处理。实证：看守死后目标窗实际已 completed 且交付完好，主窗直核兜底未受影响。
 
 ## 输出分类（只认这几行）
 

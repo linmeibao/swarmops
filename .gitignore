@@ -2,6 +2,10 @@ node_modules/
 dist/
 *.log
 .env
+# 本地环境变体默认不入库；仅允许公开占位示例
+.env.*
+!.env.example
+!.env.sample
 .DS_Store
 # 打包产物（npm pack 生成，分发走 Release/npm，不入库）
 *.tgz

@@ -2,7 +2,7 @@
 /**
  * SwarmOps · CLI 入口（阶段 3 实现；3.5b 增补 register + init 模板接入 + watch 分级）
  *
- * 四命令（bin=swarmops；0.2.0 候选，仅 GitHub 源码开发预览，尚未发布 npm/npx 分发）：
+ * 四命令（bin=swarmops；0.1.0 候选，仅 GitHub 源码开发预览，尚未发布 npm/npx 分发）：
  * - swarmops init [目录]     项目内建 .agents/ 骨架 + 模板填充（3.5b：优先复制包内 templates/*.tmpl
  *                            并填充 {{PROJECT_NAME}} 等占位符；templates 缺失时退回内置模板。幂等：已存在不覆盖。
  *                            3.5c：--guide-to-root 把 AGENT_GUIDE 自动写入项目根 AGENTS.md——根无则创建、
@@ -57,14 +57,18 @@ import {
   SECOND_RUN_CONTRACT,
   TASK_TEMPLATES,
   buildAuthorizationBriefing,
+  buildWorkspacePreflightChecks,
   detectRepoExposure,
   judgePreflight,
   matchDemoIntent,
   planDemoRun,
   renderPreflightChecks,
   renderRecovery,
+  resolveTrustedSessionContext,
   sha256OfText,
 } from './core/firstrun.js';
+import { WorkspaceProbeRegistry } from './core/preflight-evidence.js';
+import { collectWorkspaceEvidence, mergeWorkspaceChecks } from './adapters/dsh/preflight.js';
 import type { FirstRunCheck, RecoveryScenario } from './core/firstrun.js';
 import type { SessionInfo } from './core/types.js';
 import type { WatchArgs } from './adapters/dsh/watch.js';
@@ -90,7 +94,7 @@ function sessionCwdOf(session: SessionInfo): string | null {
 
 function usage(): string {
   return [
-    'swarmops — 多会话 Agent 流水线的运维与治理层（0.2.0 候选，源码开发预览；证据主要为 Windows 桌面 DSH）',
+    'swarmops — 多会话 Agent 流水线的运维与治理层（0.1.0 候选，源码开发预览；证据主要为 Windows 桌面 DSH）',
     '执行合同：batch-dispatch-dsh / session-log-watch-dsh / session-handoff；PLAYBOOK 只作原理参考。',
     '接入须分别核对：源码构建、技能手工部署/加载、DSH 真实 cwd 工作区识别、注册预览与宿主加载。',
     '完全控制不是安全沙箱；上下文独立不等于文件/进程隔离；confirm/--yes 不证明人类授权。',
@@ -1033,7 +1037,7 @@ async function cmdRegister(args: string[]): Promise<number> {
     console.log('  [无] 未发现手写的 mcp-swarmops 条目。');
   }
   console.log('');
-  console.log('源码接入指引（0.2.0 候选，仅 GitHub 开发预览，无耗时保证）：');
+  console.log('源码接入指引（0.1.0 候选，仅 GitHub 开发预览，无耗时保证）：');
   console.log('  1. 源码安装：git clone https://github.com/linmeibao/swarmops.git → npm install → npm run build → npm link；');
   console.log('     尚未发布 npm/npx 分发；Node 声明 >=20.19，最低版本/冷安装/跨平台未验证，证据主要为 Windows 桌面 DSH；');
   console.log('  2. 手工部署并按角色加载 batch-dispatch-dsh / session-log-watch-dsh / session-handoff；PLAYBOOK 只作原理参考；');
@@ -1398,7 +1402,7 @@ async function cmdWatchRelay(args: WatchArgs): Promise<number> {
   const frozenAfterSeq = args.afterSeq;
   console.log(
     'RELAY_BEGIN ' +
-      JSON.stringify({ session_id: args.sessionId, after_seq: frozenAfterSeq, slice_seconds: args.relaySlice, total_seconds: args.relayTotal }),
+      JSON.stringify({ session_id: args.sessionId, after_seq: frozenAfterSeq, started_at_ms: Date.now(), slice_seconds: args.relaySlice, total_seconds: args.relayTotal }),
   );
 
   for (;;) {
@@ -1718,7 +1722,7 @@ async function cmdDoctor(args: string[]): Promise<number> {
  * 参数边界（缺一个即停，与看守规程一致）：`--session-dir` / `--session-id` / `--cwd` / `--after-seq`。
  *
  * 输出三种形态（都只打印，不执行）：
- *   - 默认：纯文本命令行（Windows cmd/PowerShell 均可直接粘贴）；
+ *   - 默认：纯文本命令行（仅适用于载荷指定的 shell，不可跨 shell 粘贴）；
  *   - `--json`：结构化的 launcher 载荷（供调度方程序化取用）；
  *   - `--pwsh-background`：带 `run_in_background` 语义的 pwsh 片段说明（作业由调度方起）。
  */
@@ -1764,23 +1768,26 @@ function cmdLauncher(args: string[]): number {
   const ctx = resolveRuntimeContext();
   const cliJs = join(dirname(fileURLToPath(import.meta.url)), 'cli.js');
   const launcher = buildLauncherPayload(ctx, cliJs, SWARMOPS_VERSION);
-  const command = [
-    launcher.watchPrefix,
-    '--session-dir', quoteArgForShell(values.get('--session-dir') as string),
-    '--session-id', quoteArgForShell(values.get('--session-id') as string),
-    '--cwd', quoteArgForShell(values.get('--cwd') as string),
+  const watchArgs = [
+    '--session-dir', values.get('--session-dir') as string,
+    '--session-id', values.get('--session-id') as string,
+    '--cwd', values.get('--cwd') as string,
     '--after-seq', afterSeqRaw,
     '--relay',
-  ].join(' ');
+  ];
+  const argv = [...launcher.argv, ...watchArgs];
+  const command = [launcher.watchPrefix, ...watchArgs.map((value) => quoteArgForShell(value, launcher.shell))].join(' ') + launcher.watchSuffix;
 
   if (json) {
-    console.log(JSON.stringify({ ...launcher, command }, null, 2));
+    console.log(JSON.stringify({ ...launcher, argv, command }, null, 2));
     return 0;
   }
 
   console.log('SwarmOps 看守启动器（launcher）— 只打印，不执行');
   console.log('');
-  console.log('可直接复制的命令（已按 shell 规则引用，空格/中文路径安全）：');
+  console.log(`目标 shell：${launcher.shellRequirement}；命令只打印，不执行。`);
+  if (launcher.shell === 'powershell') console.log('这是专用后台 pwsh 作业命令：等待完整输出后按 native 退出码结束该作业；不要在需要保留的交互式主终端直接粘贴完整命令。');
+  console.log('仅在上述 shell 复制执行（不要交给 cmd 或另一种 shell）：');
   console.log('');
   console.log(`  ${command}`);
   console.log('');
@@ -1792,15 +1799,17 @@ function cmdLauncher(args: string[]): number {
   for (const warning of launcher.warnings) console.log(`  ! ${warning}`);
   console.log('');
   console.log('交给独立 watcher 的纪律（不变）：');
-  console.log('  - 用后台作业启动（pwsh 工具 + run_in_background: true），前台会撞命令超时；');
+  console.log('  - 用匹配目标 shell 的后台作业工具启动；PowerShell 使用 pwsh + run_in_background: true，勿跨 shell；');
   console.log('  - --after-seq 必须是调度方冻结的那个值，不许改成最新 lastSeq；');
   console.log('  - 只启动一次；不改 --relay-slice/--relay-total/--idle-stall；');
   console.log('  - relay 会派生子进程（stdio: pipe）并强制在棒界杀掉它——这需要能创建进程与管道；');
   console.log('    实测 danger-full-access 下正常；其他沙箱预设下是否 EPERM 尚未验证（OB1 §5.3 挂账）。');
   if (values.get('__background') === '1') {
     console.log('');
-    console.log('后台作业形态：把上面那条命令原样作为 pwsh 的 command，并设置 run_in_background: true。');
-    console.log('不要包 start/& 等自建后台语法——作业 id 由工具返回，watcher 用它做 job_output。');
+    console.log(launcher.shell === 'powershell'
+      ? '后台作业形态：使用符合上述版本要求的 pwsh，把命令原样作为 command，并设置 run_in_background: true。'
+      : '这是 POSIX sh 命令：交给同种 shell 的后台执行工具，不要粘贴为 pwsh command。');
+    console.log('不要另包 start 或自建后台语法；命令内的 & 是 PowerShell 调用运算符，不是后台启动。');
   }
   return 0;
 }
@@ -1832,9 +1841,28 @@ async function cmdFirstRun(args: string[]): Promise<number> {
   let cwd = process.cwd();
   let modelRoute: { provider: string; model: string; reasoningEffort: string; source: string } | null = null;
   let launcherCommand: string | null = null;
+  let callerSessionId: string | undefined;
+  let taskProfile = 'batch';
+  let taskProfileProvided = false;
+  let probeRequested = false;
+  let probeConfirmed = false;
+  let dryRun = false;
+  let probeId: string | undefined;
   const positional: string[] = [];
   for (let i = 1; i < args.length; i++) {
     const arg = args[i];
+    if (arg === '--probe-workspace') { probeRequested = true; continue; }
+    if (arg === '--confirm') { probeConfirmed = true; continue; }
+    if (arg === '--dry-run') { dryRun = true; continue; }
+    if (arg === '--session-id' || arg === '--task-profile' || arg === '--probe-id') {
+      const value = args[i + 1];
+      if (value === undefined || value === '' || value.startsWith('--')) { console.error(`firstrun：${arg} 需要一个值`); return 2; }
+      if (arg === '--session-id') callerSessionId = value;
+      else if (arg === '--task-profile') { taskProfile = value; taskProfileProvided = true; }
+      else probeId = value;
+      i += 1;
+      continue;
+    }
     if (arg === '--json') {
       json = true;
       continue;
@@ -1878,6 +1906,14 @@ async function cmdFirstRun(args: string[]): Promise<number> {
       return 2;
     }
     positional.push(arg);
+  }
+
+  if (!['demo', 'medium', 'batch'].includes(taskProfile)) { console.error('firstrun：--task-profile 必须为 demo/medium/batch'); return 2; }
+  if (sub !== 'check' && (callerSessionId !== undefined || taskProfileProvided || probeRequested || probeConfirmed || dryRun || probeId !== undefined)) {
+    console.error('firstrun：会话核验与探针选项仅用于 check'); return 2;
+  }
+  if (sub === 'check' && probeRequested && probeConfirmed && !dryRun && probeId === undefined) {
+    console.error('firstrun：确认探针需 --probe-id；先 --probe-workspace --dry-run 取得精确写入计划'); return 2;
   }
 
   if (sub === 'intent') {
@@ -1959,14 +1995,25 @@ async function cmdFirstRun(args: string[]): Promise<number> {
     const cliJs = join(dirname(fileURLToPath(import.meta.url)), 'cli.js');
     const launcher = buildLauncherPayload(ctx, cliJs, SWARMOPS_VERSION);
 
-    const checks: FirstRunCheck[] = [];
-    // ① 工作区
+    const checks: FirstRunCheck[] = buildWorkspacePreflightChecks(cwd, planned).filter(check => taskProfile === 'demo' || check.id !== 'workspace-plan');
+    // 必须显式点名调用会话；环境中的启动锚点不能冒充调用方。
+    let trusted: ReturnType<typeof resolveTrustedSessionContext> | null = null;
+    let identityDetail = '未传 --session-id；显式模型、宿主定位值或 DSH_SESSION_ID 都不补证当前身份。';
+    if (callerSessionId !== undefined) {
+      try {
+        const sessions = new DshSessions(new DshRpc(new DshAuth({ harnessLogPath: ctx.harnessLog.path })));
+        const rows = await sessions.sessionList();
+        trusted = resolveTrustedSessionContext({
+          sessions: rows.map(item => ({ sessionId: item.sessionId, cwd: sessionCwdOf(item), modelSelection: item.projections?.values?.modelSelection ?? null })),
+          sessionId: callerSessionId, cwd, routePreference: 'next-config',
+        });
+        identityDetail = trusted.ok ? `显式 id=${trusted.sessionId} 与独立投影 cwd 一致；不等于调用者身份认证。` : trusted.message;
+        if (trusted.ok && modelRoute === null && trusted.model !== null) modelRoute = trusted.model;
+      } catch { identityDetail = '拉取 session/list 失败，调用会话与 cwd 无法核实。'; }
+    }
     checks.push({
-      id: 'workspace',
-      label: '工作区可写且不是"子目录误用"',
-      state: planned.ok ? 'static-ok' : 'missing-prerequisite',
-      detail: planned.ok ? `cwd = ${planned.plan.cwd}` : planned.reason,
-      hint: planned.ok ? undefined : '在 DSH GUI 里用"添加工作区"打开真实项目根，再重试。',
+      id: 'current-identity', label: '当前调用会话身份与 cwd', state: trusted?.ok === true ? 'static-ok' : 'unverifiable',
+      detail: identityDetail,
     });
     // ② 宿主身份
     checks.push({
@@ -1996,27 +2043,28 @@ async function cmdFirstRun(args: string[]): Promise<number> {
         : `${native.code}：${native.message ?? ''}`,
       hint: native.available ? undefined : '在宿主里按"逐包批准"安装该依赖；不要关闭全局安装脚本保护。',
     });
-    // ⑤ 模型路由（必须由用户点名或从会话投影取；本命令不猜）
+    // ⑤ 显式路由三件套与来源必须齐全；只证输入完整，不声称已实跑/当前可达。
+    const routeComplete = modelRoute !== null
+      && [modelRoute.provider, modelRoute.model, modelRoute.reasoningEffort, modelRoute.source].every((value) => value.trim() !== '');
     checks.push({
       id: 'model-route',
-      label: '模型路由（provider / model / reasoningEffort）',
-      state: modelRoute === null ? 'unverifiable' : 'static-ok',
-      detail: modelRoute === null
-        ? '未提供：本命令不会从列表首条或作者默认值猜一个。'
-        : `${modelRoute.provider} / ${modelRoute.model} / ${modelRoute.reasoningEffort}（来源：${modelRoute.source || '未注明'}）`,
-      hint: modelRoute === null
-        ? '用 --provider/--model/--effort 点名，或让主窗从本会话投影的 modelSelection.lastUsed 取。'
-        : undefined,
+      label: '模型路由输入（非实跑或可达性证明）',
+      state: routeComplete ? 'static-ok' : 'unverifiable',
+      detail: routeComplete && modelRoute !== null
+        ? `${modelRoute.provider} / ${modelRoute.model} / ${modelRoute.reasoningEffort}（调用方来源：${modelRoute.source}；未试调，不把 next 当实跑）`
+        : '缺完整 provider/model/effort 或来源；本命令不猜默认值，也不独立核实调用方自报的实跑来源。',
+      hint: routeComplete ? undefined : '提供完整 --provider/--model/--effort/--model-source；next 仅是意图。',
     });
-    // ⑥ 看守启动命令（launcher）
+    // ⑥ 看守前缀从当前运行时生成，与 MCP 使用同一启动合同。
+    const launcherAvailable = existsSync(launcher.executable) && existsSync(launcher.cliJs);
     checks.push({
       id: 'watcher-launcher',
       label: '看守启动命令（launcher）',
-      state: launcherCommand === null ? 'unverifiable' : 'static-ok',
-      detail: launcherCommand ?? '未提供：演示需要它来派独立看守；缺它就不开窗。',
-      hint: launcherCommand === null
-        ? '先跑 swarmops launcher --session-dir ... --session-id ... --cwd ... --after-seq N，把输出原样交给本项。'
-        : undefined,
+      state: taskProfile === 'medium' ? 'visible' : launcherAvailable ? 'static-ok' : 'missing-prerequisite',
+      detail: taskProfile === 'medium' ? '中任务可免看守，本项不作为开窗门。'
+        : launcherAvailable ? `当前运行时生成且入口存在：${launcher.watchPrefix}；仅静态前置，非实跑证明。`
+          : '当前运行时可执行文件或包内 CLI 不存在。',
+      hint: launcherCommand === null ? undefined : '旧 --launcher 输入仅作说明，不用调用方字符串补证。',
     });
     // ⑦ Git/隐私暴露面
     checks.push({
@@ -2048,20 +2096,37 @@ async function cmdFirstRun(args: string[]): Promise<number> {
       hint: '要拿到"演示通过"必须按证据阶梯走完四级（accepted → completed → 候选交付 → 核验通过）。',
     });
 
+    const workspaceEvidence = await collectWorkspaceEvidence({
+      cwd, sessionId: callerSessionId, identityVerified: trusted?.ok === true,
+      harnessHome: ctx.harnessHome.path, sessionsRoot: ctx.sessionsRoot.path,
+      packageRoot: resolve(dirname(fileURLToPath(import.meta.url)), '..'), otherChecks: checks,
+      probes: new WorkspaceProbeRegistry(), probeRequested, probeConfirmed: probeConfirmed && !dryRun, probeId,
+    });
+    if (workspaceEvidence.invalidArgs !== undefined) { console.error(workspaceEvidence.invalidArgs); return 2; }
+    checks.splice(0, checks.length, ...mergeWorkspaceChecks(checks, workspaceEvidence));
     const verdict = judgePreflight(checks);
     if (json) {
       console.log(JSON.stringify({
         schema: 'swarmops.firstrun/1',
         version: SWARMOPS_VERSION,
         cwd: resolve(cwd),
+        sessionId: callerSessionId ?? null,
+        taskProfile,
+        workspaceProbe: workspaceEvidence.probePlan === null ? null : {
+          id: workspaceEvidence.probePlan.id, path: workspaceEvidence.probePlan.path,
+          bytes: workspaceEvidence.probePlan.bytes, writeSet: [workspaceEvidence.probePlan.path],
+          executed: workspaceEvidence.probeExecuted, receipt: workspaceEvidence.probeReceipt,
+          retention: '保留专用探针，不自动删除；CLI 每次新进程不复用旧回执',
+        },
+        notes: workspaceEvidence.notes,
         workspaceEmpty,
         checks,
         verdict,
-        launcher: { cliJs: launcher.cliJs, watchPrefix: launcher.watchPrefix },
+        launcher: { executable: launcher.executable, env: launcher.env, argv: launcher.argv, shell: launcher.shell, shellRequirement: launcher.shellRequirement, cliJs: launcher.cliJs, watchPrefix: launcher.watchPrefix, watchSuffix: launcher.watchSuffix },
       }, null, 2));
       return verdict.mayOpenWindow ? 0 : 1;
     }
-    console.log(`SwarmOps 首次运行前置检查（v${SWARMOPS_VERSION}，只读）`);
+    console.log(`SwarmOps 首次运行前置检查（v${SWARMOPS_VERSION}，${workspaceEvidence.probeExecuted ? '已确认探针' : '只读'}，档位 ${taskProfile}）`);
     console.log('');
     console.log(renderPreflightChecks(checks));
     console.log('');
@@ -2071,7 +2136,11 @@ async function cmdFirstRun(args: string[]): Promise<number> {
       console.log(renderRecovery('unmet-prerequisite'));
     }
     console.log('');
-    console.log('提示：本命令只读——不建目录、不写文件、不开窗、不改宿主；也不从任何列表首条猜模型。');
+    console.log(workspaceEvidence.probeExecuted
+      ? '提示：仅按确认计划写入并回读专用探针；不覆盖、不删除，不开窗、不改宿主，不猜模型。'
+      : '提示：本次只读——不建目录、不写文件、不开窗、不改宿主；也不从任何列表首条猜模型。');
+    if (workspaceEvidence.probePlan !== null) console.log(`探针计划：--probe-id ${workspaceEvidence.probePlan.id}；写入 ${workspaceEvidence.probePlan.path}（${workspaceEvidence.probePlan.bytes} 字节）`);
+    for (const note of workspaceEvidence.notes) console.log(note);
     return verdict.mayOpenWindow ? 0 : 1;
   }
 

@@ -107,6 +107,47 @@ test('OB2.5 provider.list()/get() 从包内真实读取；describe() 给出真�
   assert.match(described.shadowing.howToCheck, /provider/);
 });
 
+// 真机故障回归：宿主直接读取 skill.invocation.modelInvocable / userInvocable。
+// 只验证文件可读和 provider 已注册，不能发现缺少调用策略导致的请求前崩溃。
+test('bundled provider：三份技能的 list/get 都提供完整调用策略', async () => {
+  const host = await loadHost();
+  const { ctx, registered } = mockCtx();
+  host.apply(ctx, {});
+  const provider = registered[0];
+  const listed = await provider.list();
+  assert.equal(listed.length, 3);
+
+  for (const item of listed) {
+    const policy = { modelInvocable: true, userInvocable: true };
+    assert.deepEqual(item.invocation, policy, `${item.name}: list 缺少调用策略`);
+    const loaded = await provider.get(item);
+    assert.ok(loaded, `${item.name}: get 必须返回技能`);
+    assert.deepEqual(loaded.invocation, policy, `${item.name}: get 缺少调用策略`);
+    assert.equal(loaded.provider, 'swarmops-bundled');
+    assert.equal(loaded.content, readFileSync(item.locator, 'utf8'));
+  }
+});
+
+test('bundled provider：按宿主访问方式筛选不崩溃，缺字段旧结构可复现故障', async () => {
+  const host = await loadHost();
+  const { ctx, registered } = mockCtx();
+  host.apply(ctx, {});
+  const listed = await registered[0].list();
+  // 与已安装宿主 dsh-skill 的 isModelInvocable / isUserInvocable 一致，
+  // 不加 optional chaining 掩盖 provider 的合同缺失。
+  const modelVisible = listed.filter((skill) => skill.invocation.modelInvocable);
+  const userVisible = listed.filter((skill) => skill.invocation.userInvocable);
+  assert.equal(modelVisible.length, 3);
+  assert.equal(userVisible.length, 3);
+
+  const { invocation, ...legacy } = listed[0];
+  assert.ok(invocation);
+  assert.throws(() => [legacy].filter((skill) => skill.invocation.modelInvocable), {
+    name: 'TypeError',
+    message: /Cannot read properties of undefined.*modelInvocable/,
+  });
+});
+
 test('OB2.5 缺文件时**不冒充成功**：list 少一份、describe 报 ok:false、stderr 警告', async () => {
   const host = await loadHost();
   const dir = scratch('skill-missing');

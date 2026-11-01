@@ -43,10 +43,12 @@
  * stdout 只走 MCP 协议帧——绝不向 stdout 打日志（watchSession 的合同行输出不复用，见下）。
  */
 
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -63,6 +65,8 @@ import {
   detectLegacyRegistration,
   formatDiagnosticLine,
   resolveRuntimeContext,
+  sameRuntimePath,
+  quoteArgForShell,
 } from '../core/runtime.js';
 import type { RuntimeContext } from '../core/runtime.js';
 import { DshAuth } from '../adapters/dsh/auth.js';
@@ -72,6 +76,7 @@ import type { QuestionAnswer } from '../adapters/dsh/remoteEvents.js';
 import {
   FIRST_RUN_STATE_LABELS,
   buildEvidenceLadder,
+  buildWorkspacePreflightChecks,
   demoRelativeFile,
   detectRepoExposure,
   judgePreflight,
@@ -82,6 +87,10 @@ import {
   verifyDemoArtifact,
 } from '../core/firstrun.js';
 import type { FirstRunCheck } from '../core/firstrun.js';
+import { DemoRunRegistry, WorkspaceProbeRegistry, findPromptMessageEvent, inspectPromptTurn } from '../core/preflight-evidence.js';
+import { collectWorkspaceEvidence, freezeSessionCursor, mergeWorkspaceChecks, readSessionEvidence } from '../adapters/dsh/preflight.js';
+import { inspectWatcherEvidence } from '../core/watcher-evidence.js';
+import type { WorkspaceProbePlan, WorkspaceProbeReceipt } from '../core/preflight-evidence.js';
 import { DshRpc } from '../adapters/dsh/rpc.js';
 import { DshSessions } from '../adapters/dsh/sessions.js';
 import type { PromptDelivery } from '../adapters/dsh/sessions.js';
@@ -102,6 +111,20 @@ import type { PermissionCheckResult, PermissionPreset, SessionInfo } from '../co
 /** 包版本（单一来源=package.json，createRequire 读取，避免双维护漂移） */
 const require = createRequire(import.meta.url);
 const SERVER_VERSION: string = (require('../../package.json') as { version: string }).version;
+const SERVER_MODULE_SNAPSHOT = (() => {
+  try {
+    const file = fileURLToPath(import.meta.url);
+    return { file, sha256: createHash('sha256').update(readFileSync(file)).digest('hex'), startedAt: new Date().toISOString(), pid: process.pid };
+  } catch { return null; }
+})();
+function serverCandidateIdentity(): Record<string, unknown> {
+  let matchesStartupDisk: boolean | null = null;
+  try {
+    if (SERVER_MODULE_SNAPSHOT !== null) matchesStartupDisk = createHash('sha256').update(readFileSync(SERVER_MODULE_SNAPSHOT.file)).digest('hex') === SERVER_MODULE_SNAPSHOT.sha256;
+  } catch { /* unreadable is unknown, not unchanged */ }
+  return { ...SERVER_MODULE_SNAPSHOT, matchesStartupDisk, dependencyGraphVerified: false,
+    scope: 'MCP entry load-time disk snapshot only; not a build/deployment or full ESM dependency-graph proof' };
+}
 
 /**
  * 包内 CLI 入口绝对路径（OB2.3/OB2.4：由插件给出，不让模型猜安装路径）。
@@ -182,6 +205,10 @@ interface ToolContext {
   remoteEvents: DshRemoteEvents;
   /** 运行上下文（OB2.1/OB2.2：路径来源、冲突、宿主身份、启动合同的单一事实源） */
   runtime: RuntimeContext;
+  /** Only actual confirmed probes in this MCP process can mint writable receipts. */
+  workspaceProbes: WorkspaceProbeRegistry;
+  /** In-memory run plans, successful session opens and accepted requests; lost on MCP restart. */
+  demoRuns: DemoRunRegistry;
 }
 
 /** ============ 参数收窄与脱敏 ============ */
@@ -233,10 +260,10 @@ function redactParams(args: Record<string, unknown>): Record<string, unknown> {
 /** sessionPrompt 审计仅投影已知类型；非法值不遍历、不序列化，避免嵌套敏感数据泄露。 */
 function projectPromptAuditParams(args: Record<string, unknown>): Record<string, unknown> {
   const projected: Record<string, unknown> = {};
-  for (const key of ['sessionId', 'content', 'mode', 'confirm', 'dry_run']) {
+  for (const key of ['sessionId', 'content', 'mode', 'confirm', 'dry_run', 'runId']) {
     if (!Object.hasOwn(args, key)) continue;
     const value = args[key];
-    const valid = key === 'sessionId' || key === 'content'
+    const valid = key === 'sessionId' || key === 'content' || key === 'runId'
       ? typeof value === 'string' && value.length > 0
       : key === 'mode' ? value === 'queue' : typeof value === 'boolean';
     projected[key] = valid ? value : '[INVALID]';
@@ -652,7 +679,7 @@ const TOOLS: readonly Tool[] = [
       + '写类工具：默认 dry_run=true 返回待确认摘要（列出将执行的 4 个上游动作），confirm=true 才真做。'
       + '任一步失败即停，返回 completedSteps / failedStep / failure；已建的窗**不自动回收**，由调用方决定续用或弃用。'
       + '返回 sessionId / cwd / permission（回读值）等事实，不做"能不能开跑"的判定。'
-      + '窗口权限不接受调用方传入：固定设为 DSH 完全控制（danger-full-access，D36 实测根因——workspace-write 在本机使沙箱 grantWrite 被拒、pwsh 通道全瘫）。',
+      + '窗口权限不接受调用方传入：固定设为 DSH 完全控制（danger-full-access；D36 历史观察为受限权限下 grantWrite/Win32 5，根因与其他权限组合仍未确证，不自动改 ACL 或扩大权限）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -666,6 +693,7 @@ const TOOLS: readonly Tool[] = [
         reasoningEffort: { type: 'string', description: '推理力度（上游原生字段，如 max）' },
         dry_run: { type: 'boolean', description: '显式声明预演；默认即预演' },
         confirm: { type: 'boolean', description: '确认执行（true 才真正开窗）' },
+        runId: { type: 'string', description: '可选：由当前 MCP 进程 sessionFirstRunCheck 生成的演示 runId；绑定后续 worker，不接受自造/旧进程 runId' },
       },
       required: ['cwd', 'title', 'provider', 'model', 'reasoningEffort'],
     },
@@ -761,7 +789,8 @@ const TOOLS: readonly Tool[] = [
       '向会话投递消息（对会话注入任务，属高危动作）。未确认默认预演；仅 confirm=true 且未显式 dry_run=true 才真发。'
       + '本工具显式 dry_run=true 优先，即便同时 confirm=true 也零投递；两字段须为 boolean。'
       + '真实尝试返回本地 requestId 与 deliveryState：accepted 仅指上游确认受理，不代表执行完成；unknown 不证明已发出或未投递。'
-      + '未知态先核现场，禁止据此自动重发；仅既有401认证刷新保持同业务键有界重试。',
+      + '未知态先核现场，禁止据此自动重发；仅既有401认证刷新保持同业务键有界重试。'
+      + '演示关联可选 runId：只有本 MCP 进程签发且由 sessionOpen 绑定的 runId，才在投递前冻结当前 worker 日志游标并记录 accepted requestId；调用方字段不能自行生成证明。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -774,6 +803,7 @@ const TOOLS: readonly Tool[] = [
         },
         dry_run: { type: 'boolean', description: '显式声明预演；默认即预演' },
         confirm: { type: 'boolean', description: '确认执行（true 才真正调用 session/prompt）' },
+        runId: { type: 'string', description: '可选演示关联：仅接受同一 MCP 进程签发、由 sessionOpen 绑定的 runId；投递前冻结游标。' },
       },
       required: ['sessionId', 'content'],
     },
@@ -879,29 +909,33 @@ const TOOLS: readonly Tool[] = [
   {
     name: 'sessionFirstRunCheck',
     description:
-      '首次运行前置检查（OB3.3，只读，无确认门）：把「工作区 / 宿主身份 / 宿主日志 / 原生依赖 / 模型路由 / '
-      + '看守启动命令 / 版本控制暴露面 / 重复注册 / 真实演示证据」逐项判成**四态之一**——'
-      + '可见 · 静态检查通过 · 缺前置 · 无法核实 · 未跑过（不会出现"演示通过"：本工具没有执行任何演示）。'
-      + '**缺前置或无法核实都不许开窗**：返回里 mayOpenWindow=false 时，禁止调用 sessionOpen 开窗。'
-      + '模型路由只接受显式传入或从本会话投影取（sessionId + cwd 必须与 session/list 一致），'
-      + '**不从列表首条猜、不用作者默认值**；拿不到就记"无法核实"并请用户点名。'
-      + 'demoPlan 给出唯一 runId 与全部写入点（新建目录，不覆盖既有文件）。',
+      '任务前置检查（默认只读；省略 taskProfile 按 batch，不套 demo）：核对工作区、宿主、模型路由、原生依赖与实际技能加载来源；medium 可免看守，demo/batch 必需看守。'
+      + '**缺前置或无法核实都不许开窗**：mayOpenWindow=false 时禁止继续开窗；用户授权不替代事实核验。'
+      + '工作区归属独立读取后端存储；技能来源独立读取指定 sessionId/cwd 的真实 skill 调用结果并比对当前包正文，不以调用方自报或同名可见代替。'
+      + '可写性默认不猜、probeWorkspace 默认 false；check/guide、未获正式执行授权的纯检查和微任务保持只读。对已获授权且确需开执行窗的正式任务，调度默认先 probeWorkspace=true,dry_run=true 预演，再携同一 workspaceProbeId、probeWorkspace=true、confirm=true 程序确认并独占写入/回读、随后重检；confirm 是工具写动作门，不要求再向用户询问探针或回执期限。'
+      + 'dry_run=true 始终优先；其它前置未通过不写探针。仅真实回执及其它前置齐全才可放行，mayOpenWindow=false/unknown 不得改判；失败保留原错停报，不重复刷探针、不换通道、不提权/修 ACL。探针专用路径按 UUID 计划，不覆盖、不删除；回执仅证当前 MCP 进程可写，不证明父会话沙箱或未来 worker 的能力，10 分钟或进程重启后须重新取得实际证据。任务授权不外推为任意写入、提权、付费、测试、构建、部署、发布或删除授权。'
+      + '模型可用显式完整来源；否则优先本会话完整 next 作为选窗配置意图，next 确实为空才沿用完整 lastUsed。next 不完整不回退旧模型，实跑仍另核 lastUsed。不试模型、不自动添加工作区、不复制用户技能。',
     inputSchema: {
       type: 'object',
       properties: {
         cwd: { type: 'string', description: '本次工作区绝对路径（必传；用于落点计划与 Git 暴露面判断）' },
         sessionId: {
           type: 'string',
-          description: '主会话 id（可选；给了就按 session/list 投影校验存在性与 cwd 一致性，用于取模型路由）',
+          description: '调用方声明的当前会话 id；缺失或与 session/list/cwd 不符则身份 unverifiable，即使显式模型完整也不开窗',
         },
         provider: { type: 'string', description: '用户点名的 provider（可选；与 model/reasoningEffort 同时给才生效）' },
         model: { type: 'string', description: '用户点名的 model（可选）' },
         reasoningEffort: { type: 'string', description: '用户点名的 reasoningEffort（可选，上游原生字段）' },
-        modelSource: { type: 'string', description: '模型路由的来源说明（如"用户点名"/"主会话 lastUsed"）' },
+        modelSource: { type: 'string', description: '显式路由必需的非空来源说明（如用户点名）；仅证输入完整，不独立证明实跑或当前可达；next 仅为意图' },
         watcherLauncher: {
           type: 'string',
-          description: '看守启动命令（swarmops launcher 的输出；缺它记为"无法核实"，不允许开窗）',
+          description: '兼容旧调用方的启动命令说明；实际启动前缀由插件按当前运行时独立生成，不用自报字符串补证',
         },
+        taskProfile: { type: 'string', enum: ['demo', 'medium', 'batch'], description: '建议显式选择：demo 固定产物演示；medium 单窗且看守可免；batch 需要独立看守。兼容旧调用省略时按 batch，绝不默认为 demo' },
+        probeWorkspace: { type: 'boolean', description: '请求小型工作区写入探针；默认 false。check/guide、纯检查及微任务保持只读；已获授权且确需开执行窗的正式任务由调度先预演后程序确认' },
+        workspaceProbeId: { type: 'string', description: '预演返回的专用探针 UUID；确认执行必须原样携带，不能传自定义路径或覆盖/删除既有文件' },
+        dry_run: { type: 'boolean', description: 'true 优先：绝不创建目录或探针文件' },
+        confirm: { type: 'boolean', description: '仅明确 true 才执行同 UUID 已计划探针；这是程序写动作门，不表示还需询问用户；不覆盖任何缺证硬门' },
       },
       required: ['cwd'],
     },
@@ -911,31 +945,34 @@ const TOOLS: readonly Tool[] = [
     description:
       '演示产物的**主窗独立核验**（OB3.5，只读，无确认门）：从磁盘读固定路径，逐项核 ①路径=计划值 '
       + '②内容=固定串 "Hello from SwarmOps" ③mtime ≥ worker 轮次起点（禁把旧残留当本轮产物）④哈希一致。'
-      + '再按四级证据阶梯（accepted → completed → 候选交付 → 核验通过）给出**能声称到哪一级**：'
-      + '只有四级全到才 canClaimVerified=true；只 completed 或只 accepted 一律 false。'
-      + '纪律：本工具只读文件，不写、不改、不删；主窗不得自己写产物来"补完"闭环。',
+      + '只接受当前 MCP 进程 sessionFirstRunCheck 签发的 runId，并由 sessionOpen/sessionPrompt 内部记录 worker、requestId、accepted 状态和投递前冻结游标。'
+      + '再从锁定 worker 的真实日志独立匹配精确 prompt 正文、first turn/start 与冻结区间首个 turn/end；caller 同名字段只列为 reported，不参与升级。'
+      + 'watcherSessionId 仅作定位；须独立核 dispatcher 原生 subagent 结果、watcher 原生后台 pwsh/job_output 结果、正式命令及匹配的 RELAY 终态。'
+      + 'unknown/null/rejected 不得由后续文件或终态补 accepted，禁止自动重投；缺 watcher 独立记录或自报冲突时全链仍 unverifiable、最高 accepted、canClaimVerified=false。'
+      + 'MCP 进程重启会丢失计划/受理关联，旧 runId 拒绝恢复。纪律：本工具只读文件，不写、不改、不删；主窗不得自己写产物来"补完"闭环。',
     inputSchema: {
       type: 'object',
       properties: {
         runId: { type: 'string', description: '本次演示的 runId（由 sessionFirstRunCheck 的 demoPlan 给出，不接受自造名字）' },
         cwd: { type: 'string', description: '演示所在工作区绝对路径（必传）' },
-        workerSessionId: { type: 'string', description: 'worker 会话 id（可选；缺它不能算核验通过）' },
-        watcherJobId: { type: 'string', description: '看守后台作业 id（可选；缺它不能算核验通过）' },
-        frozenAfterSeq: { type: 'number', description: '投递时冻结的游标（可选；缺它无法判断终态是否落在本轮）' },
-        turnEndSeq: { type: 'number', description: '看守报出的终态 seq（可选）' },
+        workerSessionId: { type: 'string', description: '仅作审计对照的调用方自报值；核验只采用本进程 sessionOpen 记录的 worker id' },
+        watcherJobId: { type: 'string', description: '兼容旧报告的作业 id；若提供，必须与独立回读的原生 pwsh job id 一致，不把子代理 UUID 当作业 id' },
+        watcherSessionId: { type: 'string', description: '可选 watcher 子代理会话 UUID，仅作查找线索；服务端还须核 dispatcher 的原生 subagent 结果、watcher 原生 pwsh/job_output 结果和首个终态，不能凭此自报升级' },
+        frozenAfterSeq: { type: 'number', description: '仅作 reported 输出；证据采用 sessionPrompt 之前本进程记录的原冻结游标' },
+        turnEndSeq: { type: 'number', description: '仅作 reported 输出；终态 seq 必须由服务端读取冻结区间后的首个真实 turn/end' },
         turnEndKind: {
           type: 'string',
-          description: '终态 kind（completed/aborted/error；可选）',
+          description: '仅作 reported 输出；终态 kind 从真实日志读取；此字段不参与升级（可选）',
           enum: ['completed', 'aborted', 'error'],
         },
         deliveryState: {
           type: 'string',
-          description: '投递状态（accepted/unknown/rejected；可选）',
+          description: '仅作 reported 输出；证据采用本进程记录的 deliveryState，不得以文件/终态补 accepted；rejected 冲突待核，禁止自动重投',
           enum: ['accepted', 'unknown', 'rejected'],
         },
         workerTurnStartMs: {
           type: 'number',
-          description: 'worker 本轮 turn/start 的毫秒时间戳（可选；缺它时"是否本轮产物"记为无法判定）',
+          description: '仅作 reported 输出；产物 mtime 以锁定日志中 worker turn/start 时间为准（可选）',
         },
       },
       required: ['runId', 'cwd'],
@@ -1261,6 +1298,8 @@ async function toolSessionOpen(args: Record<string, unknown>, ctx: ToolContext):
   const provider = reqString(args, 'provider');
   const model = reqString(args, 'model');
   const reasoningEffort = reqString(args, 'reasoningEffort');
+  const runId = reqString(args, 'runId');
+  if (args['runId'] !== undefined && runId === undefined) return invalidOutcome('sessionOpen runId 必须为非空字符串');
   if (cwd === undefined) {
     return invalidOutcome('sessionOpen 需要必传参数 cwd（string，调用方工作区路径；workspaceId 由 server 按 cwd 解析）');
   }
@@ -1273,6 +1312,11 @@ async function toolSessionOpen(args: Record<string, unknown>, ctx: ToolContext):
     return invalidOutcome(
       'sessionOpen 需要必传参数 title/provider/model/reasoningEffort（均 string）；窗口权限固定为完全控制，不接受传入',
     );
+  }
+  if (runId !== undefined) {
+    const registered = ctx.demoRuns.get(runId, cwd);
+    if (registered === null) return invalidOutcome('sessionOpen runId 未由本 MCP 进程当前 preflight 计划签发，或 cwd 不匹配/已过期；重新检查并使用返回的 runId。');
+    if (registered.workerOpenReserved || registered.workerSessionId !== null) return invalidOutcome('该 runId 已有一次建窗尝试；先核已有会话，不重复建窗掩盖未知结果。');
   }
   const resolved = await resolveWorkspaceForCwd(ctx, cwd);
   if (!resolved.ok) return workspaceResolveError(cwd, ctx, resolved.diagnoses);
@@ -1300,7 +1344,10 @@ async function toolSessionOpen(args: Record<string, unknown>, ctx: ToolContext):
           failedAt: null,
           failure: null,
         };
+        if (runId !== undefined && !ctx.demoRuns.reserveWorkerOpen(runId, cwd)) throw new Error('demo worker opening already reserved');
         const sessionId = await ctx.sessions.sessionCreate(workspaceId);
+        // Capture identity immediately, even if rename/model/permission/readback later fails.
+        if (runId !== undefined && !ctx.demoRuns.bindWorker(runId, cwd, sessionId)) throw new Error('created worker could not be bound to demo plan');
         state.completed.push('create');
         const runStep = async (name: string, fn: () => Promise<unknown>): Promise<void> => {
           if (state.failedAt !== null) return;
@@ -1345,7 +1392,10 @@ async function toolSessionOpen(args: Record<string, unknown>, ctx: ToolContext):
       },
       formatResult: (value) => {
         const v = value as Record<string, unknown>;
-        return { executed: true, allStepsCompleted: v['failedStep'] === null, ...v };
+        const allStepsCompleted = v['failedStep'] === null;
+        const workerSessionId = typeof v['sessionId'] === 'string' ? v['sessionId'] : null;
+        const runBound = runId === undefined ? null : workerSessionId !== null && ctx.demoRuns.get(runId, cwd)?.workerSessionId === workerSessionId;
+        return { executed: true, allStepsCompleted, ...(runId === undefined ? {} : { runId, runBindingVerified: runBound === true }), ...v };
       },
     },
     ctx,
@@ -1437,6 +1487,13 @@ function demoRelativeFileSafe(runId: string): string {
   return demoRelativeFile(runId);
 }
 
+/** The same complete command returned by CLI launcher; never accept a caller-provided command as proof. */
+function frozenWatcherCommand(ctx: ToolContext, sessionDir: string, sessionId: string, cwd: string, afterSeq: number): string {
+  const launcher = buildLauncherPayload(ctx.runtime, CLI_JS_PATH, SERVER_VERSION);
+  const values = ['--session-dir', sessionDir, '--session-id', sessionId, '--cwd', cwd, '--after-seq', String(afterSeq), '--relay'];
+  return [launcher.watchPrefix, ...values.map(value => quoteArgForShell(value, launcher.shell))].join(' ') + launcher.watchSuffix;
+}
+
 /** sessionPrompt：sessionId/content 必传（mode 枚举校验），确认门包装。
  * 返回里带上 sessionDir（合并优化）：投递完就把日志目录一并交出，调度者不必为"取目录"再调一次 sessionLastReply。 */
 async function toolSessionPrompt(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
@@ -1455,6 +1512,16 @@ async function toolSessionPrompt(args: Record<string, unknown>, ctx: ToolContext
     }
   }
   const effectiveMode = mode ?? 'queue';
+  const runId = reqString(args, 'runId');
+  if (args['runId'] !== undefined && runId === undefined) return invalidOutcome('sessionPrompt runId 必须为非空字符串');
+  const runRecord = runId === undefined ? null : ctx.demoRuns.getById(runId);
+  if (runId !== undefined && (runRecord === null || runRecord.workerSessionId !== sessionId)) {
+    return invalidOutcome(`sessionPrompt runId ${runId} 未在本进程计划中绑定到目标 worker；不投递。`);
+  }
+  if (runId !== undefined && runRecord !== null && (runRecord.promptReserved || runRecord.promptRequestId !== null)) {
+    return invalidOutcome(`sessionPrompt runId ${runId} 已有一次投递尝试（${String(runRecord?.deliveryState)}）；先核现场，不得用同一 runId 自动重投。`);
+  }
+  let frozenCursor: Awaited<ReturnType<typeof freezeSessionCursor>> | null = null;
   let delivery: PromptDelivery | undefined;
   try {
     const outcome = await guardedWrite(
@@ -1473,14 +1540,32 @@ async function toolSessionPrompt(args: Record<string, unknown>, ctx: ToolContext
             contentPreview: content.slice(0, CONTENT_PREVIEW_MAX),
           },
         },
-        exec: () => ctx.sessions.sessionPrompt(sessionId, content, effectiveMode, (fact) => { delivery = fact; }),
-        formatResult: (value) => ({
-          executed: true,
-          mode: effectiveMode,
-          value: value ?? null,
-          sessionDir: safeLocateSessionDir(ctx.sessionsRoot, sessionId),
-          ...(delivery ?? {}),
-        }),
+        exec: async () => {
+          if (runId !== undefined && runRecord !== null) {
+            const rows = await ctx.sessions.sessionList();
+            frozenCursor = await freezeSessionCursor(ctx.sessionsRoot, rows, sessionId);
+            if (!sameRuntimePath(frozenCursor.cwd, runRecord.cwd)) throw new Error('worker cwd differs from registered demo plan');
+            if (!ctx.demoRuns.reservePrompt(runId, runRecord.cwd, sessionId)) throw new Error('demo prompt attempt already reserved');
+          }
+          return await ctx.sessions.sessionPrompt(sessionId, content, effectiveMode, (fact) => {
+            delivery = fact;
+            if (runId !== undefined && runRecord !== null && frozenCursor !== null) {
+              ctx.demoRuns.bindPrompt(runId, frozenCursor.cwd, sessionId, fact.requestId, frozenCursor.afterSeq, content, fact.deliveryState);
+            }
+          });
+        },
+        formatResult: (value) => {
+          const sessionDir = safeLocateSessionDir(ctx.sessionsRoot, sessionId);
+          return {
+            executed: true, mode: effectiveMode, value: value ?? null, sessionDir,
+            ...(runId === undefined ? {} : {
+              runId, frozenAfterSeq: frozenCursor?.afterSeq ?? null,
+              watcherCommand: sessionDir !== null && frozenCursor !== null
+                ? frozenWatcherCommand(ctx, sessionDir, sessionId, frozenCursor.cwd, frozenCursor.afterSeq) : null,
+            }),
+            ...(delivery ?? {}),
+          };
+        },
       },
       ctx,
     );
@@ -1684,19 +1769,28 @@ async function toolSessionFirstRunCheck(args: Record<string, unknown>, ctx: Tool
   const reasoningEffort = reqString(args, 'reasoningEffort');
   const modelSource = reqString(args, 'modelSource');
   const watcherLauncher = reqString(args, 'watcherLauncher');
+  // Additive compatibility: older callers get the conservative real-batch gate, never a fabricated demo.
+  const taskProfile = reqString(args, 'taskProfile') ?? 'batch';
+  if ((args['taskProfile'] !== undefined && reqString(args, 'taskProfile') === undefined)
+    || !['demo', 'medium', 'batch'].includes(taskProfile)) return invalidOutcome('taskProfile 必须为 demo|medium|batch；省略按 batch，普通中任务须显式 medium。');
+  for (const key of ['probeWorkspace', 'dry_run', 'confirm']) {
+    if (args[key] !== undefined && typeof args[key] !== 'boolean') return invalidOutcome(`${key} 必须为 boolean`);
+  }
+  const probeRequested = args['probeWorkspace'] === true;
+  const probeConfirmed = args['confirm'] === true && args['dry_run'] !== true;
+  const probeId = reqString(args, 'workspaceProbeId');
+  if (args['workspaceProbeId'] !== undefined && probeId === undefined) return invalidOutcome('workspaceProbeId 必须为非空 UUID 字符串');
+  if (probeRequested && probeConfirmed && probeId === undefined) return invalidOutcome('确认探针必须携带预演返回的 workspaceProbeId；先 probeWorkspace=true,dry_run=true 看精确写入计划');
+  let probePlan: WorkspaceProbePlan | null = null;
+  let probeReceipt: WorkspaceProbeReceipt | null = null;
+  let probeExecuted = false;
 
   const checks: FirstRunCheck[] = [];
   const notes: string[] = [];
 
-  // ① 落点计划（同时证明 cwd 可用、且不会覆盖既有目录）
+  // ① 规划仅证撞名检查；存在性、可写性、宿主添加与技能消费分列。
   const planned = planDemoRun({ cwd });
-  checks.push({
-    id: 'workspace',
-    label: '工作区可写且落点唯一（不覆盖既有文件）',
-    state: planned.ok ? 'static-ok' : 'missing-prerequisite',
-    detail: planned.ok ? `计划落点：${planned.plan.dir}` : planned.reason,
-    hint: planned.ok ? undefined : '在 DSH GUI 里用"添加工作区"打开真实项目根（不是子目录），再重试。',
-  });
+  checks.push(...buildWorkspacePreflightChecks(cwd, planned).filter(check => taskProfile === 'demo' || check.id !== 'workspace-plan'));
 
   // ② 宿主身份（来源可核，不只看"能不能取到数据"）
   const hostIdentified = ctx.runtime.host.dshHome !== null || ctx.runtime.host.profileDir !== null;
@@ -1729,52 +1823,45 @@ async function toolSessionFirstRunCheck(args: Record<string, unknown>, ctx: Tool
     hint: native.available ? undefined : '在宿主里按"逐包批准"安装该依赖；不要关闭全局安装脚本保护。',
   });
 
-  // ⑤ 模型路由：显式点名优先；否则从**正式会话投影**取（需 sessionId + cwd 一致）
-  let route: { provider: string; model: string; reasoningEffort: string; source: string } | null = null;
-  let routeGap: string | null = null;
-  if (provider !== undefined && model !== undefined && reasoningEffort !== undefined) {
-    route = {
-      provider,
-      model,
-      reasoningEffort,
-      source: modelSource ?? '调用方显式传入（来源未注明）',
-    };
-  } else if (provider !== undefined || model !== undefined || reasoningEffort !== undefined) {
-    routeGap = 'provider/model/reasoningEffort 三者必须同时给（上游路由三件套，缺一不可用）。';
-  } else if (sessionId !== undefined) {
+  // ⑤ 即便显式点名模型，当前会话身份也必须单独核；一次定向匹配，不猜首条。
+  let trusted: ReturnType<typeof resolveTrustedSessionContext> | null = null;
+  let identityGap = '未传 sessionId；显式模型不补证当前身份。';
+  if (sessionId !== undefined) {
     try {
       const sessions = await ctx.sessions.sessionList();
-      const trusted = resolveTrustedSessionContext({
+      trusted = resolveTrustedSessionContext({
         sessions: sessions.map((item) => ({
           sessionId: item.sessionId,
           cwd: sessionCwd(item),
           modelSelection: item.projections?.values?.modelSelection ?? null,
         })),
-        sessionId,
-        cwd,
+        sessionId, cwd, routePreference: 'next-config',
       });
-      if (!trusted.ok) {
-        routeGap = `${trusted.message} ${trusted.hint}`;
-      } else {
-        notes.push(...trusted.notes);
-        if (trusted.model !== null) {
-          route = {
-            provider: trusted.model.provider,
-            model: trusted.model.model,
-            reasoningEffort: trusted.model.reasoningEffort,
-            source: trusted.model.source,
-          };
-        } else {
-          routeGap = trusted.modelGap;
-        }
-      }
+      if (trusted.ok) notes.push(...trusted.notes);
+      else identityGap = `${trusted.message} ${trusted.hint}`;
     } catch {
-      routeGap = '拉取 session/list 失败（宿主 RPC 不可用）：无法从会话投影取模型路由。';
+      identityGap = '拉取 session/list 失败：当前会话身份与 cwd 无法核实。';
     }
+  }
+  checks.push({
+    id: 'current-identity', label: '调用方声明身份与 cwd 的会话投影核对',
+    state: trusted?.ok === true ? 'static-ok' : 'unverifiable',
+    detail: trusted?.ok === true
+      ? `显式 id=${trusted.sessionId} 与投影 cwd 一致；不证明工具调用者身份认证或宿主已添加根工作区。`
+      : identityGap,
+  });
+  let route: { provider: string; model: string; reasoningEffort: string; source: string } | null = null;
+  let routeGap: string | null = null;
+  if (provider !== undefined && model !== undefined && reasoningEffort !== undefined && modelSource !== undefined
+    && [provider, model, reasoningEffort, modelSource].every((value) => value.trim() !== '')) {
+    route = { provider, model, reasoningEffort, source: `调用方显式来源：${modelSource}（未试调，非实跑证明）` };
+  } else if (provider !== undefined || model !== undefined || reasoningEffort !== undefined || modelSource !== undefined) {
+    routeGap = '显式路由必须同时给非空 provider/model/reasoningEffort 与来源；不以 next 补齐。';
+  } else if (trusted?.ok === true) {
+    route = trusted.model;
+    routeGap = trusted.modelGap;
   } else {
-    routeGap =
-      '既没有显式传 provider/model/reasoningEffort，也没有传 sessionId 让我从会话投影取：'
-      + '**本工具不会猜一个模型**（不用列表首条、不用作者默认值）。';
+    routeGap = `${identityGap} 不猜模型，不用列表首条或作者默认值。`;
   }
   checks.push({
     id: 'model-route',
@@ -1783,19 +1870,21 @@ async function toolSessionFirstRunCheck(args: Record<string, unknown>, ctx: Tool
     detail: route === null
       ? (routeGap ?? '未提供模型路由')
       : `${route.provider} / ${route.model} / ${route.reasoningEffort}（来源：${route.source}）`,
-    hint: route === null ? '让用户点名，或由主窗从本会话投影的 modelSelection.lastUsed 取值后显式传入。' : undefined,
+    hint: route === null ? '让用户明确模型；或定向核本会话完整 next（配置意图），不可用列表首条或旧 lastUsed 补齐不完整 next。' : undefined,
   });
 
-  // ⑥ 看守启动命令
+  // ⑥ 由当前运行时生成启动前缀；worker id/冻结游标只有建窗后才能填，不设循环前置。
   const launcher = buildLauncherPayload(ctx.runtime, CLI_JS_PATH, SERVER_VERSION);
+  const launcherAvailable = existsSync(launcher.executable) && existsSync(launcher.cliJs);
   checks.push({
     id: 'watcher-launcher',
     label: '看守启动命令（launcher）',
-    state: watcherLauncher === undefined ? 'unverifiable' : 'static-ok',
-    detail: watcherLauncher ?? '未提供：演示需要它来派独立看守；缺它就不开窗。',
-    hint: watcherLauncher === undefined
-      ? `先取本返回里的 launcher.watchPrefix，拼成完整命令后作为 watcherLauncher 再调一次。`
-      : undefined,
+    state: taskProfile === 'medium' ? 'visible' : launcherAvailable ? 'static-ok' : 'missing-prerequisite',
+    detail: taskProfile === 'medium'
+      ? '中任务可免看守；本项不作为开窗门。需要看守时仍须使用正式 launcher 并验实际终态回传。'
+      : launcherAvailable ? `当前运行时生成且入口存在：${launcher.watchPrefix}；仅静态前置，不代表实际启动已通过。`
+        : '当前运行时可执行文件或包内 CLI 不存在，不能启动看守。',
+    hint: watcherLauncher === undefined ? undefined : '调用方传入的旧 watcherLauncher 仅作说明，不以自报字符串代替独立生成。',
   });
 
   // ⑦ 版本控制暴露面
@@ -1832,7 +1921,25 @@ async function toolSessionFirstRunCheck(args: Record<string, unknown>, ctx: Tool
     hint: '要拿到"演示通过"必须走完四级证据阶梯（用 sessionDemoVerify 逐级核）。',
   });
 
+  // MCP 与 CLI 共用同一证据观察路径；不从调用方 args 接收事实证明。
+  const observed = await collectWorkspaceEvidence({
+    cwd, sessionId, identityVerified: trusted?.ok === true, harnessHome: ctx.harnessHome,
+    sessionsRoot: ctx.sessionsRoot, packageRoot: PACKAGE_ROOT, otherChecks: checks,
+    probes: ctx.workspaceProbes, probeRequested, probeConfirmed, probeId,
+  });
+  if (observed.invalidArgs !== undefined) return invalidOutcome(observed.invalidArgs);
+  checks.splice(0, checks.length, ...mergeWorkspaceChecks(checks, observed));
+  probePlan = observed.probePlan;
+  probeReceipt = observed.probeReceipt;
+  probeExecuted = observed.probeExecuted;
+  notes.push(...observed.notes);
+
   const verdict = judgePreflight(checks);
+  // Create an in-memory run capability only when all hard prerequisites are independently observed.
+  // Rechecking after MCP restart produces a new plan; caller-supplied runId cannot recreate this record.
+  if (taskProfile === 'demo' && verdict.mayOpenWindow && planned.ok && trusted?.ok === true) {
+    ctx.demoRuns.registerPlan({ runId: planned.plan.runId, cwd: planned.plan.cwd, filePath: planned.plan.filePath, content: planned.plan.content, dispatcherSessionId: trusted.sessionId });
+  }
   const stateCounts: Partial<Record<string, number>> = {};
   for (const check of checks) stateCounts[check.state] = (stateCounts[check.state] ?? 0) + 1;
 
@@ -1840,12 +1947,20 @@ async function toolSessionFirstRunCheck(args: Record<string, unknown>, ctx: Tool
     {
       schema: 'swarmops.firstrun-check/1',
       version: SERVER_VERSION,
+      candidateIdentity: serverCandidateIdentity(),
       cwd,
       sessionId: sessionId ?? null,
+      taskProfile,
+      workspaceProbe: probePlan === null ? null : {
+        id: probePlan.id, path: probePlan.path, bytes: probePlan.bytes,
+        writeSet: [probePlan.path], executed: probeExecuted, receipt: probeReceipt,
+        confirmationRequired: probeReceipt === null,
+        retention: '保留专用探针，不自动删除；清理另授权',
+      },
       checks,
       stateCounts,
       verdict,
-      demoPlan: planned.ok
+      demoPlan: taskProfile === 'demo' && planned.ok
         ? {
           runId: planned.plan.runId,
           dir: planned.plan.dir,
@@ -1857,14 +1972,20 @@ async function toolSessionFirstRunCheck(args: Record<string, unknown>, ctx: Tool
         : null,
       launcher: {
         runtime: launcher.runtime,
+        shell: launcher.shell,
+        shellRequirement: launcher.shellRequirement,
+        env: launcher.env,
+        argv: launcher.argv,
         executable: launcher.executable,
         cliJs: launcher.cliJs,
         watchPrefix: launcher.watchPrefix,
+        watchSuffix: launcher.watchSuffix,
         envKeys: Object.keys(launcher.env).sort(),
       },
       notes: [
         ...notes,
-        '本工具只读：不建目录、不写文件、不开窗、不改宿主。',
+        probeExecuted ? '本次已按确认计划创建并回读专用探针；不覆盖、不删除，不开窗、不改宿主。'
+          : '本次检查未写探针：不建目录、不写文件、不开窗、不改宿主。',
         'verdict.mayOpenWindow=false 时禁止继续开窗（缺前置/无法核实都不开）。',
       ],
       rendered: renderPreflightChecks(checks),
@@ -1872,7 +1993,11 @@ async function toolSessionFirstRunCheck(args: Record<string, unknown>, ctx: Tool
     null,
     2,
   );
-  return { ok: true, isError: false, outcome: 'executed', text, groupKey: sanitizeGroupKey(cwd), targetCwd: cwd };
+  return {
+    ok: true, isError: false,
+    outcome: args['dry_run'] === true || (probeRequested && !probeConfirmed) ? 'dry_run' : 'executed',
+    text, groupKey: sanitizeGroupKey(cwd), targetCwd: cwd,
+  };
 }
 
 /**
@@ -1892,6 +2017,13 @@ async function toolSessionDemoVerify(args: Record<string, unknown>, ctx: ToolCon
   if (!planned.ok) {
     return invalidOutcome(`sessionDemoVerify：${planned.reason}`);
   }
+  const registeredRun = ctx.demoRuns.get(runId, cwd);
+  if (registeredRun === null) {
+    return invalidOutcome('sessionDemoVerify：runId/cwd 没有当前 MCP 进程签发的有效计划；重启后的旧计划不可继续验证。');
+  }
+  if (registeredRun.workerSessionId === null || registeredRun.promptRequestId === null) {
+    return invalidOutcome('sessionDemoVerify：当前计划尚未绑定 worker 与 sessionPrompt 尝试；不得从调用方自报补受理。');
+  }
   // runId 必须与"按同一规则重算的形态"一致；不要求等于新生成的 plan.runId（那会每次不同），
   // 但必须是合法形态，且路径必须落在 demo 子目录下——防止用 `..` 之类读到别处。
   let filePath: string;
@@ -1904,6 +2036,9 @@ async function toolSessionDemoVerify(args: Record<string, unknown>, ctx: ToolCon
     );
   }
 
+  if (registeredRun.filePath !== filePath) {
+    return invalidOutcome('sessionDemoVerify：注册计划落点与固定 runId 路径不一致；拒绝回读非计划路径。');
+  }
   let content: string;
   try {
     content = readFileSync(filePath, 'utf8');
@@ -1914,37 +2049,82 @@ async function toolSessionDemoVerify(args: Record<string, unknown>, ctx: ToolCon
     );
   }
 
-  const num = (key: string): number | null => {
-    const value = args[key];
-    return typeof value === 'number' && Number.isFinite(value) ? value : null;
-  };
-  const workerTurnStartMs = num('workerTurnStartMs');
-  const frozenAfterSeq = num('frozenAfterSeq');
-  const turnEndSeq = num('turnEndSeq');
-  const turnEndKindRaw = reqString(args, 'turnEndKind');
-  const turnEndKind = turnEndKindRaw === 'completed' || turnEndKindRaw === 'aborted' || turnEndKindRaw === 'error'
-    ? turnEndKindRaw
-    : null;
-  const deliveryRaw = reqString(args, 'deliveryState');
-  const deliveryState = deliveryRaw === 'accepted' || deliveryRaw === 'unknown' || deliveryRaw === 'rejected'
-    ? deliveryRaw
-    : null;
-  const workerSessionId = reqString(args, 'workerSessionId');
-  const watcherJobId = reqString(args, 'watcherJobId');
+  // worker/request/冻结游标/终态均从本进程记录与该会话原始日志回取；忽略同名调用方自报参数。
+  const frozenAfterSeq = registeredRun.frozenAfterSeq;
+  const deliveryState = registeredRun.deliveryState;
+  const workerSessionId = registeredRun.workerSessionId;
+  const reportedWatcherJobId = reqString(args, 'watcherJobId');
+  let workerTurnStartMs: number | null = null;
+  let turnEndSeq: number | null = null;
+  let turnEndKind: 'completed' | 'aborted' | 'error' | null = null;
+  let independentCorrelation: import('../core/firstrun.js').DemoEvidenceRecord['independentCorrelation'] = null;
+  let promptMatch: ReturnType<typeof findPromptMessageEvent> | null = null;
+  let turnEvidence: ReturnType<typeof inspectPromptTurn> | null = null;
+  try {
+    if (frozenAfterSeq !== null && registeredRun.promptContentSha256 !== null) {
+      const events = await readSessionEvidence(ctx.sessionsRoot, workerSessionId, planned.plan.cwd);
+      promptMatch = findPromptMessageEvent(events, frozenAfterSeq, registeredRun.promptContentSha256);
+      if (promptMatch.ok && promptMatch.seq !== null) {
+        turnEvidence = inspectPromptTurn(events, frozenAfterSeq, promptMatch.seq);
+        if (turnEvidence.ok && turnEvidence.turnStartMs !== null && turnEvidence.turnEndSeq !== null && turnEvidence.turnEndKind !== null) {
+          workerTurnStartMs = turnEvidence.turnStartMs;
+          turnEndSeq = turnEvidence.turnEndSeq;
+          turnEndKind = turnEvidence.turnEndKind;
+          independentCorrelation = {
+            source: 'independent-readback', runId, cwd: planned.plan.cwd, workerSessionId,
+            frozenAfterSeq, turnEndSeq, turnEndKind, firstTurnEndAfterFreeze: turnEvidence.firstTurnEndAfterFreeze,
+          };
+        }
+      }
+    }
+  } catch {
+    // A torn/missing log or native dependency failure yields no independent correlation, never a caller-report fallback.
+  }
 
-  const plan = { ...planned.plan, runId, filePath };
+  const watcherSessionId = reqString(args, 'watcherSessionId');
+  let watcherProof: ReturnType<typeof inspectWatcherEvidence> = { ok: false, reason: 'watcherSessionId 未提供；作业 id 自报不能补关联。' };
+  let independentWatcherCorrelation: import('../core/firstrun.js').DemoEvidenceRecord['independentWatcherCorrelation'] = null;
+  if (watcherSessionId !== undefined && independentCorrelation !== null && registeredRun.acceptedAt !== null
+    && turnEndSeq !== null && turnEndKind !== null && frozenAfterSeq !== null && turnEvidence?.turnEndMs != null) {
+    try {
+      const dispatcherEvents = await readSessionEvidence(ctx.sessionsRoot, registeredRun.dispatcherSessionId, planned.plan.cwd);
+      const watcherEvents = await readSessionEvidence(ctx.sessionsRoot, watcherSessionId, planned.plan.cwd);
+      const sessionDir = locateSessionDir(ctx.sessionsRoot, workerSessionId);
+      watcherProof = inspectWatcherEvidence({
+        dispatcherEvents, watcherEvents, watcherSessionId, workerSessionId,
+        command: frozenWatcherCommand(ctx, sessionDir, workerSessionId, registeredRun.cwd, frozenAfterSeq),
+        frozenAfterSeq, turnEndSeq, turnEndKind, acceptedAt: registeredRun.acceptedAt, turnEndMs: turnEvidence.turnEndMs,
+      });
+      if (watcherProof.ok && (reportedWatcherJobId === undefined || reportedWatcherJobId === watcherProof.jobId)) {
+        independentWatcherCorrelation = { ...independentCorrelation, watcherJobId: watcherProof.jobId };
+      } else if (watcherProof.ok) {
+        watcherProof = { ok: false, reason: 'reported watcherJobId 与原生作业结果冲突，不升级。' };
+      }
+    } catch {
+      watcherProof = { ok: false, reason: '无法独立读取 dispatcher/watcher 绑定日志；不从自报补证。' };
+    }
+  }
+  const observedFields: Record<string, unknown> = { workerSessionId, frozenAfterSeq, turnEndSeq, turnEndKind, deliveryState, workerTurnStartMs };
+  const reportedConflicts = Object.keys(observedFields).filter(key => args[key] !== undefined && args[key] !== observedFields[key]);
+  if (reportedConflicts.length > 0) {
+    independentCorrelation = null;
+    independentWatcherCorrelation = null;
+  }
+  const plan = { ...planned.plan, runId, filePath, content: registeredRun.content };
   const artifact = verifyDemoArtifact({ plan, actualPath: filePath, content, workerTurnStartMs });
   const ladder = buildEvidenceLadder({
     runId,
     cwd: planned.plan.cwd,
-    workerSessionId: workerSessionId ?? null,
-    watcherJobId: watcherJobId ?? null,
+    workerSessionId,
+    watcherJobId: watcherProof.ok ? watcherProof.jobId : reportedWatcherJobId ?? null,
     frozenAfterSeq,
     turnEndSeq,
     turnEndKind,
     deliveryState,
     artifactVerified: artifact.ok,
-    mainWindowReadBack: true, // 本工具**就是**主窗侧从磁盘回读；worker 自报不参与
+    mainWindowReadBack: true,
+    independentCorrelation,
+    independentWatcherCorrelation,
   });
 
   const text = JSON.stringify(
@@ -1964,6 +2144,23 @@ async function toolSessionDemoVerify(args: Record<string, unknown>, ctx: ToolCon
       evidence: {
         claimable: ladder.claimable,
         canClaimVerified: ladder.canClaimVerified,
+        correlationState: ladder.correlationState,
+        workerCorrelationState: ladder.workerCorrelationState,
+        watcherCorrelationState: ladder.watcherCorrelationState,
+        observed: {
+          workerSessionId, requestId: registeredRun.promptRequestId, promptContentSha256: registeredRun.promptContentSha256,
+          frozenAfterSeq, deliveryState, acceptedAt: registeredRun.acceptedAt,
+          promptMessage: promptMatch === null ? { ok: false, reason: 'log not read' } : promptMatch,
+          firstTurnAfterFreeze: turnEvidence === null ? null : turnEvidence,
+          turnEndSeq, turnEndKind, workerTurnStartMs, watcherSessionId: watcherSessionId ?? null,
+          watcherProof, reportedConflicts,
+        },
+        reported: {
+          watcherJobId: reportedWatcherJobId ?? null,
+          fields: Object.fromEntries(Object.keys(observedFields).map(key => [key,
+            typeof args[key] === 'string' || typeof args[key] === 'number' ? args[key] : null])),
+        },
+        trustBoundary: '受理/requestId/原冻结值来自本进程真实投递记录；worker 的精确 prompt 与首个终态从原始日志读取。watcherSessionId 只是查找线索，必须另核 dispatcher 的原生 subagent 结果、watcher 的精确后台命令、原生 job_output 完成记录与匹配的 RELAY 终态。任一缺证或自报冲突均不升级；MCP 重启不恢复旧运行，不补受理、不自动重投。此边界不是防本机管理员篡改日志的安全隔离。',
         steps: ladder.steps,
         warnings: ladder.warnings,
       },
@@ -2016,10 +2213,15 @@ async function toolSessionDoctor(_args: Record<string, unknown>, ctx: ToolContex
         // 供调度方交给独立 watcher（OB2.4）：不靠模型猜安装路径
         schema: launcher.schema,
         runtime: launcher.runtime,
+        shell: launcher.shell,
+        shellRequirement: launcher.shellRequirement,
+        env: launcher.env,
+        argv: launcher.argv,
         executable: launcher.executable,
         cliJs: launcher.cliJs,
         envKeys: Object.keys(launcher.env).sort(),
         watchPrefix: launcher.watchPrefix,
+        watchSuffix: launcher.watchSuffix,
         reason: launcher.reason,
       },
       registration: {
@@ -2286,6 +2488,8 @@ export async function main(): Promise<void> {
     profileDir: runtimeCtx.profileDir.path,
     remoteEvents,
     runtime: runtimeCtx,
+    workspaceProbes: new WorkspaceProbeRegistry(),
+    demoRuns: new DemoRunRegistry(),
   };
 
   await reportStartupDiagnostics(runtimeCtx);

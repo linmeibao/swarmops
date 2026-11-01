@@ -204,6 +204,67 @@ test('OB3.4 产物核验四项：路径/内容/时间/哈希，任一不满足�
   rmSync(dir, { recursive: true, force: true });
 });
 
+/* ============ A03.3 P1-W：仅编辑的静态测试候选，未运行 ============ */
+
+test('P1-W 规划成功不证明目录存在/可写/宿主已添加或 skill 消费来源', { skip: !typeStripping }, async () => {
+  const fr = await loadFirstRun();
+  const missing = join(REPO_ROOT, 'tmp', `ob3-not-created-p1w-${process.pid}-${Date.now()}`);
+  assert.equal(existsSync(missing), false);
+  const planned = fr.planDemoRun({ cwd: missing, now: FIXED_NOW, random: () => 'p1wabc' });
+  assert.equal(planned.ok, true, '不存在的 cwd 仍可规划，这不是可用性证明');
+  const checks = fr.buildWorkspacePreflightChecks(missing, planned);
+  const byId = new Map(checks.map((item) => [item.id, item]));
+  assert.equal(byId.get('workspace-plan').state, 'static-ok');
+  assert.equal(byId.get('workspace-directory').state, 'missing-prerequisite');
+  for (const id of ['workspace', 'workspace-registration', 'bundled-skill-consumption']) {
+    assert.equal(byId.get(id).state, 'unverifiable', `${id} 缺证不得变绿`);
+  }
+  assert.equal(fr.judgePreflight(checks).mayOpenWindow, false);
+  assert.equal(existsSync(missing), false, '计划和 stat 均不得建目录或写探针');
+  const existing = fr.buildWorkspacePreflightChecks(REPO_ROOT, fr.planDemoRun({ cwd: REPO_ROOT }));
+  assert.equal(existing.find((item) => item.id === 'workspace-directory').state, 'static-ok');
+  assert.equal(existing.find((item) => item.id === 'workspace').state, 'unverifiable');
+  assert.equal(fr.judgePreflight(existing).mayOpenWindow, false, '目录存在也不能顶替未证项');
+  const file = join(REPO_ROOT, 'src', 'cli.ts');
+  const nonDirectory = fr.buildWorkspacePreflightChecks(file, fr.planDemoRun({ cwd: file }));
+  assert.equal(nonDirectory.find((item) => item.id === 'workspace-directory').state, 'missing-prerequisite');
+});
+
+test('P1-W 当前身份逐项匹配，next 不回退成实跑，缺 effort 保留未证', { skip: !typeStripping }, async () => {
+  const fr = await loadFirstRun();
+  const route = { provider: 'fixture-provider', model: 'fixture-model', reasoningEffort: 'high' };
+  const sessions = [
+    { sessionId: 'other', cwd: REPO_ROOT, modelSelection: { lastUsed: route } },
+    { sessionId: 'current', cwd: REPO_ROOT, modelSelection: { next: route } },
+  ];
+  const context = (patch = {}) => fr.resolveTrustedSessionContext({ sessions, cwd: REPO_ROOT, sessionId: 'current', ...patch });
+  assert.equal(context({ sessionId: null }).code, 'NO_IDENTITY');
+  assert.equal(context({ sessionId: 'missing' }).code, 'SESSION_NOT_FOUND');
+  assert.equal(context({ cwd: join(REPO_ROOT, 'wrong-root') }).code, 'CWD_MISMATCH');
+  const nextOnly = context();
+  assert.equal(nextOnly.ok, true);
+  assert.equal(nextOnly.model, null, '不拿列表首条，也不把 next 当实跑');
+  assert.match(nextOnly.modelGap, /next.*配置意图/);
+  const lastUsed = context({ sessions: [{ sessionId: 'current', cwd: REPO_ROOT, modelSelection: { lastUsed: route } }] });
+  assert.deepEqual(lastUsed.model, { ...route, source: 'session/list modelSelection.lastUsed（上一轮真实路由，非当前可达性证明）' });
+  const noEffort = context({ sessions: [{ sessionId: 'current', cwd: REPO_ROOT, modelSelection: { lastUsed: { provider: 'p', model: 'm' }, next: route } }] });
+  assert.equal(noEffort.model, null, '缺 effort 不用 next 补齐');
+});
+
+test('P1-W CLI/MCP 消费同一保守工作区检查，显式模型不绕过身份项', () => {
+  const cli = readFileSync(join(REPO_ROOT, 'src', 'cli.ts'), 'utf8');
+  const server = readFileSync(join(REPO_ROOT, 'src', 'mcp', 'server.ts'), 'utf8');
+  assert.ok(cli.includes('buildWorkspacePreflightChecks(cwd, planned)'));
+  assert.ok(server.includes('buildWorkspacePreflightChecks(cwd, planned)'));
+  // CLI 也从 session/list 定向核身份：可核才 static-ok，核不到才 unverifiable；显式模型不得绕过这一项。
+  assert.ok(cli.includes("id: 'current-identity', label: '当前调用会话身份与 cwd', state: trusted?.ok === true ? 'static-ok' : 'unverifiable'"));
+  const block = server.slice(server.indexOf('async function toolSessionFirstRunCheck('), server.indexOf('async function toolSessionDemoVerify('));
+  assert.ok(block.includes("id: 'current-identity'"));
+  assert.ok(block.indexOf('await ctx.sessions.sessionList()') < block.indexOf('let route:'));
+  assert.ok(!block.includes("id: 'workspace',\n    label: '工作区可写且落点唯一"));
+  assert.ok(block.includes("state: trusted?.ok === true ? 'static-ok' : 'unverifiable'"));
+});
+
 /* ============ OB3.3：前置检查与授权说明 ============ */
 
 test('OB3.3 前置四态：缺前置与无法核实都不开窗；not-run 只是"没跑过"，不阻塞', { skip: !typeStripping }, async () => {
@@ -231,8 +292,10 @@ test('OB3.3 前置四态：缺前置与无法核实都不开窗；not-run 只是
   ]);
   assert.equal(unknown.verdict, 'unknown');
   assert.equal(unknown.mayOpenWindow, false, '无法核实不等于可用，也不自动开窗');
-  assert.equal(unknown.requiresUserOverride, true);
-  assert.match(unknown.summary, /需你就这几项显式授权/u);
+  assert.equal(unknown.requiresUserOverride, false, '授权不能替代核验');
+  assert.equal(unknown.requiresEvidence, true);
+  assert.match(unknown.summary, /补齐证据后重新检查/u);
+  assert.doesNotMatch(unknown.summary, /显式授权/u);
 
   // 四态词汇必须齐（可见/静态检查通过/缺前置/无法核实/未跑过/演示通过）。
   assert.deepEqual(
@@ -333,6 +396,13 @@ test('OB3.5 证据阶梯不跳级：只 accepted / 只 completed / 缺看守 / �
     mainWindowReadBack: true,
   };
 
+  // 可信回取层的合成夹具；不是对当前 MCP 独立关联能力的证明。
+  base.independentCorrelation = {
+    source: 'independent-readback', runId: base.runId, cwd: base.cwd,
+    workerSessionId: base.workerSessionId, watcherJobId: base.watcherJobId,
+    frozenAfterSeq: base.frozenAfterSeq, turnEndSeq: base.turnEndSeq, turnEndKind: base.turnEndKind,
+    firstTurnEndAfterFreeze: true,
+  };
   const full = fr.buildEvidenceLadder(base);
   assert.equal(full.claimable, 'verified-pass');
   assert.equal(full.canClaimVerified, true);
@@ -364,7 +434,7 @@ test('OB3.5 证据阶梯不跳级：只 accepted / 只 completed / 缺看守 / �
 
   // 终态没有落在冻结游标之后（核到了上一轮）
   const stale = fr.buildEvidenceLadder({ ...base, frozenAfterSeq: 18 });
-  assert.equal(stale.claimable, 'candidate-delivery');
+  assert.equal(stale.claimable, 'accepted', '原冻结区间错位时第二级即阻断，不能停在候选交付');
   assert.ok(stale.warnings.some((w) => w.includes('没有落在冻结游标之后')));
 
   // aborted / error 都不是交付通过，也不自动恢复
@@ -531,8 +601,10 @@ test('OB3.1 有 commands 服务时直接注册 /swarmops（不新增 exports 子
   assert.equal(registered.length, 1);
   const definition = registered[0];
   assert.equal(definition.name, 'swarmops');
-  assert.match(definition.description, /只检查与解释，不开窗、不写文件、不改权限/u);
-  assert.deepEqual(definition.input, { hint: '[check|guide]' });
+  // 2026-10-31 改造后：命令元数据以 SwarmOps 为唯一主语，并把"交接不开窗"写清。
+  assert.match(definition.description, /SwarmOps/u);
+  assert.match(definition.description, /交接本身不开窗、不投递、不改权限/u);
+  assert.deepEqual(definition.input, { hint: '<要做的活>' });
   assert.equal(typeof definition.handler, 'function');
   // 命名必须满足宿主 parseCommand 的 ^[a-z][a-z0-9_-]*$
   assert.match(definition.name, /^[a-z][a-z0-9_-]*$/u);
@@ -611,10 +683,12 @@ test('OB3.1 /swarmops check 的输出：报真实上下文与 skill 真实可读
   assert.match(guide.text, /不是文件系统沙箱/u);
   assert.match(guide.text, /不执行 init/u);
 
-  // 未知子命令：error 结果（不抛）。
+  // 2026-10-31 契约变更：自由文本不再是"未知子命令"，而是交接需求。
+  // 这条 fixture 的 agent 没有 followup，所以交接必然失败——但结果必须是
+  // 可读的 error、明确"没有交出去"，绝不把异常抛给宿主。
   const bad = await handler({ ...invocation, rawInput: 'whatever' });
   assert.equal(bad.kind, 'error');
-  assert.match(bad.text, /可用：\/swarmops check/u);
+  assert.match(bad.text, /没有交出去/u);
 
   // 上下文缺失（宿主没给 agent.session）：仍然成功返回，但把"拿不到"说清楚。
   const bare = await handler({ rawInput: '', agent: undefined, attachments: [], signal: new AbortController().signal });

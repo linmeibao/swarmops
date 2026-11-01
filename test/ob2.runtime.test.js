@@ -17,7 +17,8 @@
 //   OB2.8 重复注册只读检测；文件不可读与"没有条目"必须分开。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -260,29 +261,90 @@ test('OB2.3 注册条目：不再写裸 node；含 ELECTRON_RUN_AS_NODE 与宿�
   assert.ok(quoted.includes("E:\\O''Brien\\server.js"));
 });
 
-test('OB2.4 launcher 载荷：四样齐全，空格/中文路径可正确引用', { skip: !typeStripping }, async () => {
+test('OB2.4 launcher：明确 PowerShell 7.3+，字面量引用与结构化 argv（仅候选，不执行命令）', { skip: !typeStripping }, async () => {
   const { resolveRuntimeContext, buildLauncherPayload, quoteArgForShell } = await loadRuntime();
+  const exe = "E:\\O'Brien $host\\DSH Desktop.exe";
+  const cli = 'E:\\共享 目录\\$(not-code)\\cli.js';
   const ctx = resolveRuntimeContext({
     env: { APPDATA: join(SCRATCH_ROOT, 'launcher', 'appdata'), DSH_HOME: join(SCRATCH_ROOT, 'launcher', 'harness') },
-    launch: { executable: 'E:\\soft\\DSH Desktop\\DSH Desktop.exe', electron: true },
+    launch: { executable: exe, electron: true },
   });
-  const payload = buildLauncherPayload(ctx, 'E:\\共享 目录\\swarmops\\dist\\cli.js', '0.1.5');
-
+  // 故意含单双引号、$、子表达式、分号、换行与反引号；只断言命令文本，不启动 shell。
+  ctx.launch.env.DSH_PROFILE = 'a\'b" $env:PATH $(Write-Output bad);`\n中文';
+  const payload = buildLauncherPayload(ctx, cli, '0.1.5', 'powershell');
+  const ps = (value) => quoteArgForShell(value, 'powershell');
   assert.equal(payload.schema, 'swarmops.launcher/1');
-  // 四样：可执行文件、CLI 绝对路径、必要非敏感环境、参数边界（watch 前缀）
-  assert.equal(payload.executable, 'E:\\soft\\DSH Desktop\\DSH Desktop.exe');
-  assert.equal(payload.cliJs, 'E:\\共享 目录\\swarmops\\dist\\cli.js');
+  assert.equal(payload.shell, 'powershell');
+  assert.match(payload.shellRequirement, /7\.3/);
+  assert.equal(payload.executable, exe);
   assert.equal(payload.env.ELECTRON_RUN_AS_NODE, '1');
-  assert.match(payload.watchPrefix, / watch$/);
-  // 空格路径必须被引用，否则命令行会被拆成两个参数。
-  assert.ok(payload.watchPrefix.includes('"E:\\soft\\DSH Desktop\\DSH Desktop.exe"'));
-  assert.ok(payload.watchPrefix.includes('"E:\\共享 目录\\swarmops\\dist\\cli.js"'));
+  assert.deepEqual(payload.argv, [cli, 'watch']);
+  assert.ok(payload.watchPrefix.includes("$PSVersionTable.PSVersion -lt [version]'7.3'"));
+  assert.ok(payload.watchPrefix.includes("$PSNativeCommandArgumentPassing = 'Standard';"));
+  assert.ok(payload.watchPrefix.includes(`$env:DSH_PROFILE = ${ps(ctx.launch.env.DSH_PROFILE)};`));
+  assert.ok(payload.watchPrefix.includes(`& ${ps(exe)} @args | Out-Host }`), 'native 进程必须经管道等待完整输出');
+  assert.ok(payload.watchPrefix.endsWith(`${ps(cli)} 'watch'`));
+  assert.equal(payload.watchSuffix, '; exit $LASTEXITCODE', '正式后台命令必须保留 native 退出码');
+  assert.ok(payload.watchPrefix.includes('$PSNativeCommandUseErrorActionPreference = $false;'));
+  assert.equal(ps(''), "''", '空串不能丢失 argv 边界');
+  assert.equal(ps("O'Brien"), "'O''Brien'");
+  assert.equal(ps('a"b'), "'a\"b'", 'PS 单引号内双引号原样，不用反斜杠转义');
+  assert.equal(ps('$x $(Get-Date);`'), "'$x $(Get-Date);`'");
+  assert.equal(ps('C:\\with space\\'), "'C:\\with space\\'");
+  assert.throws(() => ps('bad\0arg'), /NUL/);
+  ctx.launch.env['BAD;KEY'] = 'x';
+  assert.throws(() => buildLauncherPayload(ctx, cli, '0.1.5', 'powershell'), /环境键非法/);
+});
 
-  // 无空格无特殊字符的路径不加引号（可读性）。
-  assert.equal(quoteArgForShell('C:\\plain\\node.exe'), 'C:\\plain\\node.exe');
-  assert.equal(quoteArgForShell('C:\\with space\\x.exe'), '"C:\\with space\\x.exe"');
-  // 内层双引号被转义，不会截断命令。
-  assert.equal(quoteArgForShell('a"b'), '"a\\"b"');
+test('SO-03 PowerShell launcher waits for native stdout and propagates the exact exit code', { skip: !typeStripping }, async (t) => {
+  const pwsh = process.env.SWARMOPS_TEST_PWSH ?? 'E:\\soft\\PowerShell\\pwsh.exe';
+  if (!existsSync(pwsh)) { t.skip('PowerShell 7.3+ executable is unavailable; no live wait claim'); return; }
+  const { resolveRuntimeContext, buildLauncherPayload, quoteArgForShell } = await loadRuntime();
+  const ctx = resolveRuntimeContext({ env: cleanEnv(), launch: { executable: pwsh, electron: false } });
+  const script = join(scratch('relay-wait'), 'delayed-exit.ps1');
+  writeFileSync(script, "[Console]::WriteLine('RELAY_BEGIN fixture'); Start-Sleep -Milliseconds 350; [Console]::WriteLine('RELAY_END fixture'); exit 7\n", 'utf8');
+  const launcher = buildLauncherPayload(ctx, script, '0.2.0', 'powershell');
+  const args = ['--fixture', 'quote with spaces'];
+  const command = [launcher.watchPrefix, ...args.map(value => quoteArgForShell(value, 'powershell'))].join(' ') + launcher.watchSuffix;
+  const started = Date.now();
+  const run = spawnSync(pwsh, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command], {
+    cwd: REPO_ROOT, encoding: 'utf8', timeout: 10_000, windowsHide: true,
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(run.error, undefined, run.error?.message);
+  assert.equal(run.signal, null);
+  assert.equal(run.status, 7, `launcher must preserve native exit 7; stderr=${run.stderr}`);
+  assert.match(run.stdout, /RELAY_BEGIN fixture/u);
+  assert.match(run.stdout, /RELAY_END fixture/u);
+  assert.ok(elapsed >= 300, `launcher returned before native child finished (${elapsed}ms)`);
+});
+
+test('OB2.4 非 Windows launcher 明确 POSIX sh，不混入 PowerShell 赋值或调用运算符', { skip: !typeStripping }, async () => {
+  const { resolveRuntimeContext, buildLauncherPayload, quoteArgForShell } = await loadRuntime();
+  const ctx = resolveRuntimeContext({ env: {}, launch: { executable: '/opt/DSH Desktop/dsh', electron: true } });
+  ctx.launch.env.DSH_PROFILE = "O'Brien $x $(not-code)";
+  const cli = '/opt/共享 目录/cli.js';
+  const payload = buildLauncherPayload(ctx, cli, '0.1.5', 'posix-sh');
+  assert.equal(payload.shell, 'posix-sh');
+  assert.equal(payload.watchSuffix, '', 'POSIX 原生命令自然保留退出码，不混入 PowerShell 结尾');
+  assert.deepEqual(payload.argv, [cli, 'watch']);
+  assert.match(payload.watchPrefix, /^env /);
+  assert.ok(payload.watchPrefix.includes(quoteArgForShell(`DSH_PROFILE=${ctx.launch.env.DSH_PROFILE}`, 'posix-sh')));
+  assert.equal(quoteArgForShell("O'Brien", 'posix-sh'), "'O'\"'\"'Brien'");
+  assert.ok(!payload.watchPrefix.includes('$env:'));
+  assert.ok(!payload.watchPrefix.includes('$PSNativeCommandArgumentPassing'));
+  const automatic = buildLauncherPayload(ctx, cli, '0.1.5');
+  assert.equal(automatic.shell, process.platform === 'win32' ? 'powershell' : 'posix-sh');
+});
+
+test('OB2.4 CLI 消费载荷的 shell 与 argv，不在消费侧猜 PowerShell', () => {
+  const cli = readFileSync(join(REPO_ROOT, 'src', 'cli.ts'), 'utf8');
+  assert.ok(cli.includes('quoteArgForShell(value, launcher.shell)'));
+  assert.ok(cli.includes('const argv = [...launcher.argv, ...watchArgs]'));
+  assert.ok(cli.includes('+ launcher.watchSuffix'), '完整命令不得漏掉退出码结尾');
+  assert.ok(cli.includes('{ ...launcher, argv, command }'));
+  assert.ok(cli.includes('目标 shell：${launcher.shellRequirement}'));
+  assert.ok(cli.includes("launcher.shell === 'powershell'"));
 });
 
 test('OB2.8 重复注册检测：只读；"没有条目"与"无法核实"必须分开', { skip: !typeStripping }, async () => {

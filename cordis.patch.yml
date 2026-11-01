@@ -91,12 +91,13 @@
               process.getBuiltinModule('node:path').dirname(
                 process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('swarmops/package.json')
               ), 'dist', 'mcp', 'server.js')
-        env:
-          # Electron 二进制只有在 Node 模式下才是 node；缺它会静默 exit 0。
-          ELECTRON_RUN_AS_NODE: '1'
-          # 宿主注入的定位值（子进程默认拿不到，必须显式传回）。
-          DSH_HOME: !!js process.env.DSH_HOME
-          DSH_PROFILE: !!js process.env.DSH_PROFILE
-          DSH_PROFILE_DIR: !!js process.env.DSH_PROFILE_DIR
-          # OB3.2：主会话锚点（**不是**每次调用的调用方身份）。用法见上方注释第 5 条。
-          DSH_SESSION_ID: !!js process.env.DSH_SESSION_ID
+        # 只传存在的字符串定位值；undefined 不符合 MCP client 的 env schema。
+        # Electron 必须 Node 模式；DSH_SESSION_ID 仅为主会话锚点，不是调用方身份。
+        env: !!js |-
+          Object.fromEntries(Object.entries({
+            ELECTRON_RUN_AS_NODE: '1',
+            DSH_HOME: process.env.DSH_HOME,
+            DSH_PROFILE: process.env.DSH_PROFILE,
+            DSH_PROFILE_DIR: process.env.DSH_PROFILE_DIR,
+            DSH_SESSION_ID: process.env.DSH_SESSION_ID
+          }).filter(([, value]) => typeof value === 'string'))

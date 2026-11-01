@@ -609,19 +609,29 @@ export interface LauncherPayload {
   cliJs: string;
   /** 包版本 */
   version: string;
-  /** 直接可复制执行的 watch 命令前缀（已按 shell 规则引用，空格/中文路径安全） */
+  /** 命令文本的目标 shell；不能把 Windows 文本交给 cmd 或 POSIX shell */
+  shell: 'powershell' | 'posix-sh';
+  shellRequirement: string;
+  /** 结构化 argv（不含 executable，供无 shell 的消费者直接使用） */
+  argv: string[];
+  /** watch 命令前缀；PowerShell 通过管道等待 native 进程，参数追加在前缀之后。 */
   watchPrefix: string;
+  /** 正式后台命令结尾；PowerShell 保留 native 退出码并退出该专用作业 shell。 */
+  watchSuffix: string;
   /** 为什么这样选 */
   reason: string;
   warnings: string[];
 }
 
-/** Windows cmd/PowerShell 安全的参数引用：含空格或特殊字符时用双引号包裹并转义内层双引号 */
-export function quoteArgForShell(value: string): string {
-  if (value === '') return '""';
-  if (!/[\s"'`$&|<>^()%!,;=]/.test(value)) return value;
-  // PowerShell 接受 "" 表示内层引号；cmd 亦以 "" 转义。统一用反斜杠转义的双引号更稳。
-  return `"${value.replace(/"/g, '\\"')}"`;
+/** 始终使用字面量引用；不把反斜杠当成 PowerShell 转义，不展开 $ / 子表达式。 */
+export function quoteArgForShell(
+  value: string,
+  shell: LauncherPayload['shell'] = process.platform === 'win32' ? 'powershell' : 'posix-sh',
+): string {
+  if (value.includes('\0')) throw new TypeError('launcher 参数不能含 NUL');
+  return shell === 'powershell'
+    ? `'${value.replace(/'/g, "''")}'`
+    : `'${value.replace(/'/g, "'\"'\"'")}'`;
 }
 
 /**
@@ -632,11 +642,31 @@ export function buildLauncherPayload(
   ctx: RuntimeContext,
   cliJs: string,
   version: string,
+  shell: LauncherPayload['shell'] = process.platform === 'win32' ? 'powershell' : 'posix-sh',
 ): LauncherPayload {
-  const envPrefix = Object.entries(ctx.launch.env)
-    .map(([key, value]) => `${key}=${quoteArgForShell(value)}`)
-    .join(' ');
-  const parts = [quoteArgForShell(ctx.launch.executable), quoteArgForShell(cliJs)];
+  const quote = (value: string) => quoteArgForShell(value, shell);
+  const envEntries = Object.entries(ctx.launch.env);
+  for (const [key] of envEntries) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new TypeError('launcher 环境键非法');
+  }
+  const argv = [cliJs, 'watch'];
+  // PowerShell 7.3+ Standard 保留传给 native executable 的空串和内嵌双引号。
+  // 旧 PowerShell 的 legacy native argv 会吞引号；必须显式拒绝，不承诺 cmd 兼容。
+  const prefix = shell === 'powershell'
+    ? [
+      `if ($PSVersionTable.PSVersion -lt [version]'7.3') { throw 'launcher requires PowerShell 7.3+' };`,
+      `$PSNativeCommandArgumentPassing = 'Standard';`,
+      ...envEntries.map(([key, value]) => `$env:${key} = ${quote(value)};`),
+    ].join(' ')
+    : ['env', ...envEntries.map(([key, value]) => quote(`${key}=${value}`))].join(' ');
+  const parts = [ctx.launch.executable, ...argv].map(quote);
+  // GUI-subsystem Electron binaries may outlive a bare PowerShell native call.
+  // A pipeline waits for process/output completion. Keep the prefix non-exiting
+  // for inspection/interactive callers; the full background command adds suffix.
+  const watchPrefix = shell === 'powershell'
+    ? `${prefix} & { $PSNativeCommandUseErrorActionPreference = $false; $global:LASTEXITCODE = 1; & ${quote(ctx.launch.executable)} @args | Out-Host } ${argv.map(quote).join(' ')}`
+    : `${prefix} ${parts.join(' ')}`;
+  const watchSuffix = shell === 'powershell' ? '; exit $LASTEXITCODE' : '';
   return {
     schema: 'swarmops.launcher/1',
     runtime: ctx.launch.runtime,
@@ -644,7 +674,11 @@ export function buildLauncherPayload(
     env: ctx.launch.env,
     cliJs,
     version,
-    watchPrefix: `${envPrefix === '' ? '' : `${envPrefix} `}${parts.join(' ')} watch`,
+    shell,
+    shellRequirement: shell === 'powershell' ? 'PowerShell >= 7.3（Standard native argv；非 cmd/Windows PowerShell 5.1）' : 'POSIX sh（非 PowerShell）',
+    argv,
+    watchPrefix,
+    watchSuffix,
     reason: ctx.launch.reason,
     warnings: ctx.launch.warnings,
   };

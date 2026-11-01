@@ -66,7 +66,8 @@ test('OB5.2 缺前置与无法核实**都**阻塞开窗；只有 not-run 不阻�
   const unknownOnly = firstrun.judgePreflight([check('unverifiable'), check('visible')]);
   assert.equal(unknownOnly.mayOpenWindow, false, '只有无法核实也不得开窗');
   assert.equal(unknownOnly.verdict, 'unknown');
-  assert.equal(unknownOnly.requiresUserOverride, true, '无法核实项需要用户显式授权');
+  assert.equal(unknownOnly.requiresUserOverride, false, '无法核实项不能用授权覆盖');
+  assert.equal(unknownOnly.requiresEvidence, true, '必须补证并重新检查');
 
   const notRun = firstrun.judgePreflight([check('not-run'), check('visible')]);
   assert.equal(notRun.mayOpenWindow, true,
@@ -76,77 +77,124 @@ test('OB5.2 缺前置与无法核实**都**阻塞开窗；只有 not-run 不阻�
   assert.deepEqual([...firstrun.BLOCKING_STATES].sort(), ['missing-prerequisite', 'unverifiable']);
 });
 
-test('OB5.2 证据阶梯不许跳级：缺任一环都到不了"核验通过"', needsTs, async () => {
+test('A03.3 F01 严格累进：受理/独立关联/原冻结区间/产物/回读缺一不得跳级（候选未运行）', needsTs, async () => {
   const firstrun = await loadFirstrun();
-
   const base = {
-    runId: '20261025-120000-abc123',
-    cwd: PKG_ROOT,
-    workerSessionId: 'session-1',
-    watcherJobId: 'job-1',
-    frozenAfterSeq: 5,
-    turnEndSeq: 10,
-    turnEndKind: 'completed',
-    deliveryState: 'accepted',
-    artifactVerified: true,
-    mainWindowReadBack: true,
+    runId: '20261025-120000-abc123', cwd: PKG_ROOT,
+    workerSessionId: 'session-1', watcherJobId: 'job-1',
+    frozenAfterSeq: 5, turnEndSeq: 10, turnEndKind: 'completed',
+    deliveryState: 'accepted', artifactVerified: true, mainWindowReadBack: true,
   };
+  // 合成可信层夹具：验证纯函数合同，不证明当前 MCP 已有这条独立回取链。
+  const correlation = {
+    source: 'independent-readback', runId: base.runId, cwd: base.cwd,
+    workerSessionId: base.workerSessionId, watcherJobId: base.watcherJobId,
+    frozenAfterSeq: 5, turnEndSeq: 10, turnEndKind: 'completed', firstTurnEndAfterFreeze: true,
+  };
+  base.independentCorrelation = correlation;
+  const expectPrefix = (record, expected) => {
+    const ladder = firstrun.buildEvidenceLadder(record);
+    const levels = ['none', 'accepted', 'completed', 'candidate-delivery', 'verified-pass'];
+    const count = levels.indexOf(expected);
+    assert.deepEqual(ladder.steps.map((step) => step.id), levels.slice(1));
+    assert.deepEqual(ladder.steps.map((step) => step.reached), [0, 1, 2, 3].map((index) => index < count));
+    assert.equal(ladder.claimable, expected);
+    assert.equal(ladder.canClaimVerified, expected === 'verified-pass');
+    return ladder;
+  };
+  const full = expectPrefix(base, 'verified-pass');
+  assert.equal(full.correlationState, 'verified');
+  assert.deepEqual(full.warnings, []);
+  expectPrefix({ ...base, turnEndSeq: null, turnEndKind: null }, 'accepted');
+  expectPrefix({ ...base, mainWindowReadBack: false }, 'candidate-delivery');
 
-  const full = firstrun.buildEvidenceLadder(base);
-  assert.equal(full.canClaimVerified, true, '证据齐全时才允许声称核验通过');
-  assert.equal(full.claimable, 'verified-pass');
-  assert.equal(full.steps.length, 4, '四级阶梯齐备');
-  assert.deepEqual(full.steps.map((step) => step.id),
-    ['accepted', 'completed', 'candidate-delivery', 'verified-pass']);
+  // 文件缺证：即便有人提供了正确的内容串，没有磁盘产物仍不得通过。
+  const missingCwd = join(PKG_ROOT, 'tmp', `f01-missing-artifact-${process.pid}-${Date.now()}`);
+  const missingPlan = firstrun.planDemoRun({ cwd: missingCwd });
+  assert.equal(missingPlan.ok, true);
+  const missingFile = firstrun.verifyDemoArtifact({
+    plan: missingPlan.plan, actualPath: missingPlan.plan.filePath,
+    content: firstrun.DEMO_CONTENT, workerTurnStartMs: Date.now() - 1000,
+  });
+  assert.equal(missingFile.ok, false);
+  assert.equal(missingFile.checks.find((item) => item.id === 'mtime').ok, false);
+  assert.equal(existsSync(missingCwd), false, '核验不得代写产物或建目录');
+  expectPrefix({ ...base, artifactVerified: missingFile.ok, mainWindowReadBack: false }, 'completed');
 
-  // 逐项抽掉一环，都必须降级；且除下面登记的缺口外都必须点名原因。
-  const breaks = [
-    ['turnEndKind', { turnEndKind: 'aborted' }],
-    ['mainWindowReadBack', { mainWindowReadBack: false }],
-    ['turnEndSeq', { turnEndSeq: 5 }],          // 终态 seq 未超过冻结游标
-    ['frozenAfterSeq', { frozenAfterSeq: null }],
-    ['watcherJobId', { watcherJobId: null }],
-    ['workerSessionId', { workerSessionId: null }],
+  // F02 保持 P2 原降级与 warnings 行为，不顺手扩修。
+  const noArtifact = expectPrefix({ ...base, artifactVerified: false }, 'completed');
+  assert.deepEqual(noArtifact.warnings, []);
+  assert.match(noArtifact.steps[2].note, /产物尚未通过四项核验/);
+  assert.ok(expectPrefix({ ...base, mainWindowReadBack: false }, 'candidate-delivery').warnings.some((line) => line.includes('主窗还没从磁盘回读')));
+
+  for (const deliveryState of ['unknown', null, 'rejected']) {
+    const ladder = expectPrefix({ ...base, deliveryState }, 'none');
+    assert.ok(ladder.warnings.some((line) => line.includes('禁止')));
+    assert.match(ladder.steps[0].note, /没有明确 accepted/);
+    assert.match(ladder.steps[2].note, /前级 completed 未满足/);
+    if (deliveryState === 'rejected') {
+      assert.ok(ladder.warnings.some((line) => line.includes('冲突') && line.includes('待核')));
+      assert.ok(!ladder.warnings.some((line) => line.includes('重新冻结游标再投')));
+    } else {
+      assert.ok(ladder.warnings.some((line) => line.includes(deliveryState === null ? 'null' : 'unknown') && line.includes('待核')));
+    }
+  }
+
+  const gaps = [
+    { workerSessionId: null }, { workerSessionId: '' }, { workerSessionId: 'wrong-worker' },
+    { watcherJobId: null }, { watcherJobId: ' ' }, { watcherJobId: 'wrong-watcher' },
+    { frozenAfterSeq: null }, { frozenAfterSeq: 10 }, { frozenAfterSeq: 11 },
+    { frozenAfterSeq: -2 }, { frozenAfterSeq: 5.5 }, { frozenAfterSeq: NaN },
+    { turnEndSeq: null }, { turnEndSeq: 5 }, { turnEndSeq: 4 },
+    { turnEndSeq: 10.5 }, { turnEndSeq: Infinity }, { turnEndSeq: Number.MAX_SAFE_INTEGER + 1 },
+    { runId: 'wrong-run' }, { cwd: join(PKG_ROOT, 'wrong-cwd') },
+    { independentCorrelation: null }, { independentCorrelation: undefined },
   ];
-  for (const [label, patch] of breaks) {
-    const ladder = firstrun.buildEvidenceLadder({ ...base, ...patch });
-    assert.equal(ladder.canClaimVerified, false, `缺 ${label} 时不得声称核验通过`);
-    assert.notEqual(ladder.claimable, 'verified-pass', `缺 ${label} 时 claimable 不得停在顶格`);
-    assert.ok(Array.isArray(ladder.warnings) && ladder.warnings.length > 0,
-      `缺 ${label} 时必须点名原因，不能静默降级`);
+  for (const patch of gaps) {
+    const ladder = expectPrefix({ ...base, ...patch }, 'accepted');
+    assert.equal(ladder.correlationState, 'unverifiable');
+    assert.ok(ladder.warnings.length > 0, `缺口必须点名：${JSON.stringify(patch)}`);
   }
-
-  // ── 已登记缺口 OB5-F02（本批不改实现，只钉住现状）──
-  // 现状：artifactVerified=false 时阶梯**正确地**降级（canClaimVerified=false），
-  // 但 `warnings` 是空数组——降级原因不出现在可读输出里。调用方只看 claimable
-  // 会知道"没到顶"，却看不出"是因为产物核验没过"。
-  // 这不构成假绿（结论是保守的），属**可读性/可诊断性**缺口；登记待判，本批不改实现。
-  const noArtifact = firstrun.buildEvidenceLadder({ ...base, artifactVerified: false });
-  assert.equal(noArtifact.canClaimVerified, false, '产物核验没过时结论必须降级（这一点是对的）');
-  assert.equal(noArtifact.claimable, 'completed', 'OB5-F02 现状：降到 completed');
-  assert.deepEqual(noArtifact.warnings, [],
-    'OB5-F02 现状：产物核验失败**不产生任何 warning**（已登记，非"已验证正确"）');
-
-  // unknown 与 rejected 是两种不同情况，警告文案不能合并。
-  const unknown = firstrun.buildEvidenceLadder({ ...base, deliveryState: 'unknown' });
-  assert.ok(unknown.warnings.some((line) => line.includes('unknown') && line.includes('禁止')),
-    'unknown 必须明写禁止自动重发');
-  const rejected = firstrun.buildEvidenceLadder({ ...base, deliveryState: 'rejected' });
-  assert.ok(rejected.warnings.some((line) => line.includes('没有开始') || line.includes('根本没开始')),
-    'rejected 必须明写"本轮没有开始"');
-
-  // ── 已登记缺口 OB5-F01（本批不改实现，只把现状钉住，防它被悄悄"改好"或被当成已修）──
-  // 现状：`deliveryState` 只影响第 ① 级 accepted 的 reached 与 warnings，
-  // **不**参与 canClaimVerified 的判定。因此 deliveryState=rejected/unknown 时，
-  // 只要其余四项证据齐备，阶梯仍会报 verified-pass。
-  // 这是否算缺陷取决于口径：accepted 是"上游受理"，而终态 seq 对齐 + 产物核验 + 主窗回读
-  // 已能独立证明"这一轮确实跑完并产出"。本批不擅自改判定，只断言"现状如此"，并登记待判。
-  for (const deliveryState of ['rejected', 'unknown', null]) {
-    const ladder = firstrun.buildEvidenceLadder({ ...base, deliveryState });
-    assert.equal(ladder.steps[0].reached, false, `deliveryState=${deliveryState} 时第①级不应 reached`);
-    assert.equal(ladder.canClaimVerified, true,
-      `OB5-F01 现状：deliveryState=${deliveryState} 不参与顶格判定（已登记，非"已验证正确"）`);
+  for (const patch of [
+    { source: 'caller-report' }, { runId: 'wrong-run' }, { cwd: join(PKG_ROOT, 'other') },
+    { workerSessionId: 'wrong' }, { watcherJobId: 'wrong' },
+    { frozenAfterSeq: 6 }, { turnEndSeq: 12 }, { turnEndKind: 'error' },
+    { firstTurnEndAfterFreeze: false },
+  ]) {
+    expectPrefix({ ...base, independentCorrelation: { ...correlation, ...patch } }, 'accepted');
   }
+  // 只有非空 worker/watcher + 大 seq 仍不能冒充独立关联。
+  const selfReport = expectPrefix({ ...base, independentCorrelation: null }, 'accepted');
+  assert.ok(selfReport.warnings.some((line) => line.includes('调用方自报') && line.includes('不是独立证明')));
+
+  for (const turnEndKind of ['aborted', 'error']) {
+    const record = { ...base, turnEndKind, independentCorrelation: { ...correlation, turnEndKind } };
+    const ladder = expectPrefix(record, 'accepted');
+    assert.equal(record.turnEndKind, turnEndKind, '原样保留终态，不改成 completed');
+    assert.ok(ladder.warnings.some((line) => line.includes(turnEndKind)));
+    expectPrefix({ ...record, deliveryState: 'rejected' }, 'none');
+    expectPrefix({ ...record, deliveryState: 'unknown' }, 'none');
+    const missingSeq = expectPrefix({ ...record, turnEndSeq: null }, 'accepted');
+    assert.ok(missingSeq.warnings.some((line) => line.includes(turnEndKind)), 'seq 缺失也保留 aborted/error 报告');
+  }
+  const rejectedNoEnd = expectPrefix({ ...base, deliveryState: 'rejected', turnEndSeq: null, turnEndKind: null }, 'none');
+  assert.ok(rejectedNoEnd.warnings.some((line) => line.includes('不能推断现场必未执行') && line.includes('禁止自动重投')));
+});
+
+test('SO-04 MCP 只从内部受理记录与原生 worker/watcher 日志生成关联，不透传自报布尔值', () => {
+  const server = readText('src/mcp/server.ts');
+  const block = server.slice(server.indexOf('async function toolSessionDemoVerify('), server.indexOf('async function toolSessionDoctor('));
+  assert.ok(!block.includes("args['independentCorrelation']"));
+  assert.ok(!block.includes("args['independentWatcherCorrelation']"));
+  assert.match(block, /ctx\.demoRuns\.get\(runId, cwd\)/);
+  assert.match(block, /readSessionEvidence/);
+  assert.match(block, /findPromptMessageEvent/);
+  assert.match(block, /inspectPromptTurn/);
+  assert.match(block, /inspectWatcherEvidence/);
+  assert.match(block, /reportedConflicts/);
+  assert.match(block, /correlationState: ladder\.correlationState/);
+  assert.match(block, /读不到产物/);
+  assert.match(block, /不要.*补写一个文件/);
 });
 
 // ─────────────────────────────────────────────────────────────

@@ -35,6 +35,56 @@ class McpProbe extends StdioProbe {
   }
 }
 
+test('SO-01/02/05 stdio medium preflight: native evidence, dry-run priority and confirmed probe without opening a worker', { timeout: 20_000 }, async () => {
+  const scratch = makeScratch('preflight-medium');
+  const cwd = join(scratch, 'project'), harness = join(scratch, 'harness'), profile = join(harness, 'profiles', 'web');
+  const mock = new MockDshServer();
+  await withMockProbe(mock, async useProbe => {
+    await mock.start(cwd, join(scratch, 'other'));
+    mock.rpcOk = true;
+    mkdirSync(join(cwd, '.git'), { recursive: true });
+    writeFileSync(join(cwd, '.gitignore'), '.agents/\n', 'utf8');
+    mkdirSync(join(harness, 'storages'), { recursive: true });
+    mkdirSync(profile, { recursive: true });
+    writeFileSync(join(profile, 'cordis.patch.yml'), '- insert: []\n', 'utf8');
+    writeFileSync(join(harness, 'storages', 'workspace.json'), JSON.stringify({ unit: { name: 'workspace' }, tables: { workspaces: { unique: { path: cwd } } } }), 'utf8');
+    const uuid = '11111111-aaaa-4bbb-8ccc-000000000001';
+    const sessionId = `session-${uuid}`;
+    const body = readFileSync(join(SERVER_JS, '..', '..', '..', 'skills', 'batch-dispatch-dsh', 'SKILL.md'), 'utf8');
+    const wrapped = `<skill_content name="batch-dispatch-dsh">\n<skill_resources>\nResources for this skill are managed by provider "swarmops-bundled".\n</skill_resources>\n<skill_instructions>\n${body}\n</skill_instructions>\n</skill_content>`;
+    await writeSyntheticV4Log(join(harness, 'sessions', '--fixture--', sessionId), { uuid, cwd, events: [
+      { type: 'tool/call', data: { callId: 'native-skill', name: 'skill', arguments: JSON.stringify({ name: 'batch-dispatch-dsh' }) } },
+      { type: 'tool/result', data: { message: { toolCallId: 'native-skill', isError: false, content: [{ type: 'text', text: wrapped }] } } },
+    ] });
+    const env = { ...hostEnv(), DSH_HOME: harness, DSH_PROFILE: 'web', DSH_PROFILE_DIR: profile,
+      SWARMOPS_HARNESS_HOME: harness, SWARMOPS_PROFILE_DIR: profile, SWARMOPS_SESSIONS_ROOT: join(harness, 'sessions'),
+      SWARMOPS_HARNESS_LOG: join(scratch, 'harness.log'), SWARMOPS_AUDIT_DIR: join(scratch, 'audit'), SWARMOPS_DISABLE_REMOTE_EVENTS: '1' };
+    mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
+    const probe = useProbe(() => new McpProbe(env, [], { firstHandshakeTimeoutMs: 4000 }));
+    await probe.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'repair-preflight', version: '1' } });
+    probe.notify('notifications/initialized', {});
+    const invoke = async extra => {
+      const response = await probe.request('tools/call', { name: 'sessionFirstRunCheck', arguments: { cwd, sessionId, taskProfile: 'medium', ...extra } });
+      assert.ok(!response.result.isError, response.result.content?.[0]?.text);
+      return JSON.parse(response.result.content[0].text);
+    };
+    const dry = await invoke({ probeWorkspace: true, dry_run: true });
+    assert.equal(dry.verdict.mayOpenWindow, false);
+    assert.equal(dry.demoPlan, null, 'ordinary medium task must not generate a demo ceremony');
+    assert.equal(dry.checks.find(c => c.id === 'watcher-launcher').state, 'visible');
+    assert.equal(existsSync(join(cwd, '.agents')), false);
+    const id = dry.workspaceProbe.id;
+    await invoke({ probeWorkspace: true, workspaceProbeId: id, confirm: true, dry_run: true });
+    assert.equal(existsSync(join(cwd, '.agents')), false, 'explicit dry_run wins over confirm');
+    const actual = await invoke({ probeWorkspace: true, workspaceProbeId: id, confirm: true });
+    assert.equal(actual.workspaceProbe.executed, true);
+    assert.equal(actual.verdict.mayOpenWindow, true, JSON.stringify(actual.checks));
+    assert.equal(actual.verdict.requiresUserOverride, false);
+    assert.equal(mock.requests.filter(r => r === 'POST /api/session/create').length, 0);
+    assert.equal(mock.requests.filter(r => r === 'POST /api/session/prompt').length, 0);
+  });
+});
+
 test('stdio 探针多连：initialize → tools/list(十二工具) → sessionList(mock) → sessionLastReply/sessionTurnRange(fixture) → sessionAnswerQuestion(D40 防呆)', { timeout: FIRST_CASE_TOTAL_MS }, async (t) => {
   // 10s 总预算从 setup 前起算；7.5s 工作窗口 + 2.5s close/stop/调度预留。
   // 4s 首握手是原失败 2s 的有限余量，不是已测得纯启动时间；其它 request 仍最多 2s。
@@ -1319,7 +1369,37 @@ async function p2Probe(useProbe, env, body, nodeArgs = []) {
   return await body(probe);
 }
 
-test('IT07/O05: 双候选正反顺序，Create/Open已确认仍零上游写且坏缓存不改', { timeout: 30_000 }, async () => {
+// 同一安全摘要供成功断言失败提示与既有负向 fixture 验证；不改变业务合同。
+function p2AssertionMessage(name, mode, result, requests, created = false, afterLists = 0) {
+  let assertionMessage = `${name}/${mode}`;
+  if (result.isError !== false) {
+    // 只输出固定分类和方法名；上游未暴露的业务码/内部阶段不能补造。
+    let businessCode = 'not-exposed', errorStage = 'unclassified-redacted';
+    try {
+      const failure = JSON.parse(result.content?.[0]?.text ?? '');
+      if (typeof failure?.code === 'string') {
+        businessCode = ['AUDIT_WRITE_FAILED', 'INVALID_PARAMS'].includes(failure.code)
+          ? failure.code : 'unrecognized-redacted';
+      }
+      if (failure?.error === 'MCP 工具执行失败；异常详情已脱敏。') errorStage = 'dispatcher-redacted';
+      else if (typeof failure?.error === 'string' && failure.error.startsWith('无法解析 workspaceId：')) errorStage = 'workspace-resolution';
+    } catch { errorStage = 'non-json-result'; }
+    const safeMethods = new Map([
+      ['GET /', 'GET/root'], ['POST /api/session/list', 'session/list'],
+      ['POST /api/session/create', 'session/create'], ['POST /api/session/rename', 'session/rename'],
+      ['POST /api/session/selectModel', 'session/selectModel'], ['POST /api/commands/execute', 'commands/execute'],
+    ]);
+    const methods = requests.map((line) => safeMethods.get(line)
+      ?? (line.startsWith('GET /?') ? 'GET/auth-redacted' : 'OTHER/redacted'));
+    const mockStage = created
+      ? (afterLists > 0 ? 'created/readback-observed' : 'created/no-readback-observed')
+      : (methods.includes('session/create') ? 'create-request-observed/not-created' : 'before-create-observed');
+    assertionMessage += `; ${JSON.stringify({ businessCode, errorStage, mockStage, methods })}`;
+  }
+  return assertionMessage;
+}
+
+test('IT07/O05: 双候选正反顺序，Create/Open已确认仍零上游写且坏缓存不改', { timeout: 30_000 }, async (t) => {
   for (const reverse of [false, true]) {
     const scratch = makeScratch(`p2-ambiguous-${reverse}`);
     const mock = new MockDshServer();
@@ -1343,6 +1423,35 @@ test('IT07/O05: 双候选正反顺序，Create/Open已确认仍零上游写且�
           const payload = JSON.parse(response.result.content[0].text);
           assert.match(payload.error, /无法解析 workspaceId/);
           assert.equal(payload.executed, undefined);
+          const expectedMethods = ['GET/auth-redacted', 'GET/root', 'session/list',
+            ...(name === 'sessionOpen' ? ['session/list'] : [])];
+          const expected = `${name}/ambiguous; ${JSON.stringify({ businessCode: 'not-exposed',
+            errorStage: 'workspace-resolution', mockStage: 'before-create-observed', methods: expectedMethods })}`;
+          assert.ok(p2AssertionMessage(name, 'ambiguous', response.result, mock.requests) === expected,
+            '既有 isError 负向 fixture 的固定分类与实际方法顺序应一致');
+          if (!reverse && name === 'sessionCreate') {
+            const marker = 'P2_DIAG_PRIVATE_SENTINEL';
+            const fixedError = { isError: true, content: [{ text: JSON.stringify({
+              error: 'MCP 工具执行失败；异常详情已脱敏。', code: marker,
+              rawResponse: { headers: { authorization: marker, cookie: marker } }, parameters: { content: marker },
+            }) }] };
+            const diagnostic = p2AssertionMessage(name, 'negative-fixture', fixedError,
+              [`GET /?token=${marker}`, 'POST /api/session/create', `POST /private?${marker}`, 'POST /api/session/list'], true, 1);
+            const fixedExpected = `${name}/negative-fixture; ${JSON.stringify({ businessCode: 'unrecognized-redacted',
+              errorStage: 'dispatcher-redacted', mockStage: 'created/readback-observed',
+              methods: ['GET/auth-redacted', 'session/create', 'OTHER/redacted', 'session/list'] })}`;
+            assert.ok(diagnostic === fixedExpected, '固定假错误的分类与方法顺序不得漂移');
+            assert.ok(!/PRIVATE|authorization|cookie|headers|parameters|rawResponse|token=/.test(diagnostic),
+              '安全摘要不得包含原响应、参数、凭据或未知请求路径');
+            t.diagnostic('A06_DIAG_NEGATIVE_VERIFIED');
+            // 只记录许可字段的摘要；不输出整份环境或原始值，不影响测试行为。
+            const { createHash } = await import('node:crypto');
+            const keys = ['TEMP', 'TMP', 'TMPDIR', 'npm_config_cache', 'HOME', 'USERPROFILE', 'APPDATA',
+              'LOCALAPPDATA', 'PATH', 'INIT_CWD', 'npm_lifecycle_event', 'npm_lifecycle_script', 'npm_node_execpath', 'npm_execpath', 'PYTHONUTF8'];
+            const envHashes = Object.fromEntries(keys.map((key) => [key, process.env[key] === undefined ? null
+              : createHash('sha256').update(process.env[key]).digest('hex')]));
+            t.diagnostic('A06_NPM_CONTEXT ' + JSON.stringify({ execPath: process.execPath, envHashes }));
+          }
         }
         assert.deepEqual(mock.requests.filter((line) => line.startsWith('POST ') && line !== 'POST /api/session/list'), []);
         assert.equal(readFileSync(mapFile, 'utf8'), raw);
@@ -1405,7 +1514,8 @@ test('IT07/O05: Create/Open仅实际cwd匹配晋升，缺失/冲突/查询或缓
         const nodeArgs = mode === 'write-fail' ? ['--import', 'data:text/javascript,' + encodeURIComponent(preloadCode)] : [];
         await p2Probe(useProbe, env, async (probe) => {
           const response = await probe.request('tools/call', { name, arguments: { cwd, title: 'P2', provider: 'mock', model: 'm', reasoningEffort: 'medium', confirm: true } });
-          assert.equal(response.result.isError, false, `${name}/${mode}`);
+          assert.equal(response.result.isError, false,
+            p2AssertionMessage(name, mode, response.result, mock.requests, created, afterLists));
           const payload = JSON.parse(response.result.content[0].text);
           assert.equal(payload.executed, true);
           assert.equal(payload.sessionId, 'session-99999999-aaaa-4bbb-8ccc-000000000009');

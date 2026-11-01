@@ -4,7 +4,7 @@
  * 为什么要有这一层：OB1.6 把 demo 合同写成了文档，但**没有任何代码能算出它**——
  * runId 靠模型起名、落点靠模型拼路径、授权说明靠模型自由发挥、证据等级靠模型自称。
  * V2 §4.4/§4.5 要求的是"可判定"：唯一 runId、固定落点、一次说清、四态分层、
- * 三级证据不跳级。本文件把这五件事写成可复算的函数，MCP/CLI/文档共用同一份事实。
+ * 四级证据严格累进。本文件把这五件事写成可复算的函数，MCP/CLI/文档共用同一份事实。
  *
  * 四态（V2 §4.4 硬要求，**不得合并**）：
  *   visible              看得见（工具/skill/命令出现在列表里）
@@ -170,7 +170,8 @@ export type DemoRunPlanResult =
   | { ok: false; reason: string };
 
 /**
- * 生成一次 demo 的运行计划。**只读**：只做 `existsSync` 探测，不建目录、不写文件。
+ * 生成一次 demo 的运行计划。**只读**：只做 `existsSync` 撞名探测，不建目录、不写文件。
+ * 成功只证明落点已规划；不证明 cwd 存在、可写或已由宿主添加，不证明当前身份或 skill 消费来源。
  *
  * 不覆盖规则（V2 §4.5）：目标目录已存在 ⇒ 换一个新 runId 重试；
  * 连续 {@link RUN_ID_MAX_ATTEMPTS} 次都撞 ⇒ 显式失败并说明，**绝不写入既有目录**。
@@ -371,8 +372,8 @@ function sessionIdMatches(listed: string, asked: string): boolean {
  * MCP 服务所有工作区，用户在另一个窗口调工具时它会答错。故本函数**只**接受显式
  * 传入的 sessionId，并到 `session/list` 里逐项校验存在性与 cwd 一致性。
  *
- * 模型来源只认 `modelSelection.lastUsed`（上一轮**实际**路由）。`next` 只是配置意图，
- * 因此只在 lastUsed 缺失时使用，且 source 里逐字写明"是意图不是事实"。
+ * 模型事实只认完整的 `modelSelection.lastUsed`（上一轮**实际**路由）。
+ * `next` 仅为下一轮配置意图，不回退为实跑路由；历史 lastUsed 也不证明当前可达。
  *
  * @param input.sessions `session/list` 的条目（调用方拉取后传入，本函数不联网）
  * @param input.sessionId 调用方声明的会话 id；**不传就明确失败**，不回退到首条
@@ -382,6 +383,8 @@ export function resolveTrustedSessionContext(input: {
   sessions: readonly TrustedSessionCandidate[];
   sessionId?: string | null;
   cwd: string;
+  /** Explicit opening-policy choice. next-config is configuration intent, never execution proof. */
+  routePreference?: 'last-used' | 'next-config';
 }): TrustedContextResult {
   const askedId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
   if (askedId === '') {
@@ -440,22 +443,20 @@ export function resolveTrustedSessionContext(input: {
     const provider = typeof route.provider === 'string' ? route.provider : '';
     const model = typeof route.model === 'string' ? route.model : '';
     const effort = typeof route.reasoningEffort === 'string' ? route.reasoningEffort : '';
-    if (provider === '' || model === '') return null;
+    if (provider.trim() === '' || model.trim() === '' || effort.trim() === '') return null;
     return { provider, model, reasoningEffort: effort, source };
   };
-  let model = lastUsed === null ? null : pick(lastUsed, 'session/list modelSelection.lastUsed（上一轮真实路由）');
-  let modelGap: string | null = null;
-  if (model === null) {
-    const fallback = next === null ? null : pick(next, 'session/list modelSelection.next（**配置意图，不是执行事实**）');
-    if (fallback !== null) {
-      model = fallback;
-      notes.push('lastUsed 缺失，退回 next：它只表示"下一轮将用什么"，不等于已经这样跑过。');
-    } else {
-      modelGap =
-        '该会话没有可用的模型路由投影（lastUsed/next 都缺 provider 或 model）：'
-        + '模型必须由用户点名，**不猜、不用作者默认值、不用列表首条**。';
-    }
-  }
+  const useNext = input.routePreference === 'next-config' && next !== null;
+  const selected = useNext ? next : lastUsed;
+  const model = selected === null ? null : pick(selected, useNext
+    ? 'session/list modelSelection.next（下一轮配置意图，仅用于选窗，不是实跑或可达性证明）'
+    : 'session/list modelSelection.lastUsed（上一轮真实路由，非当前可达性证明）');
+  const modelGap = model === null
+    ? useNext
+      ? '下一轮配置 next 不完整（provider/model/reasoningEffort）：不回退到用户可能已切走的 lastUsed；请明确模型。'
+      : '缺完整 lastUsed（provider/model/reasoningEffort）：next 仅是配置意图，不能当实跑路由；请由用户点名，不猜默认值。'
+    : null;
+  if (next !== null) notes.push('modelSelection.next 只作配置意图；开窗可按显式 next-config 政策选用，执行事实仍须核 lastUsed。');
   return { ok: true, sessionId: session.sessionId, cwd: sessionCwd, model, modelGap, notes };
 }
 
@@ -584,14 +585,56 @@ export interface FirstRunCheck {
   hint?: string;
 }
 
+/** 规划、目录观察与未证权限/宿主归属分开；只 stat，不写探针、不添加工作区。 */
+export function buildWorkspacePreflightChecks(cwd: string, planned: DemoRunPlanResult): FirstRunCheck[] {
+  let directory: FirstRunCheck;
+  try {
+    const isDirectory = statSync(resolve(cwd)).isDirectory();
+    directory = {
+      id: 'workspace-directory', label: '工作区目录存在性',
+      state: isDirectory ? 'static-ok' : 'missing-prerequisite',
+      detail: isDirectory ? `只读 stat 已见目录：${resolve(cwd)}；不证明可写或宿主已添加。` : 'cwd 指向非目录。',
+    };
+  } catch (error: unknown) {
+    const code = (error as { code?: string }).code;
+    directory = {
+      id: 'workspace-directory', label: '工作区目录存在性',
+      state: code === 'ENOENT' || code === 'ENOTDIR' ? 'missing-prerequisite' : 'unverifiable',
+      detail: `只读 stat 未能确认目录（${code ?? 'unknown'}）；不创建或修复。`,
+    };
+  }
+  return [
+    {
+      id: 'workspace-plan', label: '落点规划（仅撞名检查）',
+      state: planned.ok ? 'static-ok' : 'missing-prerequisite',
+      detail: planned.ok ? `计划落点：${planned.plan.dir}；尚未创建，不代表可用。` : planned.reason,
+    },
+    directory,
+    {
+      id: 'workspace', label: '工作区可写性', state: 'unverifiable',
+      detail: '未做写探针；落点规划或目录存在不证明当前权限可写。',
+    },
+    {
+      id: 'workspace-registration', label: '宿主已添加真实根工作区', state: 'unverifiable',
+      detail: '未核宿主工作区归属；cwd 或会话投影一致不等于宿主已添加真实项目根。不得自动添加或复制配置。',
+    },
+    {
+      id: 'bundled-skill-consumption', label: '当前 agent 的 bundled skill 消费来源', state: 'unverifiable',
+      detail: '包内文件可读、provider 注册或同名 skill 可见均不证明当前消费 bundled 版本；未取得当前消费来源，不同步用户副本。',
+    },
+  ];
+}
+
 /** 前置检查结论 */
 export interface PreflightVerdict {
   /** ready=可以开窗；blocked=缺前置；unknown=有无法核实的项 */
   verdict: 'ready' | 'blocked' | 'unknown';
   /** 是否允许开窗（只有 ready 才为 true） */
   mayOpenWindow: boolean;
-  /** 存在无法核实项时为 true：需用户就**点名的那几项**显式授权后才可继续 */
+  /** 兼容旧返回字段；事实核验不能由用户授权覆盖，因此恒为 false。 */
   requiresUserOverride: boolean;
+  /** 存在缺前置或无法核实项时为 true：补齐真实证据后必须重新检查。 */
+  requiresEvidence: boolean;
   blockers: FirstRunCheck[];
   unknowns: FirstRunCheck[];
   /** 一句话结论（终端直出用） */
@@ -603,7 +646,7 @@ export interface PreflightVerdict {
  *
  * 规则（刻意保守）：
  *   - 任一 `missing-prerequisite` ⇒ blocked，不得开窗；
- *   - 任一 `unverifiable` ⇒ unknown，同样**不自动开窗**（requiresUserOverride=true）；
+ *   - 任一 `unverifiable` ⇒ unknown，同样**不开窗**；必须补齐证据重新检查，用户授权不覆盖事实；
  *   - `not-run` 是首跑前的正常态，**不阻塞**（它只是"这个闭环还没跑过"，不是缺前置）；
  *   - `visible` / `static-ok` / `demo-passed` 不阻塞。
  */
@@ -619,7 +662,7 @@ export function judgePreflight(checks: readonly FirstRunCheck[]): PreflightVerdi
     parts.push(`缺前置 ${blockers.length} 项：${blockers.map((item) => item.label).join('、')}——本次不开窗`);
   }
   if (unknowns.length > 0) {
-    parts.push(`无法核实 ${unknowns.length} 项：${unknowns.map((item) => item.label).join('、')}——需你就这几项显式授权`);
+    parts.push(`无法核实 ${unknowns.length} 项：${unknowns.map((item) => item.label).join('、')}——本次不开窗；补齐证据后重新检查，授权不能替代核验`);
   }
   if (parts.length === 0) {
     parts.push('前置齐备：可以进入一次性授权说明，用户确认后再开窗');
@@ -627,7 +670,8 @@ export function judgePreflight(checks: readonly FirstRunCheck[]): PreflightVerdi
   return {
     verdict,
     mayOpenWindow,
-    requiresUserOverride: unknowns.length > 0,
+    requiresUserOverride: false,
+    requiresEvidence: blockers.length > 0 || unknowns.length > 0,
     blockers,
     unknowns,
     summary: parts.join('；'),
@@ -733,6 +777,31 @@ export interface DemoEvidenceRecord {
   artifactVerified: boolean;
   /** 主窗是否**从磁盘**回读过产物 */
   mainWindowReadBack: boolean;
+  /** MCP 内存签发计划、accepted 请求、worker 真实日志和原冻结区间的独立关联。 */
+  independentCorrelation?: {
+    source: 'independent-readback';
+    runId: string;
+    cwd: string;
+    workerSessionId: string;
+    /** 兼容既有可信适配层的完整关联结构；缺此项时仅是 worker 子证据。 */
+    watcherJobId?: string;
+    frozenAfterSeq: number;
+    turnEndSeq: number;
+    turnEndKind: 'completed' | 'aborted' | 'error';
+    firstTurnEndAfterFreeze: boolean;
+  } | null;
+  /** 独立 watcher 的关联；调用方自报 job id 不得填入此字段。 */
+  independentWatcherCorrelation?: {
+    source: 'independent-readback';
+    runId: string;
+    cwd: string;
+    workerSessionId: string;
+    watcherJobId: string;
+    frozenAfterSeq: number;
+    turnEndSeq: number;
+    turnEndKind: 'completed' | 'aborted' | 'error';
+    firstTurnEndAfterFreeze: boolean;
+  } | null;
 }
 
 /** 阶梯的一级 */
@@ -750,6 +819,11 @@ export interface EvidenceLadder {
   claimable: 'none' | 'accepted' | 'completed' | 'candidate-delivery' | 'verified-pass';
   /** 只有到顶才为 true：任何其它情况都不许写"已验证通过" */
   canClaimVerified: boolean;
+  /** 原合同：worker + watcher + 原冻结区间完整关联；单个子证据不补全链。 */
+  correlationState: 'verified' | 'unverifiable';
+  workerCorrelationState: 'verified' | 'unverifiable';
+  /** watcher 关联独立状态；调用方自报 id 不能使其 verified。 */
+  watcherCorrelationState: 'verified' | 'unverifiable';
   /** 需要显式说明的警示（unknown 不重投、aborted/error 不自动恢复等） */
   warnings: string[];
 }
@@ -766,52 +840,64 @@ export function buildEvidenceLadder(record: DemoEvidenceRecord): EvidenceLadder 
   const warnings: string[] = [];
 
   const accepted = record.deliveryState === 'accepted';
-  if (record.deliveryState === 'unknown') {
-    warnings.push('投递状态 unknown：不证明已发出或未投递。先核现场，**禁止据此自动重发**。');
+  const hasEndReport = record.turnEndSeq !== null || record.turnEndKind !== null;
+  if (record.deliveryState === 'unknown' || record.deliveryState === null) {
+    warnings.push(`投递状态 ${record.deliveryState === null ? 'null（缺失）' : 'unknown'}：受理待核，不升级；不证明已发出或未投递，**禁止据此自动重发**。`);
   }
   if (record.deliveryState === 'rejected') {
-    warnings.push('投递被上游拒绝：本轮没有开始。按拒绝原因修正后重新冻结游标再投，不复用旧游标。');
+    warnings.push(hasEndReport
+      ? '投递 rejected 与后续终态报告冲突：降级待核，不推断本轮未开始，禁止自动重投；后续证据不自动补 accepted。'
+      : '投递 rejected：未取得 accepted，不能推断现场必未执行；先核拒绝原因与现场，禁止自动重投。');
   }
-
-  const hasEnd = record.turnEndSeq !== null && record.turnEndKind !== null;
-  const completed = hasEnd && record.turnEndKind === 'completed';
-  if (hasEnd && record.turnEndKind === 'aborted') {
-    warnings.push('轮次终态 aborted（用户/上游中止）：不是交付失败也不是交付通过，原样回报，不自动恢复。');
+  if (record.turnEndKind === 'aborted') {
+    warnings.push('轮次终态 aborted（用户/上游中止）：原样回报，不是交付通过，不自动恢复。');
   }
-  if (hasEnd && record.turnEndKind === 'error') {
+  if (record.turnEndKind === 'error') {
     warnings.push('轮次终态 error：按上游错误详情原样回报，不自动重试。');
   }
 
-  const candidate = completed && record.artifactVerified;
-
-  // 游标对齐：终态必须落在冻结游标之后（否则核验的是上一轮的终态）
-  const cursorAligned = record.frozenAfterSeq !== null
-    && record.turnEndSeq !== null
-    && record.turnEndSeq > record.frozenAfterSeq;
-  const verified = candidate && record.mainWindowReadBack && cursorAligned;
-  if (candidate && !cursorAligned) {
-    warnings.push(
-      '终态 seq 没有落在冻结游标之后：无法确认这是本轮的终态（可能核到了上一轮）。'
-      + '用 sessionTurnRange 按 seqFrom=冻结值+1、seqTo=turn_end_seq 定向回取再判。',
-    );
+  const nonempty = (value: string | null) => typeof value === 'string' && value.trim() !== '';
+  const workerPresent = nonempty(record.workerSessionId);
+  const watcherPresent = nonempty(record.watcherJobId);
+  const cursorAligned = record.frozenAfterSeq !== null && Number.isSafeInteger(record.frozenAfterSeq)
+    && record.frozenAfterSeq >= -1
+    && record.turnEndSeq !== null && Number.isSafeInteger(record.turnEndSeq)
+    && record.turnEndSeq >= 0 && record.turnEndSeq > record.frozenAfterSeq;
+  const link = record.independentCorrelation;
+  const workerCorrelated = workerPresent && cursorAligned && link !== null && link !== undefined
+    && link.source === 'independent-readback'
+    && link.runId === record.runId && nonempty(record.runId) && nonempty(record.cwd)
+    && normPath(link.cwd) === normPath(record.cwd)
+    && link.workerSessionId === record.workerSessionId
+    && link.frozenAfterSeq === record.frozenAfterSeq && link.turnEndSeq === record.turnEndSeq
+    && link.turnEndKind === record.turnEndKind && link.firstTurnEndAfterFreeze === true;
+  // Legacy trusted adapters used one combined link; do not mistake a worker-only link for that contract.
+  const watcherLink = record.independentWatcherCorrelation === undefined
+    ? link?.watcherJobId === undefined ? null : { ...link, watcherJobId: link.watcherJobId }
+    : record.independentWatcherCorrelation;
+  const watcherCorrelated = workerCorrelated && watcherPresent && watcherLink !== null && watcherLink !== undefined
+    && watcherLink.source === 'independent-readback'
+    && watcherLink.runId === record.runId && normPath(watcherLink.cwd) === normPath(record.cwd)
+    && watcherLink.workerSessionId === record.workerSessionId && watcherLink.watcherJobId === record.watcherJobId
+    && watcherLink.frozenAfterSeq === record.frozenAfterSeq && watcherLink.turnEndSeq === record.turnEndSeq
+    && watcherLink.turnEndKind === record.turnEndKind && watcherLink.firstTurnEndAfterFreeze === true;
+  if (!workerPresent) warnings.push('没有 worker 会话 id：worker 关联 unverifiable，不升级到 completed。');
+  if (!watcherPresent) warnings.push('没有看守作业 id：完整关联缺证，不升级到 completed。');
+  else if (!watcherCorrelated) warnings.push('watcher id 虽有报告，但没有独立关联的 watcher 终态回执；不得升级到 completed 或 verified-pass。');
+  if (!cursorAligned && hasEndReport) {
+    warnings.push('终态 seq 没有落在冻结游标之后，或游标不是合法安全整数：原冻结区间无法对齐，不升级。');
   }
+  if (!workerCorrelated) {
+    warnings.push('worker/request 关联 unverifiable：需同一进程计划、accepted request、精确日志正文及冻结游标之后的首个终态；调用方自报与较大 seq 不补证。不得猜 request 归属。');
+  }
+  const correlated = workerCorrelated && watcherCorrelated;
+  if (!correlated) warnings.push('独立关联 unverifiable：调用方自报、非空身份和 seq 较大均不是独立证明；不补 accepted，不自动重投。');
+  // 保留原严格累进合同：worker 与 watcher 的完整关联缺一，不升级 completed。
+  const completed = accepted && correlated && record.turnEndKind === 'completed';
+  const candidate = completed && record.artifactVerified;
+  const passed = candidate && record.mainWindowReadBack && watcherCorrelated;
   if (candidate && !record.mainWindowReadBack) {
     warnings.push('产物核验过了，但主窗还没从磁盘回读：不许把"worker 自报"当验收，先自己读一遍。');
-  }
-  if (record.watcherJobId === null) {
-    warnings.push('没有看守作业 id：本次缺独立看守证据，最多只能算"候选交付"，不能算核验通过。');
-  }
-  if (record.workerSessionId === null) {
-    warnings.push('没有 worker 会话 id：无法把产物与执行窗对上，不能算核验通过。');
-  }
-  // 到顶的两个硬条件：**三类证据齐备**（终态 + 产物 + 看守 + worker 身份）且主窗独立回读。
-  // 缺任一项都不许说"已验证通过"——这是 OB3.5「不能只展示工具存在」的最后一道闸门。
-  const evidenceComplete = record.watcherJobId !== null && record.workerSessionId !== null;
-  const passed = verified && evidenceComplete;
-  if (verified && !evidenceComplete) {
-    warnings.push(
-      '产物与终态都对，但缺身份/看守证据：降级为"候选交付"，**不得**写成"已验证通过"。',
-    );
   }
 
   const steps: EvidenceStep[] = [
@@ -821,7 +907,7 @@ export function buildEvidenceLadder(record: DemoEvidenceRecord): EvidenceLadder 
       reached: accepted,
       note: accepted
         ? '投递已被上游受理；这只说明"消息进去了"，不代表开始执行、更不代表完成。'
-        : '没有 accepted 记录：投递状态未知或被拒。',
+        : '没有明确 accepted：unknown/null 或 rejected 保留待核，全部后级不可 reached；禁止自动重投。',
     },
     {
       id: 'completed',
@@ -829,7 +915,7 @@ export function buildEvidenceLadder(record: DemoEvidenceRecord): EvidenceLadder 
       reached: completed,
       note: completed
         ? `turn/end kind=completed @seq ${String(record.turnEndSeq)}；轮次结束 ≠ 交付通过。`
-        : '没有 completed 终态：轮次可能仍在进行、或已 aborted/error、或根本没有开始。',
+        : `没有可升级的 completed 证据：缺 server-recorded accepted、worker 精确日志关联、合法冻结区间或没有 completed 终态（报告 kind=${String(record.turnEndKind)}）；现场待核。`,
     },
     {
       id: 'candidate-delivery',
@@ -837,7 +923,7 @@ export function buildEvidenceLadder(record: DemoEvidenceRecord): EvidenceLadder 
       reached: candidate,
       note: candidate
         ? '产物路径/内容/时间/哈希四项核验通过：可以称为"候选交付"。'
-        : '产物尚未通过四项核验：不构成候选交付。',
+        : completed ? '产物尚未通过四项核验：不构成候选交付。' : '前级 completed 未满足；即使文件核验通过也不得跳级为候选交付。',
     },
     {
       id: 'verified-pass',
@@ -845,7 +931,7 @@ export function buildEvidenceLadder(record: DemoEvidenceRecord): EvidenceLadder 
       reached: passed,
       note: passed
         ? '三类证据（轮次/文件动作/内容）齐备且主窗已独立回读：可以说"本次演示通过"。'
-        : '尚未齐备：缺主窗回读、或缺游标对齐、或缺看守作业/worker 身份证据，任一项都不能写"已验证通过"。',
+        : '尚未齐备：还须独立关联 watcher 的实际 relay 终态；调用方自报 job id、worker 终态或产物回读均不能代替看守回执。',
     },
   ];
 
@@ -857,6 +943,9 @@ export function buildEvidenceLadder(record: DemoEvidenceRecord): EvidenceLadder 
     steps,
     claimable,
     canClaimVerified: claimable === 'verified-pass',
+    correlationState: correlated ? 'verified' : 'unverifiable',
+    workerCorrelationState: workerCorrelated ? 'verified' : 'unverifiable',
+    watcherCorrelationState: watcherCorrelated ? 'verified' : 'unverifiable',
     warnings,
   };
 }
@@ -906,12 +995,12 @@ export const RECOVERY_CARDS: Record<RecoveryScenario, RecoveryCard> = {
   },
   rejected: {
     scenario: 'rejected',
-    headline: '动作被拒绝（没执行）',
+    headline: '动作报告被拒绝（rejected；不是失败，执行现场仍待核）',
     next: [
-      '看拒绝原因：是参数/前置问题，还是用户没授权。',
-      '修好前置或拿到授权后，用**同一套参数**重走 dry-run → confirm。',
+      '保留拒绝原因；核参数、前置、授权与现场，不推断本轮必未开始。',
+      '若同时有后续终态，按冲突待核；保持原 worker 与原冻结区间，不自动重新冻结再投。',
     ],
-    forbidden: ['不把"被拒绝"写成"失败"或"没跑通"——它根本没开始。', '不绕过确认门直接真发。'],
+    forbidden: ['禁止自动重投；不把后续终态自动补成 accepted。', '不绕过确认门，不凭 rejected 声称本轮必未执行。'],
     mainWindowInteractive: true,
   },
   failed: {
@@ -1221,7 +1310,7 @@ export function renderEvidenceLadder(ladder: EvidenceLadder): string {
   }
   lines.push('');
   lines.push(ladder.canClaimVerified
-    ? '结论：本次演示通过（三级证据齐备且主窗已独立回读）。'
+    ? '结论：本次演示通过（四级严格累进，worker 与 watcher 独立关联、主窗回读均齐备）。'
     : `结论：目前只能声称到「${ladder.claimable}」，**不得**写成"已验证通过"。`);
   if (ladder.warnings.length > 0) {
     lines.push('');

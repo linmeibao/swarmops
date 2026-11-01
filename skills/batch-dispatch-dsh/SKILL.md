@@ -22,6 +22,23 @@ description: DSH + SwarmOps MCP 多会话批次总调度，兼首次体验（演
 9. 先按「主窗口决策转问」节区分常规运行判断与用户决策；授权不明、真正业务新取舍或危险/越权动作仍须用户决策，不确定不得猜；不 commit / push / 删除 / 动生产。
 10. 开窗**不传权限**：`sessionOpen` 无 `preset` 参数，server 固定把新窗设为完全控制（`danger-full-access`，常量默认）——2026-10-18 实测 `workspace-write` 会使沙箱 `grantWrite` ACL 授予被系统拒（Win32 5）、worker 的 pwsh 通道全瘫。确需其他权限只有用户点名，事后用零件 `sessionSetPermission` 改。
 11. **你想做的事不在本流程表里** → 停下问用户，不要自己加步骤；下文已定义的、获无人值守授权的常规运行判断属于流程内，不据此新增审批，也不借此增加操作。
+12. **调用字段纪律（2026-10-26 三次违规实证）**：任何工具调用不得携带 `sandbox_permissions` 或 `justification` 字段（空值/null 同样禁止）；派发看守时必须在指令中给出**只含业务参数、可直接照抄的调用形状**。实测：3 次违规均出在未给形状的调用，给出逐字形状后 0 违规。本条是散文层约束——那两个参数属 DSH 宿主内置工具，SwarmOps 拦不到，机械拦截须走宿主产品门（红线 3）。
+13. **error 终态默认有界恢复（2026-10-26 A01 实测：报错停等人工属调度失职）**：目标窗 `turn_end_error` 且非身份/元数据冲突时，总调度**默认**在同窗同模型执行**一次**有界恢复——新冻结游标 = 原终态 `seq`，投递前记录；连续两次 error 即停报用户。与三查②"不自动恢复"的分工：**已知终态 error = 默认一次恢复；unknown / 无终态的投递 = 禁止自动重投**。两者不得混用——前者是已知终态的恢复，后者是未知受理的防重。
+14. **串行批次顺序（2026-10-26 B17 跳队事故实证）**：同线上一批未闭环（批次出口通过，或用户明示跳过/改序）不得派发同线下一批；执行工位空闲不构成跳批理由。
+
+## 任务分级（2026-10-26 A01/A02 实测立：仪式配任务，不是所有活都上全套）
+
+| 档 | 判定 | 仪式 |
+|---|---|---|
+| 微任务 | ≤3 处编辑、纯新增本地资料、单文件小修 | **主窗直接完成**：不开执行窗、不派看守、不冻游标；完成后正常落台账 |
+| 中任务 | 单一目标、写面小、无中途决策 | 单执行窗；看守按需（默认可免）；游标/投递纪律照旧 |
+| 真批次 | 多文件白名单、需独立复核、或含业务取舍 | 全套：开窗四值核验 → 冻游标 → 投递 → 独立看守 → 收口三查 |
+
+**判定顺序**：用户明确要求独立复核/业务取舍/真实多阶段调度时按真批次，即使只改一文件；否则用户点名单执行窗的单目标小任务按中任务。微任务只限明确局部、可直接验收且未要求独立工位的事项，不能仅凭“新增本地资料”或编辑次数少就吞掉大范围任务。用户点名“当前会话直接修复”时在主窗推进，不擅自开工位。
+
+判定存疑时按**更高一档**执行（微按中、中按真），不得反向降档规避。
+
+只有用户明确要求固定产物演示时使用 `taskProfile:'demo'`；单目标普通中任务前置检查传 `taskProfile:'medium'`（不要求 demoPlan、demo artifact 或 watcher）；真实批次传 `taskProfile:'batch'`（独立 watcher 仍是必需门）。调度须显式给出档位；旧调用省略时接口保守按 batch，不默认套 demo。
 
 ## 首次体验 / 演示批次（OB3，2026-10-25 立；本节是**唯一**的首次运行规程）
 
@@ -33,27 +50,25 @@ description: DSH + SwarmOps MCP 多会话批次总调度，兼首次体验（演
 
 | # | 动作 | 调用 | 过关证据 |
 |---|---|---|---|
-| 1 | 前置检查 | `sessionFirstRunCheck({cwd, sessionId?, provider?, model?, reasoningEffort?, watcherLauncher?})`（**只读，无确认门**） | 返回 `verdict.mayOpenWindow: true`；同时拿到 `demoPlan`（runId + writeSet）与 `launcher.watchPrefix` |
+| 1 | 按任务档位核前置 | `sessionFirstRunCheck({cwd, taskProfile:'demo', sessionId?, provider?, model?, reasoningEffort?, probeWorkspace?})`（默认只读；调度显式给档位，旧调用省略按 batch） | 返回 `verdict.mayOpenWindow: true`、本进程计划 runId 与 launcher；medium/batch 不取 demoPlan |
 | 2 | 拿模型路由 | 用户点名 → 直接传；否则传 `sessionId` 让它从**本会话投影**取 | 返回 `model-route` 项为「静态检查通过」且 `source` 写明来源 |
-| 3 | 一次授权说明 | 把 `demoPlan` + 模型路由 + launcher + 风险整段讲给用户（见下「必须说清的五件事」） | 用户明确同意（"可以/开始/ok"） |
-| 4 | 开窗 | `sessionOpen`（先 `dry_run:true` 再 `confirm:true`） | 四值一致（见流程表第 2 步） |
-| 5 | 冻游标 → 投递 | `afterSeq = -1`（新空窗）；`sessionPrompt({mode:'queue', confirm:true})` | `executed: true` + `sessionDir` + `deliveryState` |
-| 6 | 派看守 | subagent + `session-log-watch-dsh` + **launcher 给的整串命令** | subagent id（记为 `watcherJobId` 来源） |
-| 7 | 收口核验 | `sessionDemoVerify({runId, cwd, workerSessionId, watcherJobId, frozenAfterSeq, turnEndSeq, turnEndKind, deliveryState, workerTurnStartMs})` | `evidence.canClaimVerified: true` 才可称"本次演示通过" |
+| 3 | 一次授权说明 | 把计划 + 模型路由 + launcher + 风险整段讲给用户（见下「必须说清的五件事」） | 用户明确同意（"可以/开始/ok"） |
+| 4 | 开窗 | `sessionOpen({runId,...})`（先 `dry_run:true` 再 `confirm:true`） | 四值一致，且返回 `runBindingVerified:true` |
+| 5 | 冻游标 → 投递 | `sessionPrompt({sessionId, runId, content, mode:'queue', confirm:true})`；服务端在投递前读取日志并返回冻结游标 | `executed:true` + 同一 `requestId` + `frozenAfterSeq` + `deliveryState` |
+| 6 | 派看守 | subagent + `session-log-watch-dsh`；任务单逐字包含 `sessionPrompt.watcherCommand` 或同一安装 launcher 的完整 command。子代理原样 `pwsh({command,run_in_background:true})`，回取同一个 job 的完整输出 | 分别记录 watcherSessionId（子代理 UUID）与 watcherJobId（实际 pwsh 作业 id），不得混用 |
+| 7 | 收口核验 | `sessionDemoVerify({runId,cwd,watcherSessionId,watcherJobId?})`；服务端另核 dispatcher 原生派发记录、watcher 原生启动及作业完成记录、匹配的 RELAY 首个终态 | 缺任何独立关联仍最高 accepted；四级齐备且 `canClaimVerified:true` 才可称本次演示通过（候选实现待集中验收） |
 
 **第 1 步不过就不开窗**（硬规则，不是建议）：
 
-- `mayOpenWindow: false` ⇒ **禁止**调 `sessionOpen`。按返回里的 `verdict.blockers` / `verdict.unknowns`
-  逐条讲给用户：缺前置的给可执行下一步；无法核实的**请用户就那几项点名**，不替他决定、不猜着放行。
-- 常见缺前置：工作区没在 GUI 里添加过（→ 让用户在 GUI 添加真实项目根，不要让他手改 JSON/UUID）、
-  宿主日志缺失、`@mongodb-js/zstd` 不可用（→ 逐包批准，不关闭全局安装脚本保护）、
-  没有模型路由（→ 请用户点名，**不用作者默认值、不取 `sessionList` 首条**）。
-- 前置检查**只读**：它不建目录、不写文件、不开窗。别把它当"已经开始了"。
+- `mayOpenWindow: false` ⇒ **禁止**调 `sessionOpen`。按 `verdict.blockers` / `verdict.unknowns` 逐项补真实证据后重新检查；**用户授权不能替代环境核验**，不得把 unknown 改写为 true。
+- 工作区可写性默认只读且为 unknown。`/swarmops check`、`guide`、未获正式执行授权的纯检查，以及微任务不执行写入探针。对已获用户授权、确需开执行窗的正式任务，调度自动先以 `probeWorkspace:true,dry_run:true` 预演专用探针，再携带**同一** `workspaceProbeId`、`probeWorkspace:true,confirm:true` 独占写入并回读，随后重检；这项程序确认不再单独问用户探针或回执过期。`dry_run:true` 始终优先。必须以真实探针回执和其它前置证据判定；不得把 `mayOpenWindow:false` / unknown 改成 true。探针失败、缺证或过期且无法重新取得有效证据时，保留原错停报；不重复刷探针、不换通道、不提权/修 ACL。探针文件按固定 UUID 专用计划保留，不覆盖、不删除；回执只证明当前 MCP 进程可写，不证明父窗口或未来 worker 的沙箱能力。已有任务授权不外推为任意写入、提权、付费、测试、构建、部署、发布或删除授权。
+- 调度显式传 `taskProfile`：普通中任务 `medium`（单窗，看守可免；不受 demo 产物计划门阻断）；真批次 `batch`（看守必需）；固定演示 `demo`。为兼容旧调用，接口省略时按 batch，绝不默认套 demo。
+- 当前进程重启会失去 runId/受理关联；回到前置检查重新生成计划，不接受自造或旧进程 runId。
 
 **必须说清的五件事（一次性说清，之后不再逐步追问）**
 
 1. 会开 **1 个** worker 窗 + 派 **1 个**独立 watcher；
-2. 会写哪些本地文件——逐条念 `demoPlan.writeSet`（产物 + 交接档），并说明"除此之外不写任何文件"；
+2. 会写哪些本地文件——若本任务符合自动探针条件，逐条列出 `workspaceProbe.writeSet` 并说明保留；这是执行计划披露，不是另行询问/等待探针确认；演示产物/交接档另逐条列出计划写入集，不把几类写入混为一项；
 3. 用哪条模型路由（provider / model / reasoningEffort）+ **来源**（用户点名 or 本会话 lastUsed）+ 可能费用
    （**不编造金额**：说明真实计费、演示只有一轮极短任务）；
 4. worker 权限固定 `danger-full-access`，并明说**它不是文件系统沙箱**（上下文隔离 ≠ 文件/进程隔离）；
@@ -74,7 +89,7 @@ description: DSH + SwarmOps MCP 多会话批次总调度，兼首次体验（演
 | ① accepted | 上游受理了投递 | 只能说"投递进去了"，**不能说"在跑"或"跑完了"** |
 | ② completed | 轮次终态 `completed` | 只能说"这一轮结束了"，**不是**验收通过（硬约束 6） |
 | ③ 候选交付 | 产物路径/内容/时间/哈希四项核验通过 | 可以说"产物在那儿且内容对" |
-| ④ 核验通过 | 再加主窗独立回读 + 终态落在冻结游标之后 + 有 worker/看守证据 | 只有到这里才可以说"本次演示通过" |
+| ④ 核验通过 | accepted、worker/watcher 完整独立关联、原冻结区间首终态、产物四项核验与主窗回读均齐备 | 以 `canClaimVerified:true` 为准；仅自报 id 或终态不升级。该关联候选仍待集中验收 |
 
 **主窗不得自己写产物来补完闭环**（那是最常见的一种冒充）。产物读不到就如实说读不到。
 
@@ -147,7 +162,7 @@ sessionOpen({
 预演看过摘要后，把 `dry_run: true` 换成 `confirm: true`、其余参数不动，再调一次。
 
 - `cwd` = 本会话所在工作区路径（`sessionList` 每条自带 cwd，可自查确认）；`workspaceId` 不传（server 解析）。
-- 三个模型字段：**主会话 = 当前会话（你自己）**。取值路径按序：① 用户/任务已点名配置（QA 批次、复现场境）→ 直接用点名值；② 未能点名 → 从 `sessionList` 找本会话条目，取其 `modelSelection.lastUsed` 原样照抄；③ 无法确认哪条是本会话（列表无 self 标识、多条近似、`lastUsed` 为 null）→ **视为关键值拿不到，停下报告**。**严禁从 `sessionList` 首条或任何非本人会话取配置**（2026-10-19 QA-R3-P1 实证：总舵主误用列表首条——恰是 QA 观察者会话的 `modelreply/step-5-preview/max`——开出四窗并连踩四轮阻塞；列表首条是"最近更新的会话"，不是"主会话"）。
+- 三个模型字段：**主会话 = 当前会话（你自己）**。取值路径按序：① 用户/任务已点名配置（QA 批次、复现场境）→ 直接用点名值；② 未点名 → 定向取本会话 `modelSelection`：有完整 `next` 时按下一轮配置选窗并标明“配置意图，非实跑证明”；`next` 确实为空才可沿用完整 `lastUsed` 并标明上一轮请求来源；`next` 存在但不完整时不回退旧模型。③ 身份或完整路由拿不到 → **停下报告**。**严禁从 `sessionList` 首条或任何非本人会话取配置**（2026-10-19 QA-R3-P1 实证：总舵主误用列表首条——恰是 QA 观察者会话的 `modelreply/step-5-preview/max`——开出四窗并连踩四轮阻塞；列表首条是"最近更新的会话"，不是"主会话"）。
 - 权限**不传**：`sessionOpen` 无 `preset` 参数，固定 `danger-full-access`；确需其他权限仅用户点名后事后用 `sessionSetPermission` 改（理由见硬约束 10）。
 - 若返回 `allStepsCompleted: false`，看 `failedStep` 停在哪，**停下报告**，不要重开一扇窗掩盖。
 - **开窗过关 = 值一致，不是字段存在（F01，2026-10-19 QA-M1 修复）**：`allStepsCompleted: true` 且字段齐，只证明四步调用未抛错。投任务前逐项核对：`sessionId` 非空；`cwd` = 本会话 cwd；`permission` = `danger-full-access`；`modelSelection.next` 的 `provider` / `model` / `reasoningEffort` = 本次请求值（主会话 `modelSelection.lastUsed` 照抄值或用户点名值）。**缺值或冲突 → 记未验证、停下报告、不投任务**；不重开窗掩盖，不无限重发设置命令。
@@ -214,6 +229,11 @@ sessionOpen({
 - **写已存在文件先 read；遇 FS_NOT_OBSERVED 必重试；禁把“未落盘”说成“已写入”（QA-R2-P1）**：写任何已存在文件前必须先 `read`；遇 `FS_NOT_OBSERVED`（`file has not been read — read the file, then retry`）必须 read 后重试写入，禁以“内容已相同”跳过落盘。总调度汇报“已写入”须有本次成功写入工具结果或文件 mtime 证据；worker 自报“未写入/文件已存在”不得转述为“已写入”。证据标记：2026-10-20 QA-R2-P1 / 总舵主 seq340（同内容旧文件掩盖本批零写入）。
 - **无新信息不发言**：watcher 未回报、无新事件时，主对话保持静默待命，不得刷"仍在等待"式状态轮次（实证：seq169/236/250/269 连续四轮空转，耗尽 goal 预算、打扰用户）。
 - **唤醒失效防御（O-R5-a，2026-10-20 QA-R5 实证）**：本流程依赖"孙窗 watcher 回报 / 外部决策经 send_message 唤醒父会话"推进收口，但 harness 存在失效形态——消息已注入（日志有 `agent/inbox/spliced`）而 agent 不生成：目标窗 `running=true` 却零新事件、无正文、无 turn/end（实证：总舵主三次注入后悬挂 40 分钟）。处置契约：投递/交还后若合理时间内目标窗无任何新事件（`watch --once --after-seq <冻结值>` 判 `STALLED`，或 sessionList 显示 running 但 tokenUsage 长时间不动），按**无进展**处置——立即核实各执行窗产物（read 磁盘 + 第四查口径）、把待决问题转达用户决策，**不无限干等下一次唤醒**；唤醒失效期间的等待、外部唤醒干预、产物核验全部单列记录。本条款是看守发现 STALLED 后的调度侧动作契约，不替代 watcher 看守本身。
+- **零交付轮核查一次即止（2026-10-26 A01，用户点名）**：轮次零落盘时只允许**一次**定向确认（终态 + 产物 glob 各一次），恢复优先于核查；不得对空轮反复回取。用户原话："第一步都没走通，有什么好核实的"。
+- **任务分级仪式（2026-10-26 A01/A02）**：按「任务分级」节定档执行——微任务主窗直接完成不开窗，中任务单窗可免看守，全套仪式只留真批次。实证：3 行字编辑套全仪式，两批合计浪费约 5 轮投递。
+- **任务单内嵌代码先实跑再发放（2026-10-26 A02 轮1）**：任务单中的代码模板必须先在临时副本实跑验证后才能投递；含中文标点的锚点一律要求 worker **从原稿逐字复制**，不经转述或转写。实证：主窗模板把中文句号写成半角句点 + 换行转义损坏，整轮零落盘急停（worker 按断言急停本身正确，责任在模板）。
+- **工具通道按需选择（2026-10-26 用户质询）**：普通文本读写用内置 read/write/edit 且只传业务参数；`browser_run_code_unsafe` 仅限标准工具做不到的用途（如 ASAR 二进制定位），不得当常规写文件通道。
+- **不撞已知拒绝（2026-10-26）**：已被参数校验或路由拒绝的调用（如空 provider、Session 不允许的模型路由）不得原样重试；换合规通道或停下报告。实证：同一路由连续被拒 3 次。
 
 ## 补充：中途失败的零件操作（正常流程用不到）
 
