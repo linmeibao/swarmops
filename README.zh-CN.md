@@ -20,18 +20,18 @@ SwarmOps 为 **DSH 多会话组织批次调度**：主会话明确范围和依�
 
 **v0.1.0 源码候选，尚未公开发布；未上 npm、Release 或插件市场。**
 
-- **已经接好？** 不重复安装，先做[首次体验只读前置检查](<docs/QUICKSTART.md#1-first-run-path-a--首次体验路径-a>)。
-- **从源码接入？** 按[构建与 MCP 接线步骤](<docs/QUICKSTART.md#3-path-c-build-from-source--路径-c从源码构建>)操作。现有 DSH bundle 已实现宿主技能 provider 与 MCP client 两处接线，也可手工接入。
-- **使用其他 MCP 客户端？** 见 [stdio 连接字段](<docs/QUICKSTART.md#mcp-client>)。客户端是控制入口；当前调度对象仍是 **DSH 会话**，不是原生 OpenCode 会话。
-- **想贡献？** 从[贡献指南](<CONTRIBUTING.md>)与[工作原理](<docs/PLAYBOOK.md>)开始。
+- **已经接好？** 不重复安装，先做[首次体验只读前置检查](<docs/QUICKSTART.zh-CN.md#1-first-run-path-a--首次体验路径-a>)。
+- **从源码接入？** 按[构建与 MCP 接线步骤](<docs/QUICKSTART.zh-CN.md#3-path-c-build-from-source--路径-c从源码构建>)操作。现有 DSH bundle 已实现宿主技能 provider 与 MCP client 两处接线，也可手工接入。
+- **使用其他 MCP 客户端？** 见 [stdio 连接字段](<docs/QUICKSTART.zh-CN.md#mcp-client>)。客户端是控制入口；当前调度对象仍是 **DSH 会话**，不是原生 OpenCode 会话。
+- **想贡献？** 从[贡献指南](<CONTRIBUTING.md>)与[工作原理](<docs/PLAYBOOK.zh-CN.md>)开始。
 
-**当前限制：** 开发候选，见[当前验证状态](<docs/VALIDATION.md>)。干净冷安装、声明的最低 Node.js、其他 OS/DSH 组合与固定 `runId` 首次体验仍未验证；不保证跨机、持续运行或即时介入。
+**当前限制：** 开发候选，见[当前验证状态](<docs/VALIDATION.zh-CN.md>)。干净冷安装、声明的最低 Node.js、其他 OS/DSH 组合与固定 `runId` 首次体验仍未验证；不保证跨机、持续运行或即时介入。
 
 ## 更多文档
 
-- [架构与流程](<docs/ARCHITECTURE.md>) · [工作原理](<docs/PLAYBOOK.md>)
-- [插件接入说明](<docs/PLUGIN-PACKAGING.md>) · [任务投递合同](<docs/SESSION-PROMPT-DELIVERY.md>)
-- [常见问题](<docs/FAQ.md>) · [术语表](<docs/GLOSSARY.md>)
+- [架构与流程](<docs/ARCHITECTURE.zh-CN.md>) · [工作原理](<docs/PLAYBOOK.zh-CN.md>)
+- [插件接入说明](<docs/PLUGIN-PACKAGING.zh-CN.md>) · [任务投递合同](<docs/SESSION-PROMPT-DELIVERY.zh-CN.md>)
+- [常见问题](<docs/FAQ.zh-CN.md>) · [术语表](<docs/GLOSSARY.zh-CN.md>)
 
 ## 一个批次的全貌
 
@@ -40,7 +40,7 @@ SwarmOps 为 **DSH 多会话组织批次调度**：主会话明确范围和依�
 *总调度协调，执行窗在范围内写入，看守只报状态不打分，主会话核对成果。英文标注版：[flow-batch-round.en.png](<docs/assets/flow-batch-round.en.png>)。*
 三个分支就是真正重要的三种结局 —— **读档待命**（还没有可交付的东西）、**需人拍板**、**候选交付**（再走交接档 + 独立文件核对）。
 
-**一轮会在哪里停下来。** 轮次以 `aborted` 或 `error` 结束、或者还没有终态时，**不会**进入候选交付分支：原样上报并停在原地。看守读取失败意味着"终态未知"，不等于"worker 失败"；停看守不等于停 worker。同一轮在[架构](<docs/ARCHITECTURE.md>)里还给出了组件边界。
+**一轮会在哪里停下来。** 轮次以 `aborted` 或 `error` 结束、或者还没有终态时，**不会**进入候选交付分支：原样上报并停在原地。看守读取失败意味着"终态未知"，不等于"worker 失败"；停看守不等于停 worker。同一轮在[架构](<docs/ARCHITECTURE.zh-CN.md>)里还给出了组件边界。
 
 同一轮还有六格漫画版 —— 面向人的概括，不是连线图：[numbered zh](<docs/assets/batch-round-strip.numbered.zh.jpg>) · [numbered en](<docs/assets/batch-round-strip.numbered.en.jpg>)。
 
@@ -67,7 +67,7 @@ flowchart LR
 
 ## 排错
 
-工具不见了，先核宿主是否加载 MCP，不急着重装。用户同名技能副本优先于随包副本；看到技能不证明实际消费来源。看守读取失败表示执行窗终态未知，停看守不等于停执行窗。投递 `unknown` 时先核现场，不能盲目重投。见[快速开始](<docs/QUICKSTART.md>)、[FAQ](<docs/FAQ.md>)与[投递合同](<docs/SESSION-PROMPT-DELIVERY.md>)。
+工具不见了，先核宿主是否加载 MCP，不急着重装。用户同名技能副本优先于随包副本；看到技能不证明实际消费来源。看守读取失败表示执行窗终态未知，停看守不等于停执行窗。投递 `unknown` 时先核现场，不能盲目重投。见[快速开始](<docs/QUICKSTART.zh-CN.md>)、[FAQ](<docs/FAQ.zh-CN.md>)与[投递合同](<docs/SESSION-PROMPT-DELIVERY.zh-CN.md>)。
 
 ## 权限、网络与费用
 
@@ -79,8 +79,8 @@ flowchart LR
 
 - **MCP server：** DSH 开窗设置、投递、转答问题、列会话、定向回取正文及只读首次检查。持续观察走 CLI，不反复轮询 MCP。
 - **CLI：** `init`、`status`、`watch`、`register`、`doctor`、`launcher`、`firstrun`。源码构建后用 `node dist/cli.js --help` 查看参数。
-- **技能：** [总调度](<skills/batch-dispatch-dsh/SKILL.md>)、[看守](<skills/session-log-watch-dsh/SKILL.md>)、[交接](<skills/session-handoff/SKILL.md>)定义执行规程；[PLAYBOOK](<docs/PLAYBOOK.md>)解释原理。
-- **参考：** [架构](<docs/ARCHITECTURE.md>)、[术语表](<docs/GLOSSARY.md>)、[验证记录](<docs/VALIDATION.md>)。
+- **技能：** [总调度](<skills/batch-dispatch-dsh/SKILL.md>)、[看守](<skills/session-log-watch-dsh/SKILL.md>)、[交接](<skills/session-handoff/SKILL.md>)定义执行规程；[PLAYBOOK](<docs/PLAYBOOK.zh-CN.md>)解释原理。
+- **参考：** [架构](<docs/ARCHITECTURE.zh-CN.md>)、[术语表](<docs/GLOSSARY.zh-CN.md>)、[验证记录](<docs/VALIDATION.zh-CN.md>)。
 
 不另做工作流 DSL、worker 运行时、调度常驻进程、仪表盘或 CI 流水线。本机 `.agents/` 报告与原始会话日志不作为公开贡献材料。
 

@@ -186,11 +186,13 @@ test('OB5.7 scripts 无生命周期安装钩子（安装时不执行任意脚本
 test('OB5.5 files 白名单精确覆盖运行入口与完整根规范', () => {
   const expected = [
     'dist/', 'lib/', 'skills/', 'templates/', 'cordis.patch.yml',
-    'README.md', 'README.zh-CN.md', 'LICENSE', 'SECURITY.md', 'SECURITY-V2-实施版.zh-CN.md',
+    'README.md', 'README.zh-CN.md', 'LICENSE', 'SECURITY.md', 'SECURITY.zh-CN.md',
+    'SECURITY-V2-implementation.md', 'SECURITY-V2-implementation.zh-CN.md',
     'CONTRIBUTING.md', 'CODE_OF_CONDUCT.md', 'SUPPORT.md', 'CHANGELOG.md',
   ];
   assert.deepEqual(pkg.files, expected, 'files 必须是精确文件集合；禁止 docs/ 或 docs/assets/ 目录兜底');
-  assert.ok(pkg.files.includes('SECURITY-V2-实施版.zh-CN.md'), '完整根安全规范必须纳入');
+  assert.ok(pkg.files.includes('SECURITY.zh-CN.md'), '完整根安全规范必须中英成对纳入');
+  assert.ok(pkg.files.includes('SECURITY-V2-implementation.zh-CN.md'), '完整根安全规范必须纳入');
   for (const entry of pkg.files) {
     assert.equal(typeof entry, 'string');
     assert.ok(!entry.startsWith('!'), `files 不支持否定项：${entry}`);
