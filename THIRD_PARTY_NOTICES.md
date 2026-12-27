@@ -8,8 +8,8 @@ The release build bundles the official `@modelcontextprotocol/sdk@1.32.1` and th
 
 The generated inventory and retained complete license/notice texts are shipped with the compiled SDK:
 
-- [Bundled dependency inventory](<dist/mcp/bundled-dependencies.json>)
-- [Complete dependency licenses and notices](<dist/mcp/THIRD-PARTY-LICENSES.txt>)
+- Bundled dependency inventory, `dist/mcp/bundled-dependencies.json`
+- Complete dependency licenses and notices, `dist/mcp/THIRD-PARTY-LICENSES.txt`
 
 These are release-build artifacts. A release must retain them; the build fails if a bundled dependency has no license or notice file. The build tool is a development dependency, not an installation requirement for plugin users.
 

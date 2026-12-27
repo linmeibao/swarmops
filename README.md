@@ -2,7 +2,10 @@ English | [中文](<README.zh-CN.md>)
 
 <h1 align="center">SwarmOps: Let AI Do the Work, Not Make You Watch It</h1>
 
-> **Status:** Archived personal research experiment for DSH desktop session orchestration. No longer maintained; kept for design reference only.
+> [!CAUTION]
+> **Archived Early Personal Research Prototype | No Stable Release | Not Recommended for Use (Discontinued / Unmaintained)**
+>
+> This prototype for DSH desktop session orchestration has no stable version. Maintenance and support have ended. It is preserved only as a historical record of personal research and engineering decisions. Do not use it in real projects.
 
 <p align="center"><strong>Connect task planning, progress tracking, and result checks in AI development—spend less time nudging work forward and copying messages around.</strong></p>
 

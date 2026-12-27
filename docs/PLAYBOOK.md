@@ -15,7 +15,7 @@ SwarmOps separates task execution, state observation, and delivery verification.
 - **Project scaffolding is optional.** `init` fills gaps only; it does not install skills, register MCP, or modify `.gitignore`. Use `--guide-to-root` explicitly for a root guide; subdirectory instructions are not guaranteed to load automatically. Unknown business placeholders remain for completion; fallback does not fabricate a complete guide.
 - **Keep local material private.** Keep `.agents/` handoffs, audits, and raw session content local, and check the project's ignore policy. Keep configuration, logs, and contribution material separate.
 
-Preview registration and verify the target first. Experimental `--write` is a limited layout edit, not a general YAML transaction, lock, or reliable rollback; do not use it for concurrent config writes. After failure, inspect the state and backup rather than retrying blindly. See [quick start](<QUICKSTART.md#permissions-and-cost>) and [security](<SECURITY.md>) for permissions, network, cost, and security boundaries.
+Preview registration and verify the target first. Experimental `--write` is a limited layout edit, not a general YAML transaction, lock, or reliable rollback; do not use it for concurrent config writes. After failure, inspect the state and backup rather than retrying blindly. See [quick start](<QUICKSTART.md#setup>) and [security](<SECURITY.md>) for permissions, network, cost, and security boundaries.
 
 ## 1. Roles and separation of duties
 

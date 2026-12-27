@@ -58,7 +58,7 @@
 
 ## `register --write` 可以自动执行吗？
 
-应按实验性注册处理。优先运行 `swarmops register` 预览并人工检查。`--write`/`--force` 需要明确授权，不是通用 YAML 事务或锁。获准的有限条件恢复仍可能以 exit 1 结束；失败后检查真实文件与备份，不要重开或补做关闭重试。见[安全说明](<SECURITY.md#experimental-host-registration--实验性宿主注册>)。
+应按实验性注册处理。优先运行 `swarmops register` 预览并人工检查。`--write`/`--force` 需要明确授权，不是通用 YAML 事务或锁。获准的有限条件恢复仍可能以 exit 1 结束；失败后检查真实文件与备份，不要重开或补做关闭重试。见[安全说明](<SECURITY.zh-CN.md#authorization>)。
 
 ## 卸载之后什么会留下？
 

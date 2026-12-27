@@ -58,7 +58,7 @@ No. The latest full run was **458 tests = 456 pass / 0 fail / 2 skip, exit 0**. 
 
 ## Is `register --write` safe to run automatically?
 
-Treat registration as experimental. Prefer the `swarmops register` preview and manual review. `--write`/`--force` require explicit authorization and are not a general YAML transaction or lock. A permitted conditional recovery can still exit 1; do not reopen or retry-close, and inspect the actual file and backup after a failure. See [SECURITY.md](<SECURITY.md#experimental-host-registration--实验性宿主注册>).
+Treat registration as experimental. Prefer the `swarmops register` preview and manual review. `--write`/`--force` require explicit authorization and are not a general YAML transaction or lock. A permitted conditional recovery can still exit 1; do not reopen or retry-close, and inspect the actual file and backup after a failure. See [SECURITY.md](<SECURITY.md#authorization>).
 
 ## What survives uninstalling?
 
