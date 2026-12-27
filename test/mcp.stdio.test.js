@@ -11,7 +11,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 
@@ -35,15 +35,18 @@ class McpProbe extends StdioProbe {
   }
 }
 
-test('SO-01/02/05 stdio medium preflight: native evidence, dry-run priority and confirmed probe without opening a worker', { timeout: 20_000 }, async () => {
+for (const repoMode of ['ignored-repo', 'no-repo', 'unignored-repo', 'deep-unknown']) test(`SO-01/02/05 stdio medium preflight ${repoMode}: native evidence, dry-run priority and confirmed probe without opening a worker`, { timeout: 20_000 }, async () => {
   const scratch = makeScratch('preflight-medium');
-  const cwd = join(scratch, 'project'), harness = join(scratch, 'harness'), profile = join(harness, 'profiles', 'web');
+  const projectRoot = join(scratch, 'project');
+  const cwd = repoMode === 'deep-unknown' ? join(projectRoot, ...Array(66).fill('d')) : projectRoot;
+  const harness = join(scratch, 'harness'), profile = join(harness, 'profiles', 'web');
   const mock = new MockDshServer();
   await withMockProbe(mock, async useProbe => {
     await mock.start(cwd, join(scratch, 'other'));
     mock.rpcOk = true;
-    mkdirSync(join(cwd, '.git'), { recursive: true });
-    writeFileSync(join(cwd, '.gitignore'), '.agents/\n', 'utf8');
+    mkdirSync(cwd, { recursive: true });
+    if (repoMode !== 'no-repo') mkdirSync(join(projectRoot, '.git'), { recursive: true });
+    if (repoMode === 'ignored-repo' || repoMode === 'deep-unknown') writeFileSync(join(projectRoot, '.gitignore'), '.agents/\n', 'utf8');
     mkdirSync(join(harness, 'storages'), { recursive: true });
     mkdirSync(profile, { recursive: true });
     writeFileSync(join(profile, 'cordis.patch.yml'), '- insert: []\n', 'utf8');
@@ -51,7 +54,9 @@ test('SO-01/02/05 stdio medium preflight: native evidence, dry-run priority and 
     const uuid = '11111111-aaaa-4bbb-8ccc-000000000001';
     const sessionId = `session-${uuid}`;
     const body = readFileSync(join(SERVER_JS, '..', '..', '..', 'skills', 'batch-dispatch-dsh', 'SKILL.md'), 'utf8');
-    const wrapped = `<skill_content name="batch-dispatch-dsh">\n<skill_resources>\nResources for this skill are managed by provider "swarmops-bundled".\n</skill_resources>\n<skill_instructions>\n${body}\n</skill_instructions>\n</skill_content>`;
+    const { renderSkillContent } = await import('@deepseek-ai/dsh-skill');
+    const wrapped = renderSkillContent({ name: 'batch-dispatch-dsh', content: body,
+      resourceBase: { kind: 'directory', path: join(SERVER_JS, '..', '..', '..', 'skills', 'batch-dispatch-dsh') } });
     await writeSyntheticV4Log(join(harness, 'sessions', '--fixture--', sessionId), { uuid, cwd, events: [
       { type: 'tool/call', data: { callId: 'native-skill', name: 'skill', arguments: JSON.stringify({ name: 'batch-dispatch-dsh' }) } },
       { type: 'tool/result', data: { message: { toolCallId: 'native-skill', isError: false, content: [{ type: 'text', text: wrapped }] } } },
@@ -71,8 +76,23 @@ test('SO-01/02/05 stdio medium preflight: native evidence, dry-run priority and 
     const dry = await invoke({ probeWorkspace: true, dry_run: true });
     assert.equal(dry.verdict.mayOpenWindow, false);
     assert.equal(dry.demoPlan, null, 'ordinary medium task must not generate a demo ceremony');
-    assert.equal(dry.checks.find(c => c.id === 'watcher-launcher').state, 'visible');
+    assert.equal(dry.checks.find(c => c.id === 'watcher-launcher').state, 'static-ok', '开窗必配看守：medium 也必须是看守前置门');
     assert.equal(existsSync(join(cwd, '.agents')), false);
+    const privacyBlocked = repoMode === 'unignored-repo' || repoMode === 'deep-unknown';
+    assert.equal(dry.checks.find(c => c.id === 'repo-exposure').state, privacyBlocked ? 'unverifiable' : 'static-ok');
+    if (repoMode === 'no-repo') assert.match(dry.checks.find(c => c.id === 'repo-exposure').detail, /不在 Git 仓库内/, 'the no-repo fixture must really be outside a Git worktree');
+    if (repoMode === 'deep-unknown') assert.match(dry.checks.find(c => c.id === 'repo-exposure').detail, /上溯上限|无法读取/);
+    if (privacyBlocked) {
+      assert.equal(dry.verdict.mayOpenWindow, false, 'real unignored or unverified repositories must remain blocked');
+      assert.equal(dry.workspaceProbe.executed, false, 'a dry plan must never count as a completed write');
+      const blocked = await invoke({ probeWorkspace: true, workspaceProbeId: dry.workspaceProbe.id, confirm: true });
+      assert.equal(blocked.workspaceProbe.executed, false, 'confirmation cannot bypass an unresolved privacy gate');
+      assert.equal(blocked.verdict.mayOpenWindow, false);
+      assert.equal(existsSync(join(cwd, '.agents')), false);
+      assert.equal(mock.requests.filter(r => r === 'POST /api/session/create').length, 0);
+      assert.equal(mock.requests.filter(r => r === 'POST /api/session/prompt').length, 0);
+      return;
+    }
     const id = dry.workspaceProbe.id;
     await invoke({ probeWorkspace: true, workspaceProbeId: id, confirm: true, dry_run: true });
     assert.equal(existsSync(join(cwd, '.agents')), false, 'explicit dry_run wins over confirm');
@@ -118,14 +138,14 @@ test('stdio 探针多连：initialize → tools/list(十二工具) → sessionLi
     assert.ok(typeof init.result.serverInfo.version === 'string');
     probe.notify('notifications/initialized', {});
 
-    // ② tools/list：流水线十二工具在位（sessionWatch 默认不暴露，见文件末尾的暴露边界测试）
-    // OB3.3/OB3.5 起增两件**只读**工具：sessionFirstRunCheck（前置检查）与 sessionDemoVerify（产物核验 +
-    // 证据阶梯）。它们不写任何东西，进默认集不会诱使模型误发写动作；反之缺了它们，模型只能"凭感觉"开窗。
+    // ② tools/list：流水线工具在位（sessionWatch 默认不暴露，见文件末尾的暴露边界测试）
+    // 新增 sessionWorkspaceConsent 是**写类**工具（默认 dry_run），用于每工作区一次授权 + 探针回执；
+    // 它不改变原有写门，只是把"用户每次替内部探针作答"收敛成一次。
     const tools = await request('tools/list', {});
     const names = tools.result.tools.map((t) => t.name);
     assert.deepEqual(
       [...names].sort(),
-      ['sessionOpen', 'sessionCreate', 'sessionAnswerQuestion', 'sessionFirstRunCheck', 'sessionDemoVerify', 'sessionLastReply', 'sessionList', 'sessionPrompt', 'sessionRename', 'sessionSelectModel', 'sessionSetPermission', 'sessionTurnRange'].sort(),
+      ['sessionOpen', 'sessionCreate', 'sessionAnswerQuestion', 'sessionWorkspaceConsent', 'sessionFirstRunCheck', 'sessionDemoVerify', 'sessionLastReply', 'sessionList', 'sessionPrompt', 'sessionRename', 'sessionSelectModel', 'sessionSetPermission', 'sessionTurnRange'].sort(),
     );
 
     // ③ sessionList：走 mock HTTP（auth 建会话+RPC 信封），两条 mock 会话
@@ -932,6 +952,8 @@ test('IT06/O04-a: 上游已接收但响应丢失 → 明确失败（非成功）
       error: 'MCP 工具执行失败；异常详情已脱敏。',
       requestId: received[0].payload.args.request.requestId,
       deliveryState: 'unknown',
+      watcherTask: null,
+      watcherTaskStatus: 'not-accepted',
     });
     assert.equal(payload.executed, undefined, '不得给出 executed 成功事实');
     assert.ok(!('sessionDir' in payload), '失败结果不得带 sessionDir（带路径会被读成"已投递"）');
@@ -1307,7 +1329,8 @@ test('IT06/O04-h: accepted 后结果序列化抛错仍保留同键受理事实�
     const payload = JSON.parse(text);
     const requestId = received[0].payload.args.request.requestId;
     assert.match(requestId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
-    assert.deepEqual(payload, { error: 'MCP 工具执行失败；异常详情已脱敏。', requestId, deliveryState: 'accepted' });
+    assert.deepEqual(payload, { error: 'MCP 工具执行失败；异常详情已脱敏。', requestId, deliveryState: 'accepted',
+      watcherTask: null, watcherTaskStatus: 'receipt-error' });
     assert.equal(payload.executed, undefined, '本地格式化失败不可伪称整条工具成功');
     const audit = readAudit(env.SWARMOPS_AUDIT_DIR);
     const entries = audit.entries.filter((entry) => entry.tool === 'sessionPrompt');
@@ -1614,6 +1637,42 @@ test('B5/P2: 审计失败第一块始终完整JSON，警告独立固定脱敏，
         for (const secret of [marker, env.SWARMOPS_AUDIT_DIR, 'PRIVATE_UPSTREAM_SECRET']) assert.ok(!text.includes(secret), `${label}: 不泄露本地或上游异常`);
         assert.ok(!/ENOTDIR|EEXIST|mkdir/.test(response.result.content[1].text));
       }
+    });
+  });
+});
+
+test('first-value: stdio compact preflight preserves every gate and supplies explicit host worker runtime', { timeout: 30_000 }, async () => {
+  const scratch = makeScratch('first-value-preflight');
+  const mock = new MockDshServer();
+  await withMockProbe(mock, async (useProbe) => {
+    const cwd = join(scratch, 'project');
+    await mock.start(cwd, join(scratch, 'other'));
+    mock.rpcOk = true;
+    const env = deliveryEnv(scratch);
+    mock.writeHarnessLog(env.SWARMOPS_HARNESS_LOG);
+    await p2Probe(useProbe, env, async (probe) => {
+      const args = { cwd, sessionId: mock.items[0].sessionId, taskProfile: 'medium' };
+      const get = async (extra) => {
+        const response = await probe.request('tools/call', { name: 'sessionFirstRunCheck', arguments: { ...args, ...extra } });
+        assert.equal(response.result.isError, false);
+        return { text: response.result.content[0].text, data: JSON.parse(response.result.content[0].text) };
+      };
+      const full = await get({ detail: 'full' });
+      const summary = await get({ detail: 'summary' });
+      const { rendered, ...evidence } = full.data;
+      assert.deepEqual(summary.data, { ...evidence, detail: 'summary' });
+      assert.ok(summary.text.length < full.text.length);
+      assert.equal(summary.data.verdict.mayOpenWindow, false, 'missing native skill evidence still blocks launch');
+      assert.ok(summary.data.verdict.unknowns.length > 0);
+      assert.equal(summary.data.workerRuntime.schema, 'swarmops.worker-runtime/1');
+      assert.ok(isAbsolute(summary.data.workerRuntime.executable));
+      assert.match(summary.data.workerRuntime.example.command, /node:fs/);
+      assert.equal(summary.data.workerRuntime.source.executable, 'process.execPath');
+      assert.equal(summary.data.workerRuntime.env.DSH_SESSION_ID, undefined);
+      assert.equal(summary.data.workspaceProbe, null);
+      assert.equal(mock.requests.filter(line => line.startsWith('POST ') && line !== 'POST /api/session/list').length, 0);
+      const invalid = await probe.request('tools/call', { name: 'sessionFirstRunCheck', arguments: { ...args, detail: 'guess' } });
+      assert.equal(invalid.result.isError, true);
     });
   });
 });

@@ -464,7 +464,8 @@ export function resolveTrustedSessionContext(input: {
 
 /** 仓库暴露面：是否在 Git 仓库内、`.agents/` 是否被忽略 */
 export interface RepoExposure {
-  isRepo: boolean;
+  /** null means ancestry could not be fully checked; never treat it as a verified non-repository. */
+  isRepo: boolean | null;
   gitRoot: string | null;
   /** 'yes'=明确被忽略；'no'=明确没被忽略；'unknown'=无法判定（含 negate 规则） */
   agentsIgnored: 'yes' | 'no' | 'unknown';
@@ -472,15 +473,20 @@ export interface RepoExposure {
 }
 
 /** 从 cwd 向上找 `.git`（目录或文件都算：worktree 的 `.git` 是文件） */
-function findGitRoot(start: string): string | null {
+function findGitRoot(start: string): string | null | undefined {
   let current = resolve(start);
   for (let depth = 0; depth < 64; depth += 1) {
-    if (existsSync(join(current, '.git'))) return current;
+    try {
+      const metadata = statSync(join(current, '.git'));
+      return metadata.isDirectory() || metadata.isFile() ? current : undefined;
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
+    }
     const parent = dirname(current);
     if (parent === current) return null;
     current = parent;
   }
-  return null;
+  return undefined;
 }
 
 /** 判断一行 .gitignore 是否忽略 `.agents`（只认最常见的几种写法，其余记 unknown） */
@@ -510,6 +516,14 @@ export function classifyIgnoreLine(line: string): 'yes' | 'no' | 'unknown' {
  */
 export function detectRepoExposure(cwd: string, options: { gitRoot?: string | null } = {}): RepoExposure {
   const gitRoot = options.gitRoot !== undefined ? options.gitRoot : findGitRoot(cwd);
+  if (gitRoot === undefined) {
+    return {
+      isRepo: null,
+      gitRoot: null,
+      agentsIgnored: 'unknown',
+      reason: 'Git 祖先探测达到只读上溯上限，或目录元信息无法读取：无法核实版本控制暴露面，不能按非仓库放行。',
+    };
+  }
   if (gitRoot === null) {
     return {
       isRepo: false,

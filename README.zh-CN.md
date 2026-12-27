@@ -2,6 +2,8 @@
 
 <h1 align="center">SwarmOps：让 AI 干活，不是让你盯着 AI 干活</h1>
 
+> **状态说明**：本项目为早期 DSH 桌面端多会话编排个人研究存档，现已停止维护（仅作思路与设计参考，不建议直接投入生产）。
+
 <p align="center"><strong>把 AI 开发中的任务安排、进度跟踪和结果核对串起来，少催一次继续，少搬一轮消息。</strong></p>
 
 <p align="center">
@@ -37,7 +39,7 @@
 >
 > 在确认的范围内安排执行；每批结束后核对结果，告诉我做了什么、还有什么没做。需要我决定的事，带回来问我。
 
-**主对话安排和检查，执行窗干活，看守跟踪状态。**
+**主对话安排和检查，执行窗干活，独立看守跟踪状态。** 只要开执行窗（含中任务），就配独立看守；DSH 子代理不算另开执行窗。完成后主对话带回结果与核验情况，不需要你再追问。
 
 ![明亮工作室中，开发者抱猫休息，工头安排任务，执行机器人工作，猫头鹰观察状态](<docs/assets/ChatGPT 图像 2026年10月30日 16_06_13-6.png>)
 
@@ -61,7 +63,7 @@
 
 ### 👷 一轮批次，六个环节
 
-**授权 → 开窗 → 执行 → 看守 → 核验 → 验收**。工头负责安排和核对，猫头鹰观察状态，最后把结果交回给你。
+**工作区一次授权 → 开窗 → 执行 → 看守 → 核验 → 验收**。工头负责安排和核对，猫头鹰观察状态，主对话主动把结果带回来，不需要再催问。
 
 ![明亮色六格流程漫画：授权、开窗、执行、看守、核对和接收；猫头鹰只观察，主对话核对，由用户验收](<docs/assets/ChatGPT 图像 2026年10月30日 16_06_20-10.png>)
 
@@ -79,12 +81,17 @@ SwarmOps 由 **MCP 工具、CLI 和技能规程**配合工作。当前调度 DSH
 
 ## 🚀 想试一下？从这里开始
 
-> **[先跑一个小批次 → 快速开始](<docs/QUICKSTART.md>)**
+> **安装启用 → 一句话交代任务 → 每个工作区一次性授权 → 看执行、拿结果。** [快速开始](<docs/QUICKSTART.zh-CN.md>)
 
-- **已经接入：** 先做只读前置检查，不用重装。
-- **第一次接入：** 按快速开始中的源码步骤准备。
+1. 在 DSH 插件页安装本地候选包并启用，使用已配置好的模型和工作区。
+2. 直接说“用 SwarmOps 帮我……”；不必先学 skill、复制命令或安装开发环境。
+3. 还没具体任务？`/swarmops try` 是正式支持的可选真实体验：在独立会话中整理当前目录第一层的文件类型概况，不读内容、不改原文件。它不替代你的真实任务，也不是必须先跑的演示。空 `/swarmops` 仍然只做只读 `check`，不会开始任务。
 
-**当前是 v0.1.0 开发候选**，尚未发布到 npm、Release 或插件市场，已有验证主要来自 Windows 桌面 DSH。执行窗使用完全控制权限，不是沙箱；模型调用使用你的账户并产生费用。具体限制见验证状态与[安全说明](<docs/SECURITY.md>)。
+**每个工作区一次性授权：** 首次开工时只问一次：是否允许在 `.agents/` 写入运行记录、是否顺带把 `.agents/` 加入忽略，并确认模型计费与执行窗完全控制权限。同意后，本工作区后续任务不再重复问；换工作区才再问。拒绝工作区开工授权则降级只读，不开执行窗、不写运行记录，也不改忽略规则。新增业务取舍、范围外操作、删除或发布仍须另行确认。
+
+**当前是 v0.1.0 开发候选**，未发布到 npm、Release 或插件市场；未发布前版本保持 0.1.0。本轮首效改造待获授权后 Mac 真机复测，不把目标时长或源码测试当已达到的性能或覆盖成绩。执行窗固定 `danger-full-access`，不是文件沙箱；父会话不强制完全权限，但须以实际 sandbox 与看守启动证据为准，不能由一次 `workspace-write` 通过推断所有环境都够。探针和运行记录仍有明确写入范围，模型调用使用你的账户并计费；缓存 token 累计值不是账单，也不能据此估算费用。见[安全说明](<docs/SECURITY.zh-CN.md>)。
+
+**更新候选包后：** 以宿主实际安装结果及其卸载提示为准，插件不擅自推翻这些规则。更新包可能需要手动完全退出并重开 DSH 一次。用 `/swarmops check` 看命令 `loaded`/`live` 的 generation 标签（`swarmops+version+hash`）和 `same`/`different`/`unknown`：`different` 时完全退出重开一次再查；`unknown` 是无法核实，不能据此认定就绪。命令依据自身真实 entry 与实际宿主目录观察，不能认证独立运行的 MCP 进程；后者须另用 `sessionFirstRunCheck` 核 `candidateIdentity.generation`。`guide` 与交接回执也会指向此入口。这些是插件命令输出，不承诺改变 DSH 安装成功卡或插件详情页，也不自动重启宿主。
 
 <a id="docs"></a>
 
@@ -92,29 +99,29 @@ SwarmOps 由 **MCP 工具、CLI 和技能规程**配合工作。当前调度 DSH
 
 | 你想了解什么 | 从这里看 |
 |---|---|
-| 怎么接入、检查条件、跑第一个小批次 | [快速开始](<docs/QUICKSTART.md>) |
-| 主对话、执行窗和看守怎么配合 | [架构说明](<docs/ARCHITECTURE.md>) |
-| 权限、数据保护和哪些操作要先问你 | [安全说明](<docs/SECURITY.md>) |
-| 测过什么，还有什么没验证 | 验证状态 |
+| 怎么接入、检查条件、跑第一个小批次 | [快速开始](<docs/QUICKSTART.zh-CN.md>) |
+| 主对话、执行窗和看守怎么配合 | [架构说明](<docs/ARCHITECTURE.zh-CN.md>) |
+| 权限、数据保护和哪些操作要先问你 | [安全说明](<docs/SECURITY.zh-CN.md>) |
+| 各版本有哪些变更 | [变更记录](<docs/CHANGELOG.zh-CN.md>) |
 
 <a id="support"></a>
 
 ## 💬 反馈与联系
 
-哪里不好用，或你也有一套想交给 AI 的批次，欢迎到 **[GitHub Issues](https://github.com/linmeibao/swarmops/issues)** 聊聊。复现步骤和诊断信息怎么整理，见[支持说明](<docs/SUPPORT.md>)。
+哪里不好用，或你也有一套想交给 AI 的批次，欢迎到 **[GitHub Issues](https://github.com/linmeibao/swarmops/issues)** 聊聊。复现步骤和诊断信息怎么整理，见[支持说明](<docs/SUPPORT.zh-CN.md>)。
 
-安全问题按[安全说明](<docs/SECURITY.md>)反馈，不要公开凭据、原始日志或漏洞利用细节。
+安全问题按[安全说明](<docs/SECURITY.zh-CN.md>)反馈，不要公开凭据、原始日志或漏洞利用细节。
 
 ## 🤝 参与贡献
 
-[贡献指南](<docs/CONTRIBUTING.md>) · [行为公约](<docs/CODE_OF_CONDUCT.md>) · [变更记录](<docs/CHANGELOG.md>)
+[贡献指南](<docs/CONTRIBUTING.zh-CN.md>) · [行为公约](<docs/CODE_OF_CONDUCT.zh-CN.md>) · [变更记录](<docs/CHANGELOG.zh-CN.md>)
 
 ---
 
 <p align="center">
-  <a href="docs/QUICKSTART.md">快速开始</a> ·
-  <a href="docs/ARCHITECTURE.md">架构说明</a> ·
-  <a href="docs/SECURITY.md">安全说明</a> ·
+  <a href="docs/QUICKSTART.zh-CN.md">快速开始</a> ·
+  <a href="docs/ARCHITECTURE.zh-CN.md">架构说明</a> ·
+  <a href="docs/SECURITY.zh-CN.md">安全说明</a> ·
   <a href="LICENSE">MIT 许可证</a>
 </p>
 

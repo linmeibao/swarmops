@@ -2060,17 +2060,17 @@ async function cmdFirstRun(args: string[]): Promise<number> {
     checks.push({
       id: 'watcher-launcher',
       label: '看守启动命令（launcher）',
-      state: taskProfile === 'medium' ? 'visible' : launcherAvailable ? 'static-ok' : 'missing-prerequisite',
-      detail: taskProfile === 'medium' ? '中任务可免看守，本项不作为开窗门。'
-        : launcherAvailable ? `当前运行时生成且入口存在：${launcher.watchPrefix}；仅静态前置，非实跑证明。`
-          : '当前运行时可执行文件或包内 CLI 不存在。',
+      state: launcherAvailable ? 'static-ok' : 'missing-prerequisite',
+      detail: launcherAvailable
+        ? `当前运行时生成且入口存在：${launcher.watchPrefix}；所有开窗任务（含 medium）都需看守，此项仅静态前置。`
+        : '当前运行时可执行文件或包内 CLI 不存在；只要开窗就必须有看守，故任何档位不得开窗。',
       hint: launcherCommand === null ? undefined : '旧 --launcher 输入仅作说明，不用调用方字符串补证。',
     });
     // ⑦ Git/隐私暴露面
     checks.push({
       id: 'repo-exposure',
       label: '版本控制暴露面（.agents/ 是否被忽略）',
-      state: exposure.agentsIgnored === 'yes' ? 'static-ok' : exposure.agentsIgnored === 'no' ? 'unverifiable' : 'unverifiable',
+      state: exposure.isRepo === false || exposure.agentsIgnored === 'yes' ? 'static-ok' : 'unverifiable',
       detail: exposure.reason,
       hint: exposure.agentsIgnored === 'no'
         ? '本工具不会偷偷改忽略规则；若不愿这些文件进版本控制，请单独授权后自行添加规则。'

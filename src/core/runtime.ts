@@ -36,7 +36,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
 
 /** ============ 类型 ============ */
 
@@ -52,6 +52,7 @@ export type PathSource =
   | 'env:DSH_PROFILE_DIR'
   | 'env:DSH_PROFILE'
   | 'derived:harness'
+  | 'derived:platform-log'
   | 'derived:profile'
   | 'default-layout';
 
@@ -90,6 +91,12 @@ export interface HostIdentity {
   webUrl: string | null;
 }
 
+/** 启动事实的来源；显式测试/调用方覆盖不能冒充本进程实测。 */
+export interface HostLaunchSource {
+  executable: 'process.execPath' | 'option:launch.executable' | 'runtimeContext.launch';
+  runtime: 'process.versions.electron' | 'option:launch.electron' | 'runtimeContext.launch';
+}
+
 /**
  * 宿主启动合同（OB2.3 方案 A）：用 `process.execPath` + `ELECTRON_RUN_AS_NODE=1`
  * 拉起子进程。依据（OB1b 实测）：
@@ -107,6 +114,8 @@ export interface HostLaunchContract {
   executable: string;
   /** 必须显式传给子进程的环境（只含非敏感定位值） */
   env: Record<string, string>;
+  /** 可选以兼容既有手工构造合同；缺省时消费者只能报 runtimeContext.launch。 */
+  source?: HostLaunchSource;
   /** 为什么这样选（诊断原文） */
   reason: string;
   /** 需要用户/维护者知道的风险（如"注册条目已把解释器钉死为当前路径"） */
@@ -167,26 +176,51 @@ function envValue(env: RuntimeOptions['env'], key: string): string | undefined {
 }
 
 /**
- * 路径归一比较（Windows 口径：去尾分隔符 + 统一反斜杠 + 大小写不敏感）。
- * 只用于**判定相等/冲突**，绝不用于替换返回给调用方的真实路径。
+ * 比较/缓存键专用归一，绝不替换调用方的真实路径，也不访问文件系统。
+ * Windows 保留既有口径；非 Windows 大小写敏感，反斜杠是合法文件名字符。
+ * POSIX 根的尾分隔符不能裁成空串；不擅自 realpath 或合并 ./..（可能涉及符号链接）。
  */
-export function sameRuntimePath(a: string, b: string): boolean {
-  const norm = (value: string): string => value.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
-  return norm(a) === norm(b);
+export function normalizeRuntimePath(value: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') return value.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
+  return value.replace(/\/+$/, '') || (value.startsWith('/') ? '/' : '');
 }
 
-/** 判断 child 是否等于 parent 或位于 parent 之下（Windows 口径，同上归一规则） */
-export function isUnderRuntimePath(child: string, parent: string): boolean {
-  const norm = (value: string): string => value.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
-  const c = norm(child);
-  const p = norm(parent);
+export function sameRuntimePath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
+  return normalizeRuntimePath(a, platform) === normalizeRuntimePath(b, platform);
+}
+
+/** 判断 child 是否等于 parent 或位于 parent 之下；要求目录分隔边界，不能误认同名前缀。 */
+export function isUnderRuntimePath(child: string, parent: string, platform: NodeJS.Platform = process.platform): boolean {
+  const c = normalizeRuntimePath(child, platform);
+  const p = normalizeRuntimePath(parent, platform);
   if (p === '') return false;
-  return c === p || c.startsWith(`${p}\\`);
+  const separator = platform === 'win32' ? '\\' : '/';
+  return c === p || c.startsWith(p.endsWith(separator) ? p : `${p}${separator}`);
 }
 
-/** 默认 `%APPDATA%`（非 Windows 退回 ~/AppData/Roaming，与既有适配器一致） */
-export function defaultAppDataDir(env: RuntimeOptions['env']): string {
-  return envValue(env, 'APPDATA') ?? join(homedir(), 'AppData', 'Roaming');
+/** 显式 APPDATA 优先；否则按本平台常规 appData 目录兜底（不代表宿主布局已经实测）。 */
+export function defaultAppDataDir(
+  env: RuntimeOptions['env'] = process.env,
+  platform: NodeJS.Platform = process.platform,
+  home: string = homedir(),
+): string {
+  const explicit = envValue(env, 'APPDATA');
+  if (explicit !== undefined) return explicit;
+  if (platform === 'win32') return win32.join(home, 'AppData', 'Roaming');
+  if (platform === 'darwin') return posix.join(home, 'Library', 'Application Support');
+  return envValue(env, 'XDG_CONFIG_HOME') ?? posix.join(home, '.config');
+}
+
+/** Desktop startup log location; never read or expose its credentials here. */
+export function defaultHarnessLogPath(
+  harnessHome: string,
+  platform: NodeJS.Platform = process.platform,
+  home: string = homedir(),
+): string {
+  // Verified on macOS Desktop 0.12.1: electron-log uses Library/Logs/DSH Desktop.
+  if (platform === 'darwin') return posix.join(home, 'Library', 'Logs', 'DSH Desktop', 'harness.log');
+  const paths = platform === 'win32' ? win32 : posix;
+  return paths.join(paths.dirname(harnessHome), 'logs', 'harness.log');
 }
 
 /**
@@ -250,6 +284,10 @@ export function resolveHostLaunchContract(options: RuntimeOptions = {}): HostLau
   const executable = options.launch?.executable ?? process.execPath;
   const electron = options.launch?.electron
     ?? (process.versions as { electron?: string }).electron !== undefined;
+  const source: HostLaunchSource = {
+    executable: options.launch?.executable === undefined ? 'process.execPath' : 'option:launch.executable',
+    runtime: options.launch?.electron === undefined ? 'process.versions.electron' : 'option:launch.electron',
+  };
   const extra: Record<string, string> = {};
   for (const key of PROPAGATED_HOST_ENV_KEYS) {
     const value = envValue(env, key);
@@ -261,6 +299,7 @@ export function resolveHostLaunchContract(options: RuntimeOptions = {}): HostLau
       runtime: 'electron-node',
       executable,
       env: { ELECTRON_RUN_AS_NODE: '1', ...extra },
+      source,
       reason:
         '当前进程运行在 Electron 二进制上（process.versions.electron 有值），'
         + 'process.execPath 即宿主可执行文件；带 ELECTRON_RUN_AS_NODE=1 才是 Node 模式',
@@ -272,6 +311,7 @@ export function resolveHostLaunchContract(options: RuntimeOptions = {}): HostLau
     runtime: 'node',
     executable,
     env: { ...extra },
+    source,
     reason: '当前进程是普通 Node（process.versions.electron 无值），process.execPath 即可执行文件',
     warnings: [
       '当前不是 Electron 运行时：注册条目会把解释器钉死为 process.execPath 的绝对路径；'
@@ -360,8 +400,8 @@ export function resolveRuntimeContext(options: RuntimeOptions = {}): RuntimeCont
       : resolved(join(harnessHome.path, 'sessions'), 'derived:harness');
   }
 
-  // ---- 4) harness.log：option > SWARMOPS_HARNESS_LOG > dirname(<harness>)/logs/harness.log ----
-  // 注意是 dirname(DSH_HOME)/logs，不是 DSH_HOME 自身下的 logs（OB1 实测布局）。
+  // ---- 4) harness.log：option > SWARMOPS_HARNESS_LOG > Desktop platform log location ----
+  // Windows uses sibling logs; macOS Desktop uses ~/Library/Logs/DSH Desktop (real-host observed).
   let harnessLog: ResolvedPath;
   if (options.harnessLogPath !== undefined && options.harnessLogPath !== '') {
     harnessLog = resolved(options.harnessLogPath, 'option');
@@ -369,7 +409,7 @@ export function resolveRuntimeContext(options: RuntimeOptions = {}): RuntimeCont
     const override = envValue(env, 'SWARMOPS_HARNESS_LOG');
     harnessLog = override !== undefined
       ? resolved(override, 'env:SWARMOPS_HARNESS_LOG')
-      : resolved(join(dirname(harnessHome.path), 'logs', 'harness.log'), 'derived:harness');
+      : resolved(defaultHarnessLogPath(harnessHome.path), process.platform === 'darwin' ? 'derived:platform-log' : 'derived:harness');
   }
 
   // ---- 5) 审计根：option > SWARMOPS_AUDIT_DIR > %APPDATA%/swarmops/audit（**不跟随宿主**）----
@@ -435,13 +475,13 @@ export function resolveRuntimeContext(options: RuntimeOptions = {}): RuntimeCont
 
   const logOverride = envValue(env, 'SWARMOPS_HARNESS_LOG');
   if (logOverride !== undefined && dshHomeEnv !== undefined) {
-    const derived = join(dirname(dshHomeEnv), 'logs', 'harness.log');
+    const derived = defaultHarnessLogPath(dshHomeEnv);
     if (!sameRuntimePath(logOverride, derived)) {
       addConflict({
         code: 'HARNESS_LOG_CONFLICT',
         message:
           `harness.log 与宿主不一致：SWARMOPS_HARNESS_LOG=${logOverride}；`
-          + `DSH_HOME 推导值=${derived}。当前生效：${logOverride}。`,
+          + `宿主平台默认日志=${derived}。当前生效：${logOverride}。`,
         hint: '日志是端口/token 的唯一来源；指向别的宿主会连到错误的 HTTP 端点。',
       });
     }
@@ -682,6 +722,108 @@ export function buildLauncherPayload(
     reason: ctx.launch.reason,
     warnings: ctx.launch.warnings,
   };
+}
+
+/** ============ worker Node 执行合同（不绑定 watcher CLI） ============ */
+
+/**
+ * 可复用的 Node 调用 spec；只描述运行方式，不证明未来 worker 权限或第三方依赖可达。
+ * env 是需显式设置的安全定位值增量，不是整个进程环境，也不是凭据隔离沙箱。
+ */
+export interface WorkerRuntimePayload {
+  schema: 'swarmops.worker-runtime/1';
+  runtime: HostLaunchContract['runtime'];
+  executable: string;
+  env: Record<string, string>;
+  /** 不含 executable；可追加脚本路径或 --eval 等 Node 参数，不含 CLI/watch。 */
+  argvPrefix: string[];
+  commandPrefix: string;
+  /** PowerShell 专用作业 shell 的退出码结尾；交互 shell 不应直接粘贴此结尾。 */
+  commandSuffix: string;
+  shell: LauncherPayload['shell'];
+  shellRequirement: string;
+  source: HostLaunchSource;
+  /** 完整、只读的标准库示例，可直接复制到指定 shell 执行。 */
+  example: { argv: string[]; command: string };
+  reason: string;
+  warnings: string[];
+}
+
+/**
+ * 在 prefix 与 suffix 之间放入逐项字面量引用的 Node argv；不要把源码当 shell 文本拼接。
+ * 无 shell 的消费者直接 spawn(payload.executable, [...payload.argvPrefix, ...argv], { env })。
+ */
+export function buildWorkerRuntimeCommand(payload: WorkerRuntimePayload, argv: readonly string[]): string {
+  return [payload.commandPrefix, ...argv.map(value => quoteArgForShell(value, payload.shell))].join(' ')
+    + payload.commandSuffix;
+}
+
+/**
+ * 在 launcher 的同一宿主合同上给普通 worker 提供完整 Node 入口：不用 PATH node/python3，
+ * 不安装包、不编译，也不把 watcher 的 CLI/watch argv 混进通用脚本执行。
+ * 默认 ctx.launch 来自本 MCP 进程的 process.execPath；不是对另一 DSH 进程的独立核验。
+ * options.launch 覆盖及手工 ctx 均明确标来源，不能借此声称实际宿主/依赖已验证。
+ */
+export function buildWorkerRuntimePayload(
+  ctx: RuntimeContext,
+  shell: LauncherPayload['shell'] = process.platform === 'win32' ? 'powershell' : 'posix-sh',
+): WorkerRuntimePayload {
+  const launch = ctx.launch;
+  // 拒绝相对命令，避免无意间重新借用 PATH。允许另一平台路径用于纯合同测试。
+  if (!win32.isAbsolute(launch.executable) && !posix.isAbsolute(launch.executable)) {
+    throw new TypeError('worker runtime 可执行文件必须是绝对路径，不能借用 PATH');
+  }
+  const quote = (value: string) => quoteArgForShell(value, shell);
+  const env: Record<string, string> = {};
+  // 不信任可变的 ctx.launch.env 全量内容；白名单之外即使来自调用方也不序列化。
+  // 特别不转发 DSH_SESSION_ID：MCP 启动会话 ID 不等于稍后真正 worker 的会话 ID。
+  if (launch.runtime === 'electron-node') env.ELECTRON_RUN_AS_NODE = '1';
+  for (const key of PROPAGATED_HOST_ENV_KEYS) {
+    const value = envValue(launch.env, key);
+    if (value !== undefined) env[key] = value;
+  }
+  const envEntries = Object.entries(env);
+  const prefix = shell === 'powershell'
+    ? [
+      `if ($PSVersionTable.PSVersion -lt [version]'7.3') { throw 'worker runtime requires PowerShell 7.3+' };`,
+      `$PSNativeCommandArgumentPassing = 'Standard';`,
+      ...envEntries.map(([key, value]) => `$env:${key} = ${quote(value)};`),
+    ].join(' ')
+    : ['env', ...envEntries.map(([key, value]) => quote(`${key}=${value}`))].join(' ');
+  // 沿用正式 watcher 已有的 GUI-subsystem 等待、Standard argv 与精确退出码修复。
+  const commandPrefix = shell === 'powershell'
+    ? `${prefix} & { $PSNativeCommandUseErrorActionPreference = $false; $global:LASTEXITCODE = 1; & ${quote(launch.executable)} @args | Out-Host }`
+    : `${prefix} ${quote(launch.executable)}`;
+  const exampleArgv = [
+    '--input-type=commonjs', '--eval',
+    "const fs = require('node:fs'); const path = require('node:path'); console.log(JSON.stringify({ cwd: path.resolve('.'), entries: fs.readdirSync('.').length, at: new Date().toISOString() }));",
+  ];
+  const payload: WorkerRuntimePayload = {
+    schema: 'swarmops.worker-runtime/1',
+    runtime: launch.runtime,
+    executable: launch.executable,
+    env,
+    argvPrefix: [],
+    commandPrefix,
+    commandSuffix: shell === 'powershell' ? '; exit $LASTEXITCODE' : '',
+    shell,
+    shellRequirement: shell === 'powershell'
+      ? 'PowerShell >= 7.3（Standard native argv；非 cmd/Windows PowerShell 5.1；使用专用作业 shell）'
+      : 'POSIX sh（非 PowerShell）',
+    source: launch.source === undefined
+      ? { executable: 'runtimeContext.launch', runtime: 'runtimeContext.launch' }
+      : { ...launch.source },
+    example: { argv: exampleArgv, command: '' },
+    reason: '复用 runtimeContext.launch 的绝对解释器与 Node 模式，供简单任务直接执行 Node 标准库；不走 watcher CLI 或 PATH 解释器。',
+    warnings: [
+      ...launch.warnings,
+      '本 spec 未执行探测：不证明另一 DSH 进程身份、worker 文件/沙箱权限或第三方包可达；标准库示例也须由实际 worker 执行后核验。',
+      'env 只列安全定位值增量，不转发 token/凭据；消费者仍须遵循宿主环境 scrub 策略，不能把它当作全环境净化或程序执行限制。',
+      '这是推荐运行入口，不是机械禁止 worker 使用其他任意程序的沙箱。',
+    ],
+  };
+  payload.example.command = buildWorkerRuntimeCommand(payload, exampleArgv);
+  return payload;
 }
 
 /** ============ MCP 注册条目文本（OB2.3） ============ */

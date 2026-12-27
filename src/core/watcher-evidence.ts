@@ -31,6 +31,8 @@ export interface WatcherEvidenceInput {
   workerSessionId: string;
   /** Exact package-generated complete background command (including shell suffix). */
   command: string;
+  /** Trusted package launcher shell, not a caller-reported tool name. */
+  shell?: 'powershell' | 'posix-sh';
   frozenAfterSeq: number;
   turnEndSeq: number;
   turnEndKind: 'completed' | 'aborted' | 'error';
@@ -43,7 +45,7 @@ export type WatcherEvidence = { ok: true; jobId: string; dispatchSeq: number; la
 /**
  * Require three independent native links:
  * dispatcher subagent call/result -> actual watcher id;
- * watcher pwsh call/result -> actual job id;
+ * watcher shell-matched pwsh/bash call/result -> actual job id;
  * watcher job_output call/result -> matching relay terminal plus host-completed job.
  * Unknown host formats reject; stdout or an assistant report alone cannot mint evidence.
  */
@@ -69,7 +71,10 @@ export function inspectWatcherEvidence(input: WatcherEvidenceInput): WatcherEvid
     return unique.length === 1 && unique[0] === id.toLowerCase();
   });
   if (dispatches.length !== 1) return fail('no unique native parent dispatch/result binds this watcher and exact command');
-  const launches = calls(input.watcherEvents, ['pwsh']).filter(call => {
+  const shell = input.shell ?? (process.platform === 'win32' ? 'powershell' : 'posix-sh');
+  if (shell !== 'powershell' && shell !== 'posix-sh') return fail('unknown package launcher shell');
+  const launchTool = shell === 'powershell' ? 'pwsh' : 'bash';
+  const launches = calls(input.watcherEvents, [launchTool]).filter(call => {
     const args = argsOf(call);
     return args?.['command'] === input.command && args['run_in_background'] === true
       && typeof call['time'] === 'number' && call['time'] >= input.acceptedAt;
@@ -80,8 +85,8 @@ export function inspectWatcherEvidence(input: WatcherEvidenceInput): WatcherEvid
   // A watcher may begin before its parent's dispatch call returns; only the dispatch call itself must precede launch.
   if (Number(dispatches[0]!['time']) > Number(launch['time']) || dispatchResult === null) return fail('watcher launch precedes its native parent dispatch');
   if (launchResult === null) return fail('background launch has no unique successful native result');
-  const ids = [...new Set(launchResult.text.match(/\bpwsh-\d+\b/g) ?? [])];
-  if (ids.length !== 1) return fail('native launch result does not contain one unambiguous job id');
+  const ids = [...new Set(launchResult.text.match(/\b(?:pwsh-\d+|bash-[0-9a-f]{16})\b/g) ?? [])];
+  if (ids.length !== 1 || !ids[0]!.startsWith(`${launchTool}-`)) return fail('native launch result does not contain one unambiguous shell-matched job id');
   const jobId = ids[0]!;
   let closedSeq: number | null = null;
   const chunks: string[] = [launchResult.text];

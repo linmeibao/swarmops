@@ -40,18 +40,20 @@ const typeStripping = typeof process.features?.typescript === 'string' && proces
  *
  * 为什么需要"说明符重写副本"：Node 的 type-stripping 不会把 `import '../core/firstrun.js'`
  * 映射到 `firstrun.ts`，而 `.js` 说明符是编译后（`dist/host/commands.js`）唯一能解析的形态。
- * 所以复制两份源文件，只改相对 import 的扩展名，其余字节不动。
+ * 所以复制命令及两份 core 源文件，只改相对 import 的扩展名，其余字节不动。
  */
 async function loadHostCommand() {
   const dir = join(SCRATCH_ROOT, 'rewrite');
   mkdirSync(dir, { recursive: true });
   const pairs = [
     [join(REPO_ROOT, 'src', 'core', 'firstrun.ts'), join(dir, 'firstrun.ts')],
+    [join(REPO_ROOT, 'src', 'core', 'candidate-generation.ts'), join(dir, 'candidate-generation.ts')],
     [join(REPO_ROOT, 'src', 'host', 'commands.ts'), join(dir, 'commands.ts')],
   ];
   for (const [from, to] of pairs) {
     const source = readFileSync(from, 'utf8')
-      .replace(/from '\.\.\/core\/firstrun\.js'/gu, "from './firstrun.ts'");
+      .replace(/from '\.\.\/core\/firstrun\.js'/gu, "from './firstrun.ts'")
+      .replace(/from '\.\.\/core\/candidate-generation\.js'/gu, "from './candidate-generation.ts'");
     writeFileSync(to, source, 'utf8');
   }
   return await import(pathToFileURL(join(dir, 'commands.ts')).href);
@@ -94,6 +96,28 @@ function makeAgent(options = {}) {
 function fakeFactory(input) {
   return { ...input, fake: true };
 }
+
+test('first value: optional try hands off a real scoped task, not a fixed demo or a launch claim', { skip: !typeStripping }, async () => {
+  const host = await loadHostCommand();
+  for (const alias of ['try', 'TRY', '体验', '试用']) {
+    assert.deepEqual(host.parseCommandInput(alias), { kind: 'handoff', text: host.QUICK_TRY_REQUEST });
+  }
+  assert.match(host.QUICK_TRY_REQUEST, /新开一个会话/);
+  assert.match(host.QUICK_TRY_REQUEST, /第一层/);
+  assert.match(host.QUICK_TRY_REQUEST, /不读取文件内容、不改原文件/);
+  assert.doesNotMatch(host.QUICK_TRY_REQUEST, /sessionOpen|workspaceProbeId|Hello from/);
+  const guide = host.renderGuide({ trusted: trustedContext() });
+  assert.ok(guide.length < 1500, 'consumer guide must not dump a protocol manual');
+  assert.match(guide, /不用先学习/);
+  assert.match(guide, /不是文件系统沙箱/);
+  assert.match(guide, /已受理 ≠ 已执行完 ≠ 已核验/);
+  assert.doesNotMatch(guide, /workspaceProbeId|watchPrefix|sessionId/);
+  const { agent, calls } = makeAgent();
+  const result = await host.handoffBatch({ agent }, host.QUICK_TRY_REQUEST, { loadCreateUserMessage: async () => fakeFactory, env: {} });
+  assert.equal(result.kind, 'success');
+  assert.equal(calls.length, 1);
+  assert.ok(JSON.stringify(calls[0]).includes(host.QUICK_TRY_REQUEST));
+});
 
 /* ============ ① 解析契约 ============ */
 
@@ -178,6 +202,51 @@ test('交接说明：已有授权不覆盖事实门，必需看守失败不得�
   assert.match(text, /本档必须看守时停止继续派发/u);
   assert.match(text, /只读回取.*不等于独立看守/u);
   assert.doesNotMatch(text, /不是本批的风险|改成不派看守/u);
+});
+
+test('首效边界：真实skill SHA/caller门保留，只省已核实授权的机械预演', { skip: !typeStripping }, async () => {
+  const host = await loadHostCommand();
+  const text = host.buildHandoffPrompt('使用已授权执行窗', trustedContext());
+  assert.match(text, /先实际加载 batch-dispatch-dsh/u);
+  assert.match(text, /真实 skill 正文 SHA.*不能因 \/swarmops 自带上下文跳过加载/u);
+  assert.match(text, /不认证后续 MCP caller.*swarmops_current_context/u);
+  assert.match(text, /默认只预演.*dry_run=true 始终优先/u);
+  assert.match(text, /已有任务授权且参数已核实的 sessionOpen\/sessionPrompt 可直接 confirm=true/u);
+  assert.match(text, /首次工作区授权仍保留 dry-run\/confirm/u);
+  assert.match(text, /授权 active 且原策略已核实的刷新可直接 confirm=true.*重检前置/u);
+  assert.match(text, /check\/guide.*微任务均只读、不写探针/u);
+  assert.match(text, /同一 workspaceProbeId 程序确认/u);
+  assert.match(text, /mayOpenWindow=false 时不得开窗/u);
+  assert.match(text, /unknown 时先核对现场，不自动重发/u);
+  assert.match(text, /父会话不强制完全权限.*实际 sandbox/u);
+  assert.match(text, /workspace-write 通过不保证所有环境都够/u);
+  assert.match(text, /worker 固定 danger-full-access/u);
+});
+
+test('看守热路径：accepted后立即native委派整段，父会话不吞全文且仍独立验收', { skip: !typeStripping }, async () => {
+  const host = await loadHostCommand();
+  const text = host.buildHandoffPrompt('交办任务', trustedContext());
+  assert.match(text, /accepted \+ watcherTask 后，下一步立即调用 native subagent，整段传入 watcherTask/u);
+  assert.match(text, /父会话不先加载 watcher 全文，由子代理自行加载 session-log-watch-dsh/u);
+  assert.match(text, /主窗仍独立用 sessionTurnRange 核验冻结区间首终态及对应产物/u);
+  assert.match(text, /accepted 不等于开始执行/u);
+  assert.match(text, /todo 按真实阶段更新，不硬性凑两次更新/u);
+});
+
+test('guide与交接回执提供插件命令generation入口，不承诺宿主卡片UI', { skip: !typeStripping }, async () => {
+  const host = await loadHostCommand();
+  const guide = host.renderGuide({ trusted: trustedContext() });
+  assert.match(guide, /generation.*loaded\/live.*same\/different\/unknown/u);
+  assert.match(guide, /MCP 进程.*独立/u);
+  assert.match(guide, /不自动重启/u);
+  const receipt = host.renderHandoffReceipt('交办任务', trustedContext());
+  assert.match(receipt, /\/swarmops check 查看版本就绪/u);
+  assert.ok(receipt.length < 400, 'routine receipt stays concise; technical detail belongs in check');
+  for (const text of [guide, receipt]) {
+    assert.match(text, /\/swarmops check/u);
+    assert.match(text, /手动完全退出重开 DSH 一次/u);
+    assert.doesNotMatch(text, /安装成功卡会显示|详情页会显示|自动重启宿主/u);
+  }
 });
 
 test('交接说明：取不到的上下文写"拿不到"，绝不猜一个值', { skip: !typeStripping }, async () => {

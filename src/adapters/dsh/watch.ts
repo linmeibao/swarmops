@@ -24,8 +24,9 @@
  * - 定案 @mongodb-js/zstd 7.0.0（N-API 整块异步）：跨帧全量解压与 Python
  *   zstandard 0.25.0 stream_reader.read() 输出 sha256 逐字节一致；39KB 样本 median 0.56ms、
  *   227KB/68帧 样本均值 2.7ms；整块内存形态与 Python 原型 stream_reader.read() 等价；
- *   engines node>=20.19.0 兼容本包 node>=20；MongoDB 官方维护、Apache-2.0、自带 TS 类型。
- * - 本依赖是 D3 零依赖原则的唯一预期例外（DESIGN-DECISIONS.md D3 前置实测条款）。
+ *   engines node>=20.19.0；MongoDB 官方维护、Apache-2.0。发行内含官方 N-API 9 预构建，
+ *   仅 Windows x64 / Intel Mac x64；lib/index.cjs 为官方 JS 原样改后缀，本包自有最小 TS 接口。
+ * - 固定从包内 vendor/zstd 加载；不执行安装脚本，不回退系统库或祖先 node_modules。
  *
  * 安全约束（对齐 Python L86-103 docstring）：只有安全元数据（type/seq/time/createdAt）进入
  * 缓存与 stdout，事件正文绝不回显；错误消息不含事件正文与敏感值。
@@ -34,7 +35,7 @@
  */
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { basename, join, normalize, sep } from 'node:path';
+import { basename, join, posix, win32 } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { TextDecoder } from 'node:util';
 
@@ -116,7 +117,7 @@ export interface WatchArgs {
   sessionDir: string;
   /** 会话 UUID（与日志头 id 逐一比对） */
   sessionId: string;
-  /** 锁定工作区 cwd（与日志头 cwd 按大小写不敏感比较） */
+  /** 锁定工作区 cwd（与日志头 cwd 按本平台路径规则比较） */
   cwd: string;
   /** 轮次起点游标（发送本轮指令前冻结；--once 未提供时为 -1） */
   afterSeq: number;
@@ -165,20 +166,22 @@ export class WatchReadError extends DshError {
 
 /**
  * 路径等价比较（Python L21-22 same_path = normcase∘normpath 后比对）：
- * win32.normalize 转正斜杠并消化 ./..；再去除尾部斜杠（Python normpath 行为，normalize 保留之）；
- * 最后小写化（Windows normcase 语义）。仅根形态（盘根 'C:\'、UNC '\\\\host\\share'）保留尾斜杠。
+ * 按目标平台 normalize 消化 ./..；去尾分隔但保留根。
+ * 仅 Windows 转小写；非 Windows 保留大小写与字面反斜杠（不猜测卷的大小写策略）。
  */
-export function samePath(left: string, right: string): boolean {
-  return normCasePath(left) === normCasePath(right);
+export function samePath(left: string, right: string, platform: NodeJS.Platform = process.platform): boolean {
+  return normCasePath(left, platform) === normCasePath(right, platform);
 }
 
-function normCasePath(p: string): string {
-  let normalized = normalize(p);
-  // Python normpath 去尾分隔符但保留根：'C:\\'（长 3）与 UNC 共享根不去
-  while (normalized.length > 3 && normalized.endsWith(sep)) {
+function normCasePath(p: string, platform: NodeJS.Platform): string {
+  const path = platform === 'win32' ? win32 : posix;
+  let normalized = path.normalize(p);
+  // Windows 保持原有裁尾阈值；POSIX 按实际根长裁尾，避免 /a/ 或 / 被误处理。
+  const minimumLength = platform === 'win32' ? 3 : path.parse(normalized).root.length;
+  while (normalized.length > minimumLength && normalized.endsWith(path.sep)) {
     normalized = normalized.slice(0, -1);
   }
-  return normalized.toLowerCase();
+  return platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
 /**
@@ -246,9 +249,9 @@ export async function readEvents(
   // zstd decompress 返回 Buffer，二者赋给同一变量需宽泛形态（@types/node Buffer 泛型化）
   let raw: Buffer = readFileSync(target);
   if (target.endsWith('.zstd')) {
-    // @mongodb-js/zstd decompress：跨帧全量解压（选型实测见文件头注释），
-    // 输出与 Python zstandard stream_reader.read() 逐字节一致。
-    // OB2.7：改为惰性获取——原生依赖不可用时抛 NativeDependencyError（带可执行下一步），
+    // 包内官方 @mongodb-js/zstd decompress：跨帧全量解压（见文件头），
+    // 启动探针另验同运行时往返与拼接多帧，绝不替换为 Node 内置首帧解压。
+    // 惰性获取——资产缺失/损坏/平台不支持时抛 NativeDependencyError（修复插件指引），
     // 而不是让整个 MCP server 在模块顶层 import 阶段就崩掉、工具静默消失。
     const zstd = await requireZstd();
     raw = await zstd.decompress(raw);
@@ -336,10 +339,10 @@ export interface LogBody {
  *   （chars=0 即异常信号），不炸不误报。
  * - 行尾：JSONL 主形态 '\n'；若平台写 '\r\n'，JSON.parse 按 ECMA 空白集容忍
  *   尾部 \r，不炸（split('\n') 残留的 \r 由解析层消化）。
- * - 路径：参数由调用方传入本机路径；samePath 是 Windows 语义（大小写不敏感+
- *   本平台 sep）——v1 仅本机看守成立；跨平台远程看守是 D5 后续适配器课题。
- * - zstd 依赖 @mongodb-js/zstd 是 N-API 平台分发二进制（win/linux/mac 各自
- *   安装），非纯 JS；平台覆盖面=依赖包的平台矩阵，非本包控制。
+ * - 路径：参数由调用方传入本机路径；samePath 按本平台归一，只有 Windows 忽略大小写。
+ *   跨平台远程看守仍是 D5 后续适配器课题，本机路径适配不证明远程能力。
+ * - zstd 使用随发行包携带的官方 N-API 9 二进制，仅提供 win32-x64 / darwin-x64；
+ *   不在用户机器下载/编译，不由上游平台矩阵扩大本包支持声明。
  */
 export async function readBodies(
   directory: string,

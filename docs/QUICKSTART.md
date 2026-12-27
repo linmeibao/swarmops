@@ -10,15 +10,37 @@ English | [中文](<QUICKSTART.zh-CN.md>)
 
 ---
 
-## First, find your starting point
+## For users: install, enable, and describe the task
 
-| Your situation | Next step |
-|---|---|
-| SwarmOps tools and skills are already available in DSH | Do not reinstall; go straight to the [prerequisite check](<#check>). |
-| First-time integration | Follow the source-based installation and configuration steps below. |
-| Want to install directly from a plugin marketplace | There is currently no npm, Release, or plugin marketplace installation entry point. |
+1. Start with DSH, a working model, and a selected workspace without important data.
+2. Install the local candidate package from DSH's plugin page and enable it. It is not published on npm or a marketplace; `npx swarmops` is not the plugin installation path.
+3. Say “Use SwarmOps to …”, or use `/swarmops <your task>`. Do not first learn two skills, manually wire MCP, copy skills, or install Node/Python.
+4. **Authorize each workspace once.** Before its first execution, one request covers permission to write run records under `.agents/`, whether to also add `.agents/` to ignore rules, and acknowledgment of model charges and full-control execution-window permissions. Once approved, subsequent tasks in this workspace do not repeat that request; another workspace needs its own authorization. Declining workspace execution authorization falls back to read-only: no execution window, run-record writes, or ignore-rule changes. New business decisions, out-of-scope work, deletion, and publication still need separate approval.
+5. **Every execution window has its own independent watcher, including medium tasks.** DSH subagents are not additional execution windows. After the watcher reports completion, the main conversation checks and brings back the results; you do not need to ask it to fetch them.
 
-SwarmOps currently orchestrates **DSH sessions**. Existing verification is primarily from DSH Desktop on Windows; OpenCode compatibility is planned for later.
+Supported optional experience: `/swarmops try`, or say the following. Bare `/swarmops` still only runs read-only `check`, never a task:
+
+> Use SwarmOps to open a separate session and summarize top-level file types in this folder, without reading file contents or modifying originals.
+
+This is not a mandatory Hello demo or a five-minute progress test. Workers have full-control permissions, not a file sandbox; a read-only business task still needs disclosed probe/handoff writes. Tasks requiring other software need separately explained setup and authorization, not silent installation.
+
+**Update and readiness:** follow the host's actual installation result and uninstall instructions; do not override them or repeatedly toggle/reinstall to guess. Even a same-version update may require manually fully quitting and reopening DSH once. Run `/swarmops check` (also linked by `guide` and handoff receipts) to see the command's actual `loaded` and disk `live` generation tags (`swarmops+version+hash`) and consistency:
+
+- `same`: version+hash agree for this command; not proof of its full dependency graph, MCP readiness, or execution.
+- `different`: manually fully quit and reopen DSH once, then run the check again. The plugin never automatically restarts DSH.
+- `unknown`: the real entry/home/live layout cannot be verified; do not infer a version or treat it as ready.
+
+The command uses its real running module entry and host-injected absolute `DSH_HOME`, not a package-root override or default-directory guess. This only observes the plugin command process. Independently verify MCP's `candidateIdentity.generation` through `sessionFirstRunCheck`; command visibility does not certify MCP. The output belongs to the plugin command, not DSH's installation-success card or plugin details page. No change to those host-owned interfaces is promised. `check` and `guide` are read-only: no window, probe, permission changes, or model trial.
+
+The unpublished version remains **0.1.0**. The first-value candidate still awaits authorized Mac retesting. No completion time in seconds, token saving, or measured-cost improvement is promised; source checks are not full-device coverage, and full-case/minimal-environment gaps remain. Cumulative cached-token counts are not a bill or a cost estimate. Only **DSH sessions** are currently orchestrated; OpenCode is not integrated.
+
+The parent conversation does not require full control. It must still use actual sandbox and watcher-launch evidence; one successful `workspace-write` run does not prove it is sufficient everywhere. Worker windows remain fixed at `danger-full-access`. Report factual progress, not “started” merely because delivery is `accepted`; update the task board at actual phase changes, not a prescribed number of times.
+
+---
+
+## For maintainers: source/manual integration only
+
+The developer and legacy troubleshooting steps below are not prerequisites for plugin users. If installed as a plugin, do not register a second MCP connection or copy shadowing user-level skills.
 
 <a id="prepare"></a>
 
@@ -115,15 +137,17 @@ The main conversation will use a read-only prerequisite check to verify the sess
 - **All conditions are met**: Review the model, permissions, and write location, then decide whether to proceed.
 - **A condition is missing or unverifiable**: Resolve the listed items first; do not force a window to open. A connected tool or existing directory is not enough.
 
-The prerequisite check generates this demo’s `runId` and exact paths. Do not invent an identifier or reuse a previous directory.
+For an explicitly requested fixed demo, the prerequisite check generates its `runId` and exact paths; ordinary tasks do not need a demo plan. Do not invent an identifier or reuse a previous directory. The coordinator must actually load `batch-dispatch-dsh`: preflight verifies the real skill-body SHA, and slash-command context neither replaces that load nor authenticates a later MCP caller. Missing facts still block opening a window.
+
+Tools remain preview-only by default, with explicit `dry_run=true` taking precedence. With existing authorization and verified arguments, `sessionOpen`/`sessionPrompt` may go directly to `confirm=true`. Initial workspace authorization keeps dry-run/confirm; an active authorization with its original policy verified may be refreshed directly with confirm, followed by preflight rechecking. After `accepted` plus `watcherTask`, the next action is native subagent delegation of the whole task; that child loads the watcher skill, rather than loading its full text in the parent. The main conversation still independently verifies the frozen turn via `sessionTurnRange`.
 
 <a id="demo"></a>
 
-## 4. 🚀 Run your first small task
+## 4. 🚀 Optional fixed-file demonstration (maintainer/manual path)
 
-First, ask the executor to write a file so you can see how task dispatch, watching, and result retrieval work together. This checks integration and execution flow; do not use it to judge performance on complex development tasks.
+This explicit Hello demonstration is optional, not a prerequisite for `/swarmops try` or your own task. You may skip to section 6. If requested, it shows task dispatch, watching, and result retrieval by writing a file. It checks integration and execution flow; do not use it to judge performance on complex development tasks.
 
-The demo opens **one full-control executor window and assigns one independent watcher**. Model calls are charged to your account. Ask the main conversation to explain the write location and scope first, then confirm:
+The demo opens **one full-control executor window and assigns one independent watcher**. The same watcher requirement applies to every execution window, including medium tasks; DSH subagents are not additional execution windows. Model calls are charged to your account. The main conversation explains the write location and scope; workspace authorization is requested only if it has not already been granted, rather than repeated for this demo:
 
 ```text
 Run a SwarmOps demo batch: create a new demo directory in the current workspace,
@@ -137,7 +161,7 @@ Watch for three things while it runs:
 
 1. The main conversation checks the new executor window’s details before assigning the task.
 2. The executor works, the watcher observes status, and the main conversation does not repeatedly poll.
-3. After the watcher reports back, the main conversation retrieves the corresponding records and opens the actual file for inspection.
+3. After the watcher reports back, the main conversation retrieves the corresponding records, checks the actual result, and brings it back here without waiting for you to ask.
 
 ![Illustration of a task handoff in a bright setting: the user gives a task plan, the foreman assigns work, and the owl observes status](<assets/ChatGPT 图像 2026年10月30日 16_09_30-6.png>)
 
@@ -175,7 +199,7 @@ Open the file link returned by the main conversation. Check that `hello.txt` con
 
 The main conversation should explain what has been confirmed and what is still missing. See verification status.
 
-The demo and handoff materials remain on this machine. The project does not automatically set ignore rules; check them yourself before committing.
+The demo and handoff materials remain on this machine. Add `.agents/` to ignore rules only if you approved that option in the workspace's one-time authorization; declining that option does not silently change the rules. Before committing, still check the actual ignore status: local records are not automatically private or safe to publish.
 
 <a id="your-task"></a>
 

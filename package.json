@@ -17,10 +17,14 @@
     "lib/",
     "skills/",
     "templates/",
+    "vendor/",
+    "THIRD_PARTY_NOTICES.md",
     "cordis.patch.yml",
     "README.md",
     "README.zh-CN.md",
     "LICENSE",
+    "docs/QUICKSTART.md",
+    "docs/QUICKSTART.zh-CN.md",
     "docs/SECURITY.md",
     "docs/SECURITY.zh-CN.md",
     "docs/CONTRIBUTING.md",
@@ -47,8 +51,8 @@
     "node": ">=20.19.0"
   },
   "scripts": {
-    "build": "tsc",
-    "test": "tsc && node --test \"test/**/*.test.js\""
+    "build": "tsc && node scripts/bundle-sdk.mjs",
+    "test": "npm run build && node --test \"test/**/*.test.js\""
   },
   "keywords": [
     "dsh",
@@ -63,16 +67,16 @@
     "mcp"
   ],
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "@mongodb-js/zstd": "7.0.0",
     "@types/node": "^20.19.43",
+    "esbuild": "0.27.0",
     "typescript": "^7.0.2"
   },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.1",
-    "@mongodb-js/zstd": "^7.0.0"
-  },
   "peerDependencies": {
-    "@deepseek-ai/dsh-skill": "^0.2.0-rc.2",
-    "@deepseek-ai/dsh-llm": "^0.2.0-rc.2"
+    "@deepseek-ai/dsh-llm": "^0.2.0-rc.2 || 0.2.1-rc.2",
+    "@deepseek-ai/dsh-skill": "^0.2.0-rc.2 || 0.2.1-rc.2",
+    "@deepseek-ai/dsh-tools": "0.2.0-rc.2 || 0.2.1-rc.2"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-llm": {

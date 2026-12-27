@@ -30,6 +30,7 @@
  */
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { isUnderRuntimePath, normalizeRuntimePath as normCwd } from '../../core/runtime.js';
 
 /** 工作区映射缓存文件名（位于 harness 根下） */
 const MAP_FILE = 'workspace-map.json';
@@ -40,14 +41,10 @@ const STORE_FILE = 'workspace.json';
 /** 该存储的 unit 名（`unit.name` 校验用；不符则整份降级为空） */
 const STORE_UNIT_NAME = 'workspace';
 
-/** 缓存结构：cwd（小写化）→ workspaceId */
+/** 缓存结构：按本平台比较规则归一的 cwd → workspaceId */
 export interface WorkspaceMap {
-  /** 键为 cwd 的小写形式（Windows 大小写不敏感） */
+  /** Windows 小写反斜杠；非 Windows 保留大小写和字面反斜杠。 */
   byCwd: Record<string, string>;
-}
-
-function normCwd(value: string): string {
-  return value.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
 }
 
 /** JSON 只接受非数组对象；字段访问必须是自有键。 */
@@ -92,10 +89,10 @@ export function writeWorkspaceMap(harnessHome: string, map: WorkspaceMap): void 
 }
 
 /** 记住一对 cwd → workspaceId（供下次省略 workspaceId 时命中） */
-export function rememberWorkspace(harnessHome: string, cwd: string, workspaceId: string): void {
+export function rememberWorkspace(harnessHome: string, cwd: string, workspaceId: string, platform: NodeJS.Platform = process.platform): void {
   try {
     if (!nonEmptyString(cwd) || !nonEmptyString(workspaceId)) return;
-    const key = normCwd(cwd);
+    const key = normCwd(cwd, platform);
     if (key === '') return;
     let map: WorkspaceMap | null;
     try {
@@ -115,9 +112,10 @@ export function rememberWorkspace(harnessHome: string, cwd: string, workspaceId:
 }
 
 /** 从缓存里按 cwd 查；没有返回 undefined */
-export function lookupCachedWorkspace(harnessHome: string, cwd: string): string | undefined {
+export function lookupCachedWorkspace(harnessHome: string, cwd: string, platform: NodeJS.Platform = process.platform): string | undefined {
   const map = readWorkspaceMap(harnessHome);
-  return Object.hasOwn(map.byCwd, normCwd(cwd)) ? map.byCwd[normCwd(cwd)] : undefined;
+  const key = normCwd(cwd, platform);
+  return Object.hasOwn(map.byCwd, key) ? map.byCwd[key] : undefined;
 }
 
 export interface StorageBridgeResult {
@@ -219,10 +217,11 @@ export function readBackendWorkspaceStore(harnessHome: string): BackendWorkspace
 function uniqueWorkspaceForCwd(
   sources: StorageBridgeResult['workspaces'],
   cwd: string,
+  platform: NodeJS.Platform,
 ): string | undefined {
-  const target = normCwd(cwd);
+  const target = normCwd(cwd, platform);
   const hits = new Set(sources.filter((w) =>
-    w.cwds.some((c) => normCwd(c) === target),
+    w.cwds.some((c) => normCwd(c, platform) === target),
   ).map((w) => w.workspaceId));
   return hits.size === 1 ? [...hits][0] : undefined;
 }
@@ -231,15 +230,16 @@ function uniqueWorkspaceForCwd(
 function uniqueStoreWorkspaceForCwd(
   sources: BackendWorkspaceStoreResult['workspaces'],
   cwd: string,
+  platform: NodeJS.Platform,
 ): string | undefined {
-  const target = normCwd(cwd);
-  const hits = new Set(sources.filter((w) => normCwd(w.path) === target).map((w) => w.workspaceId));
+  const target = normCwd(cwd, platform);
+  const hits = new Set(sources.filter((w) => normCwd(w.path, platform) === target).map((w) => w.workspaceId));
   return hits.size === 1 ? [...hits][0] : undefined;
 }
 
 /** 仅查后端权威存储（同步、不触上游）：命中唯一候选返回 workspaceId。 */
-export function lookupBackendWorkspace(harnessHome: string, cwd: string): string | undefined {
-  return uniqueStoreWorkspaceForCwd(readBackendWorkspaceStore(harnessHome).workspaces, cwd);
+export function lookupBackendWorkspace(harnessHome: string, cwd: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  return uniqueStoreWorkspaceForCwd(readBackendWorkspaceStore(harnessHome).workspaces, cwd, platform);
 }
 
 /**
@@ -251,8 +251,9 @@ export function lookupBridgedWorkspace(
   profileDir: string,
   cwd: string,
   sessionCwds: Map<string, string>,
+  platform: NodeJS.Platform = process.platform,
 ): string | undefined {
-  return uniqueWorkspaceForCwd(readStorageBridge(profileDir, sessionCwds).workspaces, cwd);
+  return uniqueWorkspaceForCwd(readStorageBridge(profileDir, sessionCwds).workspaces, cwd, platform);
 }
 
 /**
@@ -266,12 +267,13 @@ export function resolveWorkspaceIdByCwd(
   profileDir: string,
   cwd: string,
   sessionCwds: Map<string, string>,
+  platform: NodeJS.Platform = process.platform,
 ): string | undefined {
-  const cached = lookupCachedWorkspace(harnessHome, cwd);
+  const cached = lookupCachedWorkspace(harnessHome, cwd, platform);
   if (cached !== undefined) return cached;
-  const stored = lookupBackendWorkspace(harnessHome, cwd);
+  const stored = lookupBackendWorkspace(harnessHome, cwd, platform);
   if (stored !== undefined) return stored;
-  return lookupBridgedWorkspace(profileDir, cwd, sessionCwds);
+  return lookupBridgedWorkspace(profileDir, cwd, sessionCwds, platform);
 }
 
 /** ============ 逐来源诊断（OB2.6：错误分类，不再把三种情况混成一句） ============ */
@@ -311,8 +313,8 @@ export interface WorkspaceSourceDiagnosis {
 }
 
 /** 归一后的"末级目录名"，用于 near-match 提示 */
-function lastSegment(value: string): string {
-  return normCwd(value).split('\\').filter((part) => part !== '').pop() ?? '';
+function lastSegment(value: string, platform: NodeJS.Platform): string {
+  return normCwd(value, platform).split(platform === 'win32' ? '\\' : '/').filter((part) => part !== '').pop() ?? '';
 }
 
 /**
@@ -326,17 +328,13 @@ function lastSegment(value: string): string {
 function collectNearMatches(
   entries: Array<{ workspaceId: string; path: string }>,
   cwd: string,
+  platform: NodeJS.Platform,
 ): Array<{ workspaceId: string; path: string }> {
-  const target = normCwd(cwd);
-  const targetLast = lastSegment(cwd);
+  const targetLast = lastSegment(cwd, platform);
   return entries.filter((entry) => {
-    const value = normCwd(entry.path);
-    if (value === target) return true;
-    // 条目是目标的祖先目录（用户传了子目录）
-    if (target.startsWith(`${value}\\`)) return true;
-    // 目标是条目的祖先（用户传了上级目录）
-    if (value.startsWith(`${target}\\`)) return true;
-    return targetLast !== '' && lastSegment(entry.path) === targetLast;
+    // 精确或互为祖先；共用带目录分隔边界的判断（包括 POSIX 根）。
+    if (isUnderRuntimePath(cwd, entry.path, platform) || isUnderRuntimePath(entry.path, cwd, platform)) return true;
+    return targetLast !== '' && lastSegment(entry.path, platform) === targetLast;
   });
 }
 
@@ -345,7 +343,7 @@ function collectNearMatches(
  * 与 `lookupBackendWorkspace` 的区别：那个只回"唯一命中或 undefined"，
  * 这个把**为什么没命中**分类报出来（缺失/坏结构/别家单元/歧义/无匹配）。
  */
-export function diagnoseBackendWorkspaceStore(harnessHome: string, cwd: string): WorkspaceSourceDiagnosis {
+export function diagnoseBackendWorkspaceStore(harnessHome: string, cwd: string, platform: NodeJS.Platform = process.platform): WorkspaceSourceDiagnosis {
   const file = join(harnessHome, STORE_DIR, STORE_FILE);
   const base: WorkspaceSourceDiagnosis = {
     source: 'store',
@@ -380,9 +378,9 @@ export function diagnoseBackendWorkspaceStore(harnessHome: string, cwd: string):
     return { ...base, state: 'invalid', detail: '后端工作区存储缺少 tables.workspaces 对象' };
   }
   const entries = readBackendWorkspaceStore(harnessHome).workspaces;
-  const target = normCwd(cwd);
-  const hits = [...new Set(entries.filter((entry) => normCwd(entry.path) === target).map((entry) => entry.workspaceId))];
-  const nearMatches = collectNearMatches(entries, cwd);
+  const target = normCwd(cwd, platform);
+  const hits = [...new Set(entries.filter((entry) => normCwd(entry.path, platform) === target).map((entry) => entry.workspaceId))];
+  const nearMatches = collectNearMatches(entries, cwd, platform);
   if (hits.length === 1) {
     return { ...base, state: 'hit', workspaceId: hits[0], nearMatches, entryCount: entries.length, detail: '唯一命中' };
   }
@@ -411,6 +409,7 @@ export function diagnoseStorageBridge(
   profileDir: string,
   cwd: string,
   sessionCwds: Map<string, string>,
+  platform: NodeJS.Platform = process.platform,
 ): WorkspaceSourceDiagnosis {
   const file = join(profileDir, 'desktop-storage.json');
   const base: WorkspaceSourceDiagnosis = {
@@ -436,9 +435,9 @@ export function diagnoseStorageBridge(
       detail: 'GUI 排序表里没有可用条目（纯 API 建的会话不进该表；前端只在"存过会话顺序"时才写键）',
     };
   }
-  const target = normCwd(cwd);
-  const hits = [...new Set(entries.filter((entry) => normCwd(entry.path) === target).map((entry) => entry.workspaceId))];
-  const nearMatches = collectNearMatches(entries, cwd);
+  const target = normCwd(cwd, platform);
+  const hits = [...new Set(entries.filter((entry) => normCwd(entry.path, platform) === target).map((entry) => entry.workspaceId))];
+  const nearMatches = collectNearMatches(entries, cwd, platform);
   if (hits.length === 1) {
     return { ...base, state: 'hit', workspaceId: hits[0], nearMatches, entryCount: entries.length, detail: '唯一命中' };
   }
@@ -461,7 +460,7 @@ export function diagnoseStorageBridge(
 }
 
 /** 缓存层的逐路诊断（缓存是 SwarmOps 自己的产物，坏掉只影响"省一次解析"） */
-export function diagnoseWorkspaceCache(harnessHome: string, cwd: string): WorkspaceSourceDiagnosis {
+export function diagnoseWorkspaceCache(harnessHome: string, cwd: string, platform: NodeJS.Platform = process.platform): WorkspaceSourceDiagnosis {
   const file = join(harnessHome, MAP_FILE);
   const base: WorkspaceSourceDiagnosis = {
     source: 'cache',
@@ -481,8 +480,8 @@ export function diagnoseWorkspaceCache(harnessHome: string, cwd: string): Worksp
   const map = parseWorkspaceMap(raw);
   if (map === null) return { ...base, state: 'invalid', detail: '缓存结构无效（缺少 byCwd 或值不是非空字符串）' };
   const entries = Object.entries(map.byCwd).map(([key, workspaceId]) => ({ workspaceId, path: key }));
-  const hit = map.byCwd[normCwd(cwd)];
-  const nearMatches = collectNearMatches(entries, cwd);
+  const hit = map.byCwd[normCwd(cwd, platform)];
+  const nearMatches = collectNearMatches(entries, cwd, platform);
   if (hit !== undefined) {
     return { ...base, state: 'hit', workspaceId: hit, nearMatches, entryCount: entries.length, detail: '唯一命中' };
   }

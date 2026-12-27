@@ -7,8 +7,11 @@ const WORKER = 'session-11111111-2222-4333-8444-555555555555';
 const COMMAND = "formal package launcher --session-id 'locked' --after-seq '9' --relay; exit $LASTEXITCODE";
 function call(name, args, seq, id, time = 200) { return { type: 'tool/call', seq, time, data: { name, callId: id, arguments: JSON.stringify(args) } }; }
 function result(id, text, seq, time = 210) { return { type: 'tool/result', seq, time, data: { message: { toolCallId: id, isError: false, content: [{ type: 'text', text }] } } }; }
-function fixture(kind = 'completed') {
+function fixture(kind = 'completed', shell = 'powershell') {
   const protocol = kind === 'completed' ? 'RELAY_END' : 'RELAY_STOP';
+  const tool = shell === 'powershell' ? 'pwsh' : 'bash';
+  const jobId = tool === 'pwsh' ? 'pwsh-42' : 'bash-02e816ab80424a10';
+  const command = shell === 'powershell' ? COMMAND : "env 'ELECTRON_RUN_AS_NODE=1' '/Applications/DSH Desktop.app/Contents/MacOS/DSH Desktop' '/installed/cli.js' watch --relay";
   const exit = kind === 'error' ? 1 : 0;
   const output = [
     'RELAY_BEGIN ' + JSON.stringify({ session_id: WORKER, after_seq: 9, started_at_ms: 200 }),
@@ -16,14 +19,14 @@ function fixture(kind = 'completed') {
     `[status: completed, exit code: ${exit}]`,
   ].join('\n');
   return {
-    dispatcherEvents: [call('subagent', { prompt: `Run exactly: ${COMMAND}` }, 1, 'dispatch', 100), result('dispatch', `Subagent id: ${WATCHER}`, 2, 201)],
+    dispatcherEvents: [call('subagent', { prompt: `Run exactly: ${command}` }, 1, 'dispatch', 100), result('dispatch', `Subagent id: ${WATCHER}`, 2, 201)],
     watcherEvents: [
-      call('pwsh', { command: COMMAND, run_in_background: true }, 1, 'launch'),
-      result('launch', 'Started background job pwsh-42', 2),
-      call('job_output', { job_id: 'pwsh-42', wait: true }, 3, 'output'),
+      call(tool, { command, run_in_background: true }, 1, 'launch'),
+      result('launch', `Started background job ${jobId}`, 2),
+      call('job_output', { job_id: jobId, wait: true }, 3, 'output'),
       result('output', output, 4),
     ],
-    watcherSessionId: WATCHER, workerSessionId: WORKER, command: COMMAND,
+    watcherSessionId: WATCHER, workerSessionId: WORKER, command, shell,
     frozenAfterSeq: 9, turnEndSeq: 20, turnEndKind: kind, acceptedAt: 50, turnEndMs: 500,
   };
 }
@@ -31,6 +34,26 @@ function editOutput(input, fn) { input.watcherEvents[3].data.message.content[0].
 
 test('SO-04 native parent dispatch + exact background launch + completed job/relay terminal correlate', () => {
   assert.deepEqual(inspectWatcherEvidence(fixture()), { ok: true, jobId: 'pwsh-42', dispatchSeq: 1, launchSeq: 1, closedSeq: 4 });
+});
+test('Mac bash native job ids correlate using the trusted POSIX launcher shell', () => {
+  assert.deepEqual(inspectWatcherEvidence(fixture('completed', 'posix-sh')), { ok: true, jobId: 'bash-02e816ab80424a10', dispatchSeq: 1, launchSeq: 1, closedSeq: 4 });
+  assert.equal(inspectWatcherEvidence(fixture('error', 'posix-sh')).ok, true);
+  const qualified = fixture('completed', 'posix-sh'); qualified.watcherEvents[0].data.name = 'functions.bash';
+  assert.equal(inspectWatcherEvidence(qualified).ok, true);
+});
+test('Mac shell matching never accepts a pwsh result, ambiguous ids, malformed ids or a different job output', () => {
+  const wrongTool = fixture('completed', 'posix-sh'); wrongTool.watcherEvents[0].data.name = 'pwsh';
+  assert.equal(inspectWatcherEvidence(wrongTool).ok, false);
+  const wrongShell = fixture('completed', 'posix-sh'); wrongShell.shell = 'powershell';
+  assert.equal(inspectWatcherEvidence(wrongShell).ok, false);
+  for (const text of ['Started background job pwsh-42', 'Started background job bash-abc', 'Started background job bash-02e816ab80424a101', 'Started background job bash-02e816ab80424a10 and pwsh-42']) {
+    const input = fixture('completed', 'posix-sh'); input.watcherEvents[1].data.message.content[0].text = text;
+    assert.equal(inspectWatcherEvidence(input).ok, false, text);
+  }
+  const wrongJob = fixture('completed', 'posix-sh'); wrongJob.watcherEvents[2].data.arguments = JSON.stringify({ job_id: 'bash-ffffffffffffffff' });
+  assert.equal(inspectWatcherEvidence(wrongJob).ok, false);
+  const fake = fixture('completed', 'posix-sh'); fake.watcherEvents[0].type = 'assistant/message';
+  assert.equal(inspectWatcherEvidence(fake).ok, false);
 });
 test('SO-04 aborted/error watcher records retain their real terminal and exit code', () => {
   assert.equal(inspectWatcherEvidence(fixture('aborted')).ok, true);

@@ -12,7 +12,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { Context } from '@deepseek-ai/cordis';
+import { SkillRegistry, renderSkillContent } from '@deepseek-ai/dsh-skill';
 import { pathToFileURL } from 'node:url';
 
 const REPO_ROOT = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
@@ -105,6 +108,65 @@ test('OB2.5 provider.list()/get() 从包内真实读取；describe() 给出真�
   assert.match(described.shadowing.note, /rank 400/);
   assert.match(described.shadowing.note, /不能断言/);
   assert.match(described.shadowing.howToCheck, /provider/);
+});
+
+test('首效入口：provider 目录资源经真实 dsh-skill registry/render API 可定位，正文 SHA 不变', async () => {
+  const host = await loadHost();
+  const { ctx, registered } = mockCtx();
+  host.apply(ctx, {});
+  // Use the installed public API, not a mock that simply tolerates extra fields.
+  const registry = new SkillRegistry(new Context());
+  const dispose = registry.registerProvider(() => registered[0]);
+  try {
+    const listed = await registry.list();
+    assert.equal(listed.length, 3);
+    for (const item of listed) {
+      assert.ok(isAbsolute(item.path));
+      assert.deepEqual(item.resourceBase, { kind: 'directory', path: dirname(item.path) });
+      const loaded = await registry.get(item.name);
+      assert.deepEqual(loaded.resourceBase, item.resourceBase);
+      const source = readFileSync(item.path, 'utf8');
+      assert.equal(loaded.content, source, 'resource metadata must not be injected into the core body');
+      const rendered = renderSkillContent(loaded);
+      assert.ok(rendered.includes(`Base directory for this skill: ${item.resourceBase.path}`));
+      assert.match(rendered, /Load referenced resources only as needed/);
+      const instructions = rendered.split('<skill_instructions>\n')[1].split('\n</skill_instructions>')[0];
+      const sha = (body) => createHash('sha256').update(body, 'utf8').digest('hex');
+      assert.equal(sha(instructions), sha(source), 'independent native body SHA must remain identical');
+    }
+    const batch = await registry.get('batch-dispatch-dsh');
+    assert.match(batch.description, /用SwarmOps/);
+    assert.match(batch.description, /不强制 Hello/);
+    for (const file of ['demo.md', 'qa.md', 'incident-history.md']) {
+      const resource = readFileSync(resolve(batch.resourceBase.path, 'resources', file), 'utf8');
+      assert.ok(resource.length > 500, `${file}: actual package resource must be readable`);
+      assert.ok(!batch.content.includes(resource), `${file}: must not be appended to loaded instructions`);
+    }
+    assert.ok(batch.content.length < 8000, 'short core budget is a static regression bound, not a runtime token guarantee');
+    assert.ok(!batch.content.includes('## QA 测试模式'));
+  } finally {
+    dispose();
+  }
+});
+
+test('provider 保留 legacy references 排序拼接，resources 不自动 append', async () => {
+  const host = await loadHost();
+  const dir = scratch('resource-contract');
+  const root = join(dir, 'skills', 'batch-dispatch-dsh');
+  mkdirSync(join(root, 'references'), { recursive: true });
+  mkdirSync(join(root, 'resources'), { recursive: true });
+  const core = '---\nname: batch-dispatch-dsh\n---\n\n# Core\n';
+  writeFileSync(join(root, 'SKILL.md'), core, 'utf8');
+  writeFileSync(join(root, 'references', 'b.md'), 'LEGACY B', 'utf8');
+  writeFileSync(join(root, 'references', 'a.md'), 'LEGACY A', 'utf8');
+  writeFileSync(join(root, 'resources', 'large.md'), 'OPTIONAL ONLY', 'utf8');
+  const { ctx, registered } = mockCtx();
+  host.apply(ctx, { skillsRoot: dir });
+  const loaded = await registered[0].get({ name: 'batch-dispatch-dsh' });
+  assert.equal(loaded.content, `${core}\n\n<!-- references/a.md -->\n\nLEGACY A\n\n<!-- references/b.md -->\n\nLEGACY B`);
+  assert.ok(!loaded.content.includes('OPTIONAL ONLY'));
+  assert.equal(readFileSync(resolve(loaded.resourceBase.path, 'resources/large.md'), 'utf8'), 'OPTIONAL ONLY');
+  // Leave this small fixture in the workspace scratch area; never delete user data.
 });
 
 // 真机故障回归：宿主直接读取 skill.invocation.modelInvocable / userInvocable。

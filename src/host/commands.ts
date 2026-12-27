@@ -51,6 +51,46 @@ import {
   detectRepoExposure,
 } from '../core/firstrun.js';
 import type { RepoExposure } from '../core/firstrun.js';
+import { inspectCandidateGeneration } from '../core/candidate-generation.js';
+import type { CandidateGenerationObservation } from '../core/candidate-generation.js';
+
+export interface CommandGenerationReadiness {
+  entry: string | null;
+  harnessHome: string | null;
+  observation: CandidateGenerationObservation | null;
+  reason: string | null;
+}
+
+/** Only this running module and the host-injected home: never packageRoot, overrides or default-layout guesses. */
+export function inspectCommandGeneration(env: NodeJS.ProcessEnv = process.env): CommandGenerationReadiness {
+  let entry: string | null = null;
+  try { entry = fileURLToPath(import.meta.url); } catch { /* Unknown stays unknown. */ }
+  const home = env['DSH_HOME'];
+  if (typeof home !== 'string' || home.trim() === '' || !path.isAbsolute(home)) {
+    return { entry, harnessHome: null, observation: null, reason: '宿主进程未提供绝对 DSH_HOME，无法核实实际 harnessHome；不使用默认目录或覆盖变量猜测。' };
+  }
+  return { entry, harnessHome: home, observation: inspectCandidateGeneration(entry, home), reason: null };
+}
+
+/** Plugin-owned command output, not the host installation card or independent MCP-process evidence. */
+export function renderCommandGeneration(readiness: CommandGenerationReadiness): string {
+  const observation = readiness.observation;
+  const state = observation?.state ?? 'unknown';
+  const lines = [
+    `命令 generation：${state}；loaded=${observation?.loaded?.tag ?? '(unknown)'}；live=${observation?.live?.tag ?? '(unknown)'}`,
+    `  entry=${readiness.entry ?? '(unknown)'}；harnessHome=${readiness.harnessHome ?? '(unknown)'}`,
+  ];
+  if (observation !== null) lines.push(`  live 入口=${observation.livePath}`);
+  if (state === 'different') {
+    lines.push('  当前命令与磁盘 live 的 version+hash 不一致；请手动完全退出并重开 DSH 一次，再运行 /swarmops check。插件不会自动重启宿主。');
+  } else if (state === 'same') {
+    lines.push('  当前命令 entry 与磁盘 live 的 version+hash 一致；不证明完整依赖图或执行通过。');
+  } else {
+    lines.push(`  unknown：${readiness.reason ?? observation?.reason ?? 'generation 无法核实，不猜。'}`);
+  }
+  lines.push('  仅观察插件命令进程；独立 MCP 进程须另核 sessionFirstRunCheck 的 candidateIdentity.generation，不由本命令认证。');
+  return lines.join('\n');
+}
 
 /** 本包声明的三份 skill（与 `lib/index.js` 的 SKILLS 同名同目录） */
 export const HOST_SKILL_DIRS = ['batch-dispatch-dsh', 'session-log-watch-dsh', 'session-handoff'] as const;
@@ -284,6 +324,8 @@ export interface CheckInput {
   demo: DemoDirProbe;
   /** 当前 agent 作用域中每份同名 skill 的最终 provider；未取到时不猜。 */
   effectiveSkills?: EffectiveSkillProbe;
+  /** Collected from this module's entry and the command process's actual DSH_HOME. */
+  generation?: CommandGenerationReadiness;
   /** `dist/core/firstrun.js` 是否可加载（不可加载时 runId/落点/阶梯不可用） */
   runtime: { ok: boolean; reason: string | null };
 }
@@ -378,6 +420,7 @@ export function renderCheck(input: CheckInput): string {
   lines.push('  MCP 组件是否已连接由本命令无法独立查询；组件可分开启停，不以命令或技能可见推断 MCP 可用。');
   const candidate = commandCandidateIdentity();
   lines.push(`  命令候选观察：${candidate.detail}`);
+  lines.push(renderCommandGeneration(input.generation ?? inspectCommandGeneration()));
   lines.push('');
   lines.push('四、演示落点与版本控制暴露面');
   if (trusted.cwd === null) {
@@ -393,7 +436,7 @@ export function renderCheck(input: CheckInput): string {
       lines.push(`  已有演示：${demo.existing.length} 次（最近 ${demo.existing[demo.existing.length - 1]}）`);
       lines.push('  下一次会**新建**一个 runId 目录，不覆盖、不删除、不清空既有演示。');
     }
-    const exposureState = exposure.agentsIgnored === 'yes'
+    const exposureState = exposure.isRepo === false || exposure.agentsIgnored === 'yes'
       ? FIRST_RUN_STATE_LABELS['static-ok']
       : exposure.agentsIgnored === 'no'
         ? FIRST_RUN_STATE_LABELS['missing-prerequisite']
@@ -423,74 +466,30 @@ export function renderCheck(input: CheckInput): string {
   return lines.join('\n');
 }
 
-/** 渲染 `/swarmops guide`（详细说明；不执行任何动作） */
+/** Optional, real short task; never a prerequisite for the user's own request. */
+export const QUICK_TRY_REQUEST = '用 SwarmOps 新开一个会话，看看当前文件夹第一层有哪些文件类型，不读取文件内容、不改原文件，给我一份简短概况。';
+
+/** Short consumer guide; diagnostics remain available through explicit check. */
 export function renderGuide(input: { trusted: TrustedContext }): string {
-  const { trusted } = input;
-  const lines: string[] = [];
-  lines.push('SwarmOps · 首次体验说明（/swarmops guide）');
-  lines.push('');
-  lines.push('一、这个插件做什么');
-  lines.push('  把"多会话批次"变成可运维的动作：开一个执行窗干活、派一个独立看守只读跟踪、');
-  lines.push('  回到主窗按证据核验结果。它不是沙箱，也不替你判断业务对错。');
-  lines.push('');
-  lines.push('二、你会看到三个角色');
-  lines.push('  主窗（现在这里）：检查前置、要一次授权、投递任务、收口核验、向你汇报。');
-  lines.push('  执行窗（worker）：真正干活的会话，权限固定为完全控制（见第五节）。');
-  lines.push('  看守（watcher）：独立只读，按固定格式回报状态；不评分、不代写产物、不改权限。');
-  lines.push('');
-  lines.push('三、跑一次演示会发生什么');
-  lines.push('  1) 前置检查：工作区、模型路由、依赖、看守启动命令逐项核对；缺一项就不开窗。');
-  lines.push('  2) 一次性授权说明：会开 1 个执行窗 + 1 个看守，会写哪两个文件，用哪条模型路由');
-  lines.push('     以及可能费用，执行窗完全控制的实际风险。确认后不再逐步追问。');
-      lines.push('  可写性探针：check/guide 与纯检查只读；已授权且确需执行窗的正式任务，调度自动预演固定 UUID 专用探针，携同一 workspaceProbeId 程序确认、独占写入/回读后重检，不另问探针或有效期。dry_run 优先，默认不请求探针；失败或缺证原错停报，不重复刷、不绕门。探针回执仅证当前 MCP 进程，不代表 worker 能力。');
-  lines.push(`  3) 执行：执行窗在新建目录写 ${DEMO_FILE_NAME}，内容固定为 "${DEMO_CONTENT}"。`);
-  lines.push('  4) 看守：独立后台作业只读跟踪，报状态与终态；不判断成败。');
-  lines.push('  5) 收口：主窗**从磁盘回读**产物，按四级证据阶梯给出结论。');
-  lines.push('');
-  lines.push('四、证据阶梯（缺一级就不许往上写）');
-  lines.push('  ① accepted     上游已受理（只表示消息进去了）');
-  lines.push('  ② completed    轮次终态 completed（只表示这一轮结束）');
-  lines.push('  ③ 候选交付      产物路径/内容/时间/哈希四项核验通过');
-  lines.push('  ④ 核验通过      再加主窗独立回读 + 终态落在冻结游标之后 + 有 worker/看守证据');
-  lines.push('  只有到 ④ 才允许说"本次演示通过"。只报 completed 不算，看守报"通过"也不算。');
-  lines.push('');
-  lines.push('五、权限与风险（必须知道）');
-  lines.push('  执行窗固定 danger-full-access。**它不是文件系统沙箱**：执行窗在本机拥有与你相同的');
-  lines.push('  文件读写能力，上下文隔离不等于文件/进程隔离。演示任务限定在新建目录内，但越界在');
-  lines.push('  技术上不受限。已知取舍：workspace-write 在 Windows 桌面 DSH 上会让 pwsh 通道全瘫（D36 实测）。');
-  lines.push('  费用：模型调用真实计费，本工具不预估金额；演示只有一轮极短任务。');
-  lines.push('');
-  lines.push('六、不会做的事');
-  lines.push('  不执行 init、不改既有 AGENTS.md、不复制用户级 skill、不 stage Git、不改忽略规则、');
-  lines.push('  不删除任何文件、不覆盖既有文件、不动宿主配置。');
-  lines.push('');
-  lines.push('七、换成你自己的任务');
-  lines.push('  三个低风险模板（路径白名单与验收标准都可以改，但必须投递前写清）：');
-  lines.push('  1) 限定目录的文档整理：只改指定目录的 md，补统一小标题，不动正文句子。');
-  lines.push('  2) 代码只读审查：只读源码，产物是唯一写入点，条目要带路径+行号。');
-  lines.push('  3) 有序小任务：三步串行，每步一个文件，用 mtime 递增当顺序证据。');
-  lines.push('  命令行取同一份：swarmops firstrun templates');
-  lines.push('');
-  lines.push('八、第二次运行');
-  lines.push('  新 runId + 新目录；旧成果不覆盖、不删除、不清空。');
-  lines.push('  仍然走同一套前置检查与一次性授权；不因为上次跑过就跳过。');
-  lines.push('  不默认开多窗并行：并行要你明示授权，且每窗配独立看守。');
-  lines.push('');
-  lines.push('九、挂起 / 拒绝 / 失败 / 停止时怎么表现');
-  lines.push('  挂起：把问题与选项原样转达你，拿到选择再回投；不替你选。');
-  lines.push('  拒绝：说明"没执行"，不写成"失败"。');
-  lines.push('  失败：aborted / error / 读取失败三种分开报，不自动重试。');
-  lines.push('  投递 unknown：先核现场，**不自动重发**。');
-  lines.push('  停止看守：明确告诉你"停的是看守，业务可能还在跑"。');
-  lines.push('  主窗全程保持可交互：你随时可以插话、改要求或叫停。');
-  lines.push('');
-  if (trusted.sessionId !== null || trusted.cwd !== null) {
-    lines.push('当前上下文（仅供参考，本命令不据此执行任何动作）：');
-    lines.push(`  会话 ${trusted.sessionId ?? '(拿不到)'} · 工作区 ${trusted.cwd ?? '(拿不到)'}`);
-    lines.push('');
-  }
-  lines.push('想开始：写 `/swarmops <要做的活>`（例：`/swarmops 整理 docs 目录的文档`），由 SwarmOps 接住这一批并推进。');
-  return lines.join('\n');
+  return [
+    'SwarmOps · 一句话交活，看到真实执行和结果',
+    '',
+    '安装启用后，直接说“用 SwarmOps 帮我……”；也可用 /swarmops <要做的活>。',
+    '不用先学习 skill、复制命令或安装 Node/Python。环境识别、技能读取和前置检查由产品处理。',
+    '还没有任务？可选 /swarmops try：新开一个执行窗，给当前目录第一层的文件类型概况。',
+    '这是真实的短任务，不是固定 Hello 演示；有自己的任务就直接开始，不必先体验。',
+    '',
+    '每个工作区只问一次：是否允许 `.agents/` 写入（可选顺带忽略）、模型计费、完全控制权限；不另问探针或有效期。',
+    '执行窗当前使用 danger-full-access，**不是文件系统沙箱**；任务只读不等于权限只读。父会话不强制完全权限，仍以实际 sandbox 与看守启动证据为准。',
+    '不执行 init、不擅自删除/覆盖既有资料、不提交或发布、不修改共享服务；新增危险或越权动作仍须确认。',
+    '主对话只报真实状态：执行窗已创建 / 正在执行 / 需要你选择 / 结果可打开。',
+    '证据阶梯：已受理 ≠ 已执行完 ≠ 已核验；没拿到证据不说通过，缺前置不硬开窗。',
+    '长任务保留真实进度；等你回复时不代选。微任务主窗直接做，**只要开执行窗（含中任务）必须配独立看守**；子代理不算开窗。',
+    '',
+    '需要排错时再用 /swarmops check；check/guide 与纯检查只读，不会开窗、写探针或试跑模型。',
+    '更新包后用 /swarmops check 核对命令 generation 的 loaded/live 与 same/different/unknown；MCP 进程独立核实。不同则手动完全退出重开 DSH 一次，不自动重启；宿主安装提示仍以实际结果为准。',
+    input.trusted.cwd ? `当前工作区：${input.trusted.cwd}` : '开始前请在 DSH 选择工作区。',
+  ].join('\n');
 }
 
 /**
@@ -527,6 +526,7 @@ export function parseCommandInput(rawInput: unknown): ParsedCommandInput {
   const lower = text.toLowerCase();
   if (CHECK_ALIASES.has(lower)) return { kind: 'check' };
   if (GUIDE_ALIASES.has(lower)) return { kind: 'guide' };
+  if (['try', '体验', '试用'].includes(lower)) return { kind: 'handoff', text: QUICK_TRY_REQUEST };
   return { kind: 'handoff', text };
 }
 
@@ -574,13 +574,18 @@ export function buildHandoffPrompt(rawText: string, trusted: TrustedContext): st
   lines.push('用户需求原文（逐字保留，不要改写目标）：');
   lines.push(request);
   lines.push('');
-  lines.push('按 batch-dispatch-dsh 的「任务分级」先定档，再按该档的仪式做，不要默认走最重的做法：');
+  lines.push('先实际加载 batch-dispatch-dsh，再按「任务分级」定档；前置检查核真实 skill 正文 SHA，不能因 /swarmops 自带上下文跳过加载。命令上下文只减少猜测，不认证后续 MCP caller；调用前仍用原生 swarmops_current_context 取身份并接受独立核验。');
+  lines.push('按已加载规程定档，不默认走最重做法：');
   lines.push('  · 微任务（≤3 处编辑、纯新增本地资料、单文件小修）→ 本会话直接做完，不开窗、不派看守、不冻游标；');
-  lines.push('  · 中任务（单一目标、写面小、无中途决策）→ 单执行窗，看守按需（默认可免）；');
+  lines.push('  · 中任务（单一目标、写面小、无中途决策）→ 单执行窗，但**开窗后必须配独立看守**；window 开出去就必须有人看住终态。');
   lines.push('  · 真批次（多文件白名单、需独立复核、或含业务取舍）→ 全套：先核对前置，再开窗四值核验 → 冻游标 → 投递 → 独立看守 → 收口三查。');
   lines.push('判定存疑按更高一档，不得反向降档规避核验；但用户原文点名的做法优先于定档。汇报里写明本批定了哪一档、依据是什么。');
-   lines.push('若调用 sessionFirstRunCheck，taskProfile 必须与定档一致：固定演示=demo，普通中任务=medium（看守可免、不要求 demoPlan），真批次=batch（独立看守必需）。缺档位不得猜，缺证据先补证再重检，mayOpenWindow=false 时不开窗。');
-  lines.push('探针边界：check/guide、未获正式执行授权的纯检查和微任务均只读、不写探针。对已获授权且确需开执行窗的正式任务，调度自动预演专用探针，再以同一 workspaceProbeId 程序确认、独占写入/回读并重检；不另问探针或有效期。dry_run 优先，默认 probeWorkspace=false；仅真实回执与其余前置全齐才可继续。失败/缺证/过期无法重验即保留原错停报，不刷探针、不绕门、不提权。此授权不扩展到其它写入、提权、付费、测试、构建、部署、发布或删除。');
+  lines.push('若调用 sessionFirstRunCheck，taskProfile 与定档一致：演示=demo，中任务=medium（无须 demoPlan，但仍须独立看守），真批次=batch。子代理不算开窗。缺证先补证再重检；mayOpenWindow=false 时不开窗。');
+  lines.push('授权/确认：工具默认只预演，显式 dry_run=true 始终优先。已有任务授权且参数已核实的 sessionOpen/sessionPrompt 可直接 confirm=true，不必机械先预演。首次工作区授权仍保留 dry-run/confirm；授权 active 且原策略已核实的刷新可直接 confirm=true，随后重检前置，不另问已授事项。');
+  lines.push('探针边界：check/guide、未获正式执行授权的纯检查和微任务均只读、不写探针。已获授权且确需开执行窗的正式任务，首次按实际回执预演专用探针，再以同一 workspaceProbeId 程序确认、独占写入/回读并重检；授权 active 且原策略已核实的刷新沿原 ack 单次 confirm，随后重检前置，不重复首次预演。不另问探针或有效期。默认 probeWorkspace=false；仅真实回执与其余前置全齐才可继续。失败/缺证/过期无法重验即保留原错停报，不刷探针、不绕门、不提权。此授权不扩展到其它写入、提权、付费、测试、构建、部署、发布或删除。');
+  lines.push('拿到 accepted + watcherTask 后，下一步立即调用 native subagent，整段传入 watcherTask；父会话不先加载 watcher 全文，由子代理自行加载 session-log-watch-dsh。主窗仍独立用 sessionTurnRange 核验冻结区间首终态及对应产物，不用 watcher 自报代替验收。');
+  lines.push('进度只报简短事实：前置已核/执行窗已创建/投递已受理/看守已派/终态已取回/结果已核；accepted 不等于开始执行。todo 按真实阶段更新，不硬性凑两次更新。');
+  lines.push('权限：父会话不强制完全权限，但以实际 sandbox 与看守启动证据为准；本次 workspace-write 通过不保证所有环境都够。worker 固定 danger-full-access，不是文件系统沙箱，不自动提权或重启。');
   lines.push('边界：只做这一批；扩范围、改权限、提交或发布，先问用户；执行窗带回的问题与选项原样转达用户，不替用户做选择；投递 unknown 时先核对现场，不自动重发；汇报分开说"已受理／已执行完／尚未验证"，不要用"已完成"盖住未验证的部分。');
   lines.push('已有任务授权不重复确认；用户点名执行方式只决定任务做法，不覆盖前置事实、安全门或权限边界。前置缺证先补齐真实证据并重新检查；mayOpenWindow=false 时不得开窗，用户授权不能替代核验。真正新增的业务取舍或危险/越权动作仍先问用户。');
   lines.push('如果 pwsh 或看守启动失败：不请求提权、不改文件权限，保留原始错误并说明实际支持的权限范围。只读回取可用于核实现场，但不等于独立看守；本档必须看守时停止继续派发，不能静默免除必需看守或宣称完整闭环通过。');
@@ -615,6 +620,7 @@ export function renderHandoffReceipt(rawText: string, trusted: TrustedContext): 
   lines.push('还没做：开窗、投递、派看守、改权限——要不要开窗由这一批的规模决定，真要开窗会先做前置检查。');
   lines.push('要扩范围、改权限、提交或发布，会先来问你。');
   if (trusted.cwd !== null) lines.push(`工作区：${trusted.cwd}`);
+  lines.push('/swarmops check 查看版本就绪；更新后不一致须手动完全退出重开 DSH 一次。');
   return lines.join('\n');
 }
 
@@ -768,7 +774,7 @@ export function registerSwarmopsCommand(
       name: COMMAND_NAME,
       description:
         'SwarmOps：把一批工作交给它——开执行窗、派独立看守、带回结果与待决策项。'
-        + '不带内容时只做前置检查（/swarmops check），看完整说明用 /swarmops guide。'
+        + '可直接交代任务，或用 /swarmops try 做短真实体验；check 只检查，guide 看简要说明。'
         + '交接本身不开窗、不投递、不改权限。',
       input: { hint: '<要做的活>' },
       handler: async (invocation: CommandInvocationLike | undefined): Promise<HostCommandResult> => {
@@ -790,6 +796,7 @@ export function registerSwarmopsCommand(
               exposure: detectRepoExposure(trusted.cwd ?? ''),
               demo: probeDemoDirs(trusted.cwd),
               effectiveSkills,
+              generation: inspectCommandGeneration(env),
               runtime,
             }),
           };

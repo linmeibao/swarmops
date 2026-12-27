@@ -2,6 +2,8 @@ English | [中文](<README.zh-CN.md>)
 
 <h1 align="center">SwarmOps: Let AI Do the Work, Not Make You Watch It</h1>
 
+> **Status:** Archived personal research experiment for DSH desktop session orchestration. No longer maintained; kept for design reference only.
+
 <p align="center"><strong>Connect task planning, progress tracking, and result checks in AI development—spend less time nudging work forward and copying messages around.</strong></p>
 
 <p align="center">
@@ -37,7 +39,7 @@ Give the batch plan to SwarmOps and let the main conversation take over dispatch
 >
 > Arrange execution within the confirmed scope. After each batch, check the results and tell me what was done and what remains. Bring back anything that needs my decision.
 
-**The main conversation plans and checks, execution windows do the work, and a watcher tracks status.**
+**The main conversation plans and checks, execution windows do the work, and independent watchers track status.** Every execution window—including a medium task—gets its own independent watcher. A DSH subagent is not an additional execution window. When the work finishes, the main conversation brings back the results and checks; you do not need to ask again.
 
 ![In a bright studio, a developer rests with a cat while a foreman assigns tasks, a robot executes work, and an owl watches the status](<docs/assets/ChatGPT 图像 2026年10月30日 16_06_13-6.png>)
 
@@ -61,7 +63,7 @@ For every returned batch, focus on three things: **what was done, what was check
 
 ### 👷 One batch run, six stages
 
-**Authorize → Open window → Execute → Watch → Verify → Accept**. The foreman dispatches and checks the work, the owl observes status, and the results are returned to you at the end.
+**Authorize the workspace once → Open window → Execute → Watch → Verify → Accept**. The foreman dispatches and checks the work, the owl observes status, and the main conversation brings the results back without another prompt from you.
 
 ![Bright six-panel workflow comic: authorization, opening a window, execution, watching, verification, and handoff; the owl only observes, the main conversation checks, and the user accepts](<docs/assets/ChatGPT 图像 2026年10月30日 16_06_20-10.png>)
 
@@ -79,12 +81,17 @@ SwarmOps works through **MCP tools, a CLI, and skill procedures**. It currently 
 
 ## 🚀 Ready to try it? Start here
 
-> **[Run a small batch first → Quickstart](<docs/QUICKSTART.md>)**
+> **Install and enable → Describe the task → Authorize this workspace once → See real execution and results.** [Quickstart](<docs/QUICKSTART.md>)
 
-- **Already integrated:** Run the read-only prerequisite check first; no reinstall is needed.
-- **Integrating for the first time:** Follow the source setup steps in the Quickstart.
+1. Install the local candidate package from DSH's plugin page and enable it, using your configured model and workspace.
+2. Say “Use SwarmOps to …”. No skill warm-up, copied commands, or developer environment is required from the user.
+3. No task yet? `/swarmops try` is a supported, optional real experience: a separate-session summary of top-level file types, without reading contents or modifying originals. It is not a mandatory demo before your own work. Bare `/swarmops` still only runs the read-only `check`; it does not start a task.
 
-**The current version is a v0.1.0 development candidate** and has not been released on npm, as a Release, or in a plugin marketplace. Existing validation is primarily from Windows desktop DSH. Execution windows have full-control permissions and are not sandboxes; model calls use your account and incur costs. See Validation status and [Security](<docs/SECURITY.md>) for details and limitations.
+**One-time authorization per workspace:** before the first execution, one request covers permission to write run records under `.agents/`, whether to also add `.agents/` to ignore rules, and acknowledgment of model charges and full-control execution-window permissions. Once approved, subsequent tasks in this workspace do not repeat that request; another workspace needs its own authorization. Declining workspace execution authorization falls back to read-only: no execution window, run-record writes, or ignore-rule changes. New business decisions, out-of-scope work, deletion, and publication still need separate approval.
+
+**This is a v0.1.0 development candidate**, not an npm, Release, or marketplace publication; the version remains 0.1.0 before publication. The first-value changes still await authorized Mac device retesting; target timings and source tests are not achieved performance or coverage claims. Workers use fixed `danger-full-access`, not a file sandbox. The parent conversation does not require full control, but must rely on its actual sandbox and watcher-launch evidence; one successful `workspace-write` check does not establish sufficiency in every environment. Probes and run records have disclosed write scopes, and model calls use your account and incur costs. Cumulative cached-token counts are not a bill or a cost estimate. See [Security](<docs/SECURITY.md>).
+
+**After updating a candidate:** follow the host's actual installation result and any uninstall instructions; this plugin does not override them. An updated package may require manually fully quitting and reopening DSH once. Run `/swarmops check` to inspect the command's `loaded`/`live` generation tags (`swarmops+version+hash`) and `same`/`different`/`unknown`: `different` means fully quit and reopen once, then check again; `unknown` means unverifiable, not proof of readiness. The command uses its own running entry and actual host home, and cannot certify the independently running MCP process; check that process's `candidateIdentity.generation` through `sessionFirstRunCheck` separately. `guide` and handoff receipts point to this check. These are plugin command outputs, not a promise to change DSH's installation-success card or plugin details page; no automatic host restart is performed.
 
 <a id="docs"></a>
 
@@ -95,7 +102,7 @@ SwarmOps works through **MCP tools, a CLI, and skill procedures**. It currently 
 | How to integrate, check prerequisites, and run your first small batch | [Quickstart](<docs/QUICKSTART.md>) |
 | How the main conversation, execution windows, and watcher work together | [Architecture](<docs/ARCHITECTURE.md>) |
 | Permissions, data protection, and which actions require your approval | [Security](<docs/SECURITY.md>) |
-| What has been tested and what remains unverified | Validation status |
+| What changed between versions | [Changelog](<docs/CHANGELOG.md>) |
 
 <a id="support"></a>
 

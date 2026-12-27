@@ -25,9 +25,9 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 
+import { defaultAppDataDir, defaultHarnessLogPath } from '../../core/runtime.js';
 import { DshError } from '../../core/types.js';
 import type { DshAdapterOptions } from '../../core/types.js';
 
@@ -90,11 +90,6 @@ function splitCookiePair(setCookieValue: string): [name: string, value: string] 
   return [name, value];
 }
 
-/** 非 Windows 下的 %APPDATA% 兜底（DSH 本为桌面应用，路径形态以 Windows 为准） */
-function defaultAppDataDir(): string {
-  return process.env['APPDATA'] ?? join(homedir(), 'AppData', 'Roaming');
-}
-
 /**
  * DSH web 鉴权器。
  * 用法：new DshAuth() → 交给 DshRpc；rpc 层通过 ensureReady() 惰性建会话，
@@ -118,15 +113,15 @@ export class DshAuth {
 
   /**
    * 推导 harness.log 路径：
-   * harnessLogPath 选项 > dirname(dshHome)/logs/harness.log > %APPDATA%\dsh-desktop\logs\harness.log。
-   * 注意是 dirname(DSH_HOME)/logs，不是 DSH_HOME 自身下的 logs（本机实测布局）。
+   * harnessLogPath 选项优先，否则复用 Desktop 平台日志布局。
+   * Windows 使用 dirname(dshHome)/logs；Mac Desktop 使用 ~/Library/Logs/DSH Desktop。
    */
   private resolveHarnessLogPath(): string {
     const explicit = this.options.harnessLogPath;
     if (explicit !== undefined && explicit !== '') return explicit;
     const dshHome =
       this.options.dshHome ?? join(this.options.appDataDir ?? defaultAppDataDir(), 'dsh-desktop', 'harness');
-    return join(dirname(dshHome), 'logs', 'harness.log');
+    return defaultHarnessLogPath(dshHome);
   }
 
   /**

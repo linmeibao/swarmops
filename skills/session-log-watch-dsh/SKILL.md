@@ -1,11 +1,11 @@
 ---
 name: session-log-watch-dsh
-description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次执行窗、或用户说「帮我看守 / 盯一下 / watch it / keep an eye」时使用；以 CLI `swarmops watch --relay` 后台作业做只读持续看守（默认每棒 300 秒、总墙钟 2400 秒），按 RELAY_* 输出分类终态并固定格式回报。禁止 Playwright、直接读日志或自建监控脚本。
+description: SwarmOps 内部独立 watcher，由总调度按需加载，不要求用户先学两个 skill；用户只说「用SwarmOps…」先走总调度自然入口。已获真实目标/游标/完整命令后，以后台 CLI watch --relay 只读看守冻结后的首终态（默认每棒 300 秒、总墙钟 2400 秒），按 RELAY_* 与原生作业证据回报。禁止 Playwright、直接读日志或自建监控脚本。
 ---
 
 # SwarmOps 独立看守
 
-只读看守一个执行窗，如实回报。**照抄下面流程，不要发挥。**
+只读看守一个执行窗，如实回报。由看守子代理自行加载本 skill，父会话不需先加载全文。服务端 `watcherTask` 只是任务单，不证明已派发或原生作业已启动；加载后按同回包的冻结值、shell 与原样命令执行。**照抄下面流程，不要发挥。**
 
 ## 硬约束（违反任何一条 = 本次看守作废）
 
@@ -29,10 +29,10 @@ description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次�
 
 `RELAY_BEGIN` 新增 `started_at_ms`（同机毫秒时间戳）是已定义字段：独立核验用它拒绝 worker 终态后的回放冒充事前看守。旧版本无此字段仍可观察状态，但不能据此通过新版完整演示核验。
 
-**完整命令**：优先使用 `sessionPrompt.watcherCommand`，否则使用同一安装的 `swarmops launcher --json` 返回的 `command`。这是**整条后台命令**，已经含 `watch`、全部参数和 PowerShell 等待/退出结尾；不得再追加 `watch`、参数或漏掉结尾。必须在总调度的子代理任务单中逐字给出，供独立关联核对。
+**完整命令**：优先使用 `sessionPrompt.watcherCommand` 和同一结果的 `watcherShell`，否则使用同一安装的 `swarmops launcher --json` 返回的 `command` 与 `shell`。这是**整条后台命令**，已经含 `watch`、全部参数及所属 shell 所需的等待/退出处理；不得再追加 `watch`、参数或漏掉结尾。必须在总调度的子代理任务单中逐字给出，供独立关联核对。`shell=powershell` 用原生 `pwsh`，`shell=posix-sh` 用原生 `bash`；不能把 POSIX 命令交给 PowerShell，也不能要求用户另外安装 PowerShell。shell 或对应原生工具无法核实时，停报缺项，不猜工具或自建替代脚本。
 
 0. 若总调度没给 `sessionDir`：先调一次 `sessionLastReply({sessionId, cwd})`，取返回里的 `sessionDir`。
-1. **启动**：用 **pwsh** 工具跑这条命令，**必须带 `run_in_background: true`**（不带就是前台跑，会撞命令超时）。跑完记下返回的 **job id**。
+1. **启动**：按上述可信 shell 用 **pwsh 或 bash** 工具跑这条命令，调用形状均为 `{command: <整条命令>, run_in_background: true}`，只传业务参数。**必须带 `run_in_background: true`**（不带就是前台跑，会撞命令超时）。记下工具真实返回的 **job id**（Windows 示例 `pwsh-42`，Mac 示例 `bash-02e816ab80424a10`）；不能自己拼 ID，不能拿 watcher 会话 UUID 代替。
 
    ```text
    <watchCommand：插件输出的整条后台命令，原样执行>
@@ -50,7 +50,7 @@ description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次�
 2. **等作业结束**：调 `job_output({job_id: <上一步的 job id>, wait: true, timeout_ms: 600000})`（单次最多阻塞 10 分钟）。**`wait:true` 有超时上限——超时返回"运行中"是正常机制，不是作业结束**：直接以**同参数再调**，循环到作业真正结束。对**同一作业**重复 wait 不算"反复查"（禁的是查多个作业、重启看守、自建监控）。等待期间只调同一作业的 `job_output`；**例外仅限本规程要求的 `send_message` 中间态/异常/守候中回报**，发完继续等原 job，不多余输出、不做其他操作。每次 `job_output` 返回（含超时仍运行中）先检查可见输出：若见到已定义的 `RELAY_UNKNOWN_STATE` 行，按原文向主窗口 `send_message` 回报一次，再以同参数等原 job；同一行在后续累计输出中重现不重复通知，不同原文分别保留。若直到作业结束才可见，则附终报，不补称已提前通知。**只承诺返回时可见即报，不承诺实时可见**；不为提前发现而缩短 wait、短轮询、增设第二作业或读取日志。**长期无进展必须中期回报（2026-10-20 QA-R5 实证：总舵主被唤醒后悬挂，relay 9 棒 40 分钟全程 `WAITING_START`+`agent/inbox/spliced` 零信号，watcher 连续 4 次 wait 静默无声，主窗口 40 分钟不知情）**：累计等待每超过 10 分钟、或作业输出自上次等待以来没有新增 `RELAY_*` 行时，先向主窗口发一条「守候中」回报（job id / 已守时长 / 当前最后一条有效行原文），再继续同参数 wait——**不得无声静默等总墙钟**。读**完整输出**后进入下一步。
 3. **结束后完整分类**：按下文区分协议行、stderr 诊断与未知异常，再按表中 `RELAY_*` 行定性；不取代第 2 步每次返回时的可见中间态回报。
 4. **只有终态**才拉正文：`sessionTurnRange({sessionId, cwd, seqFrom: <冻结值 + 1>, seqTo: <turn_end_seq>})`（D34 起定向回取是 `sessionTurnRange` 的语义；`sessionLastReply` 只取最后一轮、不吃 seq 参数）。"冻结值" = 你给 `--after-seq` 的那个数字。
-5. **按模板回报**。
+5. **按模板回报**。终报注明真实原生 job id（不是 watcherSessionId）；向原生父代理通道回报，不猜父 ID。父会话仍须独立 `sessionTurnRange` 验收，看守回取正文不代替主窗核验。
 
 ## 中间态回报（RELAY_WAITING_INPUT，D37/D39）
 
@@ -109,7 +109,9 @@ description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次�
 
 **边界来源：用户 2026-10-22 纠正 R7 误判**（已知非致命诊断 ≠ 需用户拍板）。watcher 侧只负责如实记录；调度侧「授权内常规运行判断自行处理、不新增人工审批」的分流口径见 `batch-dispatch-dsh` skill 的「主窗口决策转问」节首段，此处引用不复述。
 
-只认下列两行——**逐字**，且必须成对紧邻出现（警告行 + 紧随其后的 trace-warnings 提示行）：
+Mac 原生 bash 工具已观察到的单行诊断：`bash: warning: setlocale: LC_ALL: cannot change locale (C.UTF-8): No such file or directory`。只对这一行逐字匹配时，保留原文、继续等同一作业，不自行改 locale/环境或重启；仍必须由原生 job 退出状态及 RELAY 行核对结果，不以该警告覆盖非零退出或协议错误。其他 locale 警告（包括 Perl 多行诊断）不自动套用。
+
+另只认下列 UNDICI 两行——**逐字**，且必须成对紧邻出现（警告行 + 紧随其后的 trace-warnings 提示行）：
 
 ```text
 (node:<pid>) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
@@ -129,6 +131,7 @@ description: SwarmOps 独立 watcher 协议。总调度需要看守某个批次�
 看守回报
 - 目标：sessionId=<uuid>  cwd=<路径>  sessionDir=<路径>
 - 冻结游标：afterSeq=<数字>
+- 原生作业：job id=<工具真实返回值>；不是 watcherSessionId
 - relay 结果行：<原样逐字贴 RELAY_END / RELAY_STOP / RELAY_WAITING_INPUT / RELAY_STALLED 那一行>
 - 退出码：<0 / 1 / 3>
 - 终态 turn_end_seq：<终态填数字；非终态写"无（非终态）">

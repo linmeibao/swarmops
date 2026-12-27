@@ -7,6 +7,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const PROBE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const RECEIPT_TTL_MS = 10 * 60_000;
@@ -261,11 +262,61 @@ export interface SkillConsumptionEvidence {
   reason: string;
   callSeq?: number;
   resultSeq?: number;
+  /** Explicit provider from the old native wrapper; never invented for a directory wrapper. */
   provider?: string;
+  source?: 'provider-explicit' | 'directory-attested';
+  directory?: string;
   sha256?: string;
 }
 const record = (v: unknown): Record<string, unknown> | undefined =>
   typeof v === 'object' && v !== null && !Array.isArray(v) ? v as Record<string, unknown> : undefined;
+
+const normalizeSkillBody = (value: string): string => value.replace(/\r\n/g, '\n').trimEnd();
+interface ParsedSkillContent {
+  name: string;
+  body: string;
+  source: 'provider-explicit' | 'directory-attested';
+  provider?: string;
+  directory?: string;
+}
+
+/** Only the canonical native wrapper is evidence; body prose cannot supply resource metadata. */
+function parseSkillContent(text: string): ParsedSkillContent | undefined {
+  const wrapper = /^<skill_content name="([a-z0-9]+(?:-[a-z0-9]+)*)">\n<skill_resources>\n([\s\S]*?)\n<\/skill_resources>\n\n?<skill_instructions>\n([\s\S]*?)\n<\/skill_instructions>\n<\/skill_content>\n?$/.exec(text.replace(/\r\n/g, '\n'));
+  if (wrapper === null || !wrapper[3]!.trim()) return undefined;
+  // Keep the historical no-hint wrapper as well as the full official provider wrapper.
+  const provider = /^Resources for this skill are managed by provider "([^"\n]+)"\.(?:\nLoad referenced resources only as needed\.)?$/.exec(wrapper[2]!);
+  if (provider !== null) return { name: wrapper[1]!, body: wrapper[3]!, source: 'provider-explicit', provider: provider[1]! };
+  const directory = /^Base directory for this skill: ([^\n]+)\nResolve relative paths mentioned by this skill against the base directory before using them\. Load referenced resources only as needed\.$/.exec(wrapper[2]!);
+  if (directory === null) return undefined;
+  // dsh-skill escapeText escapes these three entities once. Decode once, not recursively.
+  const path = directory[1]!.replace(/&(amp|lt|gt);/g, (_, entity: string) => entity === 'amp' ? '&' : entity === 'lt' ? '<' : '>');
+  return { name: wrapper[1]!, body: wrapper[3]!, source: 'directory-attested', directory: path };
+}
+
+/**
+ * Derive the authority from this MCP module's package, never a tool argument or user directory.
+ * src/core and dist/core have the same package-relative depth. A copied module intentionally
+ * changes this authority and must bring its own matching package skills to be considered.
+ */
+function attestBundledSkillDirectory(directory: string, name: string, expectedContent: string): string | undefined {
+  if (!isAbsolute(directory) || directory.includes('\0')) return undefined;
+  const packageRoot = fileURLToPath(new URL('../../', import.meta.url));
+  const expectedRoot = join(packageRoot, 'skills', name);
+  if (!same(directory, expectedRoot)) return undefined; // Reject shadow copies, aliases and same-name prefixes.
+  try {
+    const info = lstatSync(expectedRoot);
+    const core = join(expectedRoot, 'SKILL.md');
+    const coreInfo = lstatSync(core);
+    if (!info.isDirectory() || info.isSymbolicLink() || !coreInfo.isFile() || coreInfo.isSymbolicLink()) return undefined;
+    const actualRoot = realpathSync(expectedRoot);
+    if (!same(actualRoot, join(realpathSync(packageRoot), 'skills', name))
+      || !same(realpathSync(directory), actualRoot) || !same(realpathSync(core), join(actualRoot, 'SKILL.md'))) return undefined;
+    // The expectedContent argument alone is not authority for the new directory form.
+    if (hash(normalizeSkillBody(readFileSync(core, 'utf8'))) !== hash(normalizeSkillBody(expectedContent))) return undefined;
+    return expectedRoot;
+  } catch { return undefined; }
+}
 
 /**
  * Read a real native skill tool call/result pair, not assistant prose mentioning
@@ -304,16 +355,32 @@ export function inspectBundledSkillConsumption(
   }
   const blocks = message['content'];
   const text = Array.isArray(blocks) ? blocks.map(record).filter(b => b?.['type'] === 'text').map(b => String(b!['text'] ?? '')).join('\n') : '';
-  const header = /^<skill_content name="([^"]+)">\r?\n<skill_resources>\r?\nResources for this skill are managed by provider "([^"]+)"\./.exec(text);
-  if (!header || header[1] !== name || header[2] !== 'swarmops-bundled') {
-    return { ok: false, reason: 'latest skill result does not identify the bundled provider', callSeq: latest.seq, resultSeq: seq, provider: header?.[2] };
+  const parsed = parseSkillContent(text);
+  if (parsed === undefined || parsed.name !== name) {
+    return { ok: false, reason: 'latest skill result lacks an unambiguous native resource wrapper and nonempty instructions', callSeq: latest.seq, resultSeq: seq };
   }
-  const start = text.indexOf('<skill_instructions>\n') >= 0 ? text.indexOf('<skill_instructions>\n') + '<skill_instructions>\n'.length
-    : text.indexOf('<skill_instructions>\r\n') >= 0 ? text.indexOf('<skill_instructions>\r\n') + '<skill_instructions>\r\n'.length : -1;
-  const end = text.lastIndexOf('</skill_instructions>');
-  const normalize = (s: string) => s.replace(/\r\n/g, '\n').trimEnd();
-  if (start < 0 || end < start || normalize(text.slice(start, end)) !== normalize(expectedContent)) {
-    return { ok: false, reason: 'loaded bundled instructions differ from the current package; reload the dispatch skill', callSeq: latest.seq, resultSeq: seq, provider: header[2] };
+  const evidence = { callSeq: latest.seq, resultSeq: seq, source: parsed.source,
+    ...(parsed.provider === undefined ? {} : { provider: parsed.provider }) };
+  let directory: string | undefined;
+  if (parsed.source === 'provider-explicit') {
+    if (parsed.provider !== 'swarmops-bundled') {
+      return { ok: false, reason: 'latest skill result does not identify the bundled provider', ...evidence };
+    }
+  } else {
+    directory = attestBundledSkillDirectory(parsed.directory!, name, expectedContent);
+    if (directory === undefined) {
+      return { ok: false, reason: 'native skill directory is not the exact current MCP package skill root, or its core content cannot be independently attested', ...evidence };
+    }
   }
-  return { ok: true, reason: 'native skill call/result and current package content independently match', callSeq: latest.seq, resultSeq: seq, provider: header[2], sha256: hash(normalize(expectedContent)) };
+  const digest = hash(normalizeSkillBody(expectedContent));
+  if (hash(normalizeSkillBody(parsed.body)) !== digest) {
+    return { ok: false, reason: 'loaded bundled instructions differ from the current package; reload the dispatch skill', ...evidence };
+  }
+  return {
+    ok: true,
+    reason: parsed.source === 'directory-attested'
+      ? 'native skill call/result, exact current package directory and independently read core content match'
+      : 'native skill call/result and current package content independently match',
+    ...evidence, ...(directory === undefined ? {} : { directory }), sha256: digest,
+  };
 }

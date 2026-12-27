@@ -50,12 +50,14 @@ async function loadHostCommand() {
   mkdirSync(dir, { recursive: true });
   const pairs = [
     [join(REPO_ROOT, 'src', 'core', 'firstrun.ts'), join(dir, 'firstrun.ts')],
+    [join(REPO_ROOT, 'src', 'core', 'candidate-generation.ts'), join(dir, 'candidate-generation.ts')],
     [join(REPO_ROOT, 'src', 'host', 'commands.ts'), join(dir, 'commands.ts')],
   ];
   for (const [from, to] of pairs) {
     const source = readFileSync(from, 'utf8')
       // 只重写相对说明符的扩展名：'../core/firstrun.js' → './firstrun.ts'
-      .replace(/from '\.\.\/core\/firstrun\.js'/gu, "from './firstrun.ts'");
+      .replace(/from '\.\.\/core\/firstrun\.js'/gu, "from './firstrun.ts'")
+      .replace(/from '\.\.\/core\/candidate-generation\.js'/gu, "from './candidate-generation.ts'");
     writeFileSync(to, source, 'utf8');
   }
   return await import(pathToFileURL(join(dir, 'commands.ts')).href);

@@ -8,24 +8,25 @@
 //   2. 近似条目（同末级目录名、仅大小写差异）被直接列出；
 //   3. 缺前置与"前置已满足仍失败"给出**不同**的下一步。
 //
-// OB2.7 的核心：原生依赖不可用时，诊断必须只说"逐包批准"这一条路，给出确切包名，
-// 不得建议全局允许脚本；且探针本身不抛（不能因为原生依赖坏了就让 server 起不来）。
+// OB2.7 的核心：包内原生资产不可用时点名缺项并要求修复插件，不要求工具链或脚本提权；
+// 探针本身不抛（不能因为原生依赖坏了就让 server 起不来）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
-const REPO_ROOT = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SCRATCH_ROOT = join(REPO_ROOT, 'tmp', 'ob2-scratch');
-const typeStripping = typeof process.features?.typescript === 'string' && process.features.typescript !== 'false';
 
+// npm test builds first. Use that payload rather than requiring TypeScript stripping
+// or guessing how source .js specifiers should resolve on a developer's Node version.
 async function loadWorkspace() {
-  return await import(pathToFileURL(join(REPO_ROOT, 'src', 'adapters', 'dsh', 'workspace.ts')).href);
+  return await import('../dist/adapters/dsh/workspace.js');
 }
 
 async function loadNative() {
-  return await import(pathToFileURL(join(REPO_ROOT, 'src', 'adapters', 'dsh', 'native.ts')).href);
+  return await import('../dist/adapters/dsh/native.js');
 }
 
 function scratch(label) {
@@ -43,7 +44,7 @@ function writeStore(harnessHome, workspaces, unitName = 'workspace') {
   );
 }
 
-test('OB2.6 store 诊断：缺失 / 结构无效 / 别家单元 / 歧义 / 无匹配 五种状态可分开报', { skip: !typeStripping }, async () => {
+test('OB2.6 store 诊断：缺失 / 结构无效 / 别家单元 / 歧义 / 无匹配 五种状态可分开报', {}, async () => {
   const { diagnoseBackendWorkspaceStore } = await loadWorkspace();
   const dir = scratch('ws-store');
 
@@ -88,7 +89,7 @@ test('OB2.6 store 诊断：缺失 / 结构无效 / 别家单元 / 歧义 / 无�
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('OB2.6 近似条目：仅大小写/尾分隔符差异、或同末级目录名时直接列出候选', { skip: !typeStripping }, async () => {
+test('OB2.6 近似条目：仅大小写/尾分隔符差异、或同末级目录名时直接列出候选', {}, async () => {
   const { diagnoseBackendWorkspaceStore } = await loadWorkspace();
   const dir = scratch('ws-near');
   writeStore(dir, {
@@ -120,7 +121,7 @@ test('OB2.6 近似条目：仅大小写/尾分隔符差异、或同末级目录�
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('OB2.6 桥接诊断：文件缺失 vs 有数据无匹配 分开报', { skip: !typeStripping }, async () => {
+test('OB2.6 桥接诊断：文件缺失 vs 有数据无匹配 分开报', {}, async () => {
   const { diagnoseStorageBridge } = await loadWorkspace();
   const dir = scratch('ws-bridge');
 
@@ -149,7 +150,7 @@ test('OB2.6 桥接诊断：文件缺失 vs 有数据无匹配 分开报', { skip
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('OB2.6 缓存诊断：坏 JSON 与结构无效分开，且不冒充命中', { skip: !typeStripping }, async () => {
+test('OB2.6 缓存诊断：坏 JSON 与结构无效分开，且不冒充命中', {}, async () => {
   const { diagnoseWorkspaceCache } = await loadWorkspace();
   const dir = scratch('ws-cache');
 
@@ -192,7 +193,7 @@ test('OB2.7 原生探针：不抛错、结论可复算；成功时给出二进�
   assert.ok(!/token|cookie|password|secret/i.test(text), '原生诊断投影不得含凭据字段');
 });
 
-test('OB2.7 失败诊断只给"逐包批准"这一条路：含确切包名，且不出现"全局允许脚本"', async () => {
+test('OB2.7 bundled native failures name the asset and request plugin repair, not toolchain/script-policy changes', async () => {
   const { probeZstd } = await loadNative();
   const status = await probeZstd();
   // 无论当前是否可用，nextSteps 的措辞契约都必须能被断言（不可用时才有内容）。
@@ -202,9 +203,6 @@ test('OB2.7 失败诊断只给"逐包批准"这一条路：含确切包名，且
     return;
   }
   assert.ok(steps.includes('@mongodb-js/zstd'), '必须给出确切包名');
-  assert.match(steps, /只批准这一个包|逐包/);
-  // 禁止建议：全局放开安装脚本保护。
-  assert.ok(!/关闭.{0,6}全局.{0,6}保护/.test(steps) || /不要关闭全局/.test(steps),
-    '不得建议关闭全局安装脚本保护（可以说"不要关闭"）');
-  assert.match(steps, /不要关闭全局/);
+  assert.match(steps, /修复|受支持的平台/);
+  assert.doesNotMatch(steps, /approve-builds|npm rebuild|node-gyp|全局允许脚本|关闭.{0,6}全局.{0,6}保护/);
 });

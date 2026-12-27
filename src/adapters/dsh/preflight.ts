@@ -143,7 +143,7 @@ export async function collectWorkspaceEvidence(options: WorkspaceEvidenceOptions
       skill = {
         id: skill.id, label: skill.label, state: evidence.ok ? 'static-ok' : 'unverifiable',
         detail: evidence.ok
-          ? `独立读取原生 skill 调用 ${evidence.callSeq} → 结果 ${evidence.resultSeq}；provider=${evidence.provider}；正文 SHA-256=${evidence.sha256} 与当前包一致。此项不证明模型执行质量。`
+          ? `独立读取原生 skill 调用 ${evidence.callSeq} → 结果 ${evidence.resultSeq}；来源=${evidence.source === 'directory-attested' ? `当前包资源目录 ${evidence.directory}（官方目录输出未提供 provider 标签）` : `provider=${evidence.provider}`}；正文 SHA-256=${evidence.sha256} 与当前包一致。此项不证明模型执行质量。`
           : evidence.reason,
         hint: evidence.ok ? undefined : '先通过原生 skill 工具加载当前插件的 batch-dispatch-dsh，再重新检查；不恢复旧用户副本冒充插件来源。',
       };

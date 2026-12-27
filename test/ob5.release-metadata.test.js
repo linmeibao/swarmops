@@ -52,8 +52,8 @@ test('OB5.1 版本为 0.1.0 候选，且 package.json 与 lock 两处根版本�
   assert.equal(lockRoot.name, pkg.name, 'lock 根 name 必须与 package.json 一致');
 });
 
-test('OB5.1 lock 只同步根元数据：依赖树、integrity 与 lockfileVersion 未被改写', () => {
-  // 本批纪律：只允许动根元数据。若有人顺手把整棵树刷了，这条会红。
+test('OB5.1 lock root metadata and pinned development dependency integrity remain consistent', () => {
+  // Release bundling may update development dependencies; every downloaded entry retains provenance.
   assert.equal(lock.lockfileVersion, 3, 'lockfileVersion 未变更');
   assert.deepEqual(lockRoot.dependencies, pkg.dependencies, 'lock 根 dependencies 与 package.json 一致');
   assert.deepEqual(lockRoot.devDependencies, pkg.devDependencies, 'lock 根 devDependencies 一致');
@@ -83,19 +83,21 @@ test('OB5.1 peer 只声明**真实用到**的那些，不抄他包的长列表',
   const peers = pkg.peerDependencies ?? {};
   const names = Object.keys(peers);
 
-  // 两个 peer，各自都有代码依据（2026-10-31 交接入口改造后新增第二个）：
+  // 三个 host peer，各自须有真实代码依据；不是另让用户安装运行环境：
   //   ① @deepseek-ai/dsh-skill —— 宿主侧 `inject ['skills']`（该 Service 名就是 "skills"，
   //      实测见 tmp 提取的 dsh-skill/lib/index.js:132）。
   //   ② @deepseek-ai/dsh-llm   —— `/swarmops <要做的活>` 交接时**动态导入** createUserMessage，
   //      用它把这一批交给当前会话。标为 optional：缺它只让交接降级报错，
   //      check / guide / 三份 skill / MCP 工具都不受影响。
-  assert.deepEqual(names, ['@deepseek-ai/dsh-skill', '@deepseek-ai/dsh-llm'],
-    '只允许这两个真实用到的 peer；其余 dsh-* 包本包既不 import 也不 inject');
+  assert.deepEqual(names.sort(), ['@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-skill', '@deepseek-ai/dsh-tools'],
+    '只允许三个有代码依据的host peer，不把宿主SDK包装成用户运行环境依赖');
 
   // 反证：这条 peer 有代码依据，不是凑数。
   const hostEntry = readText('lib/index.js');
   assert.match(hostEntry, /export const inject = \['skills'\]/,
     'lib/index.js 必须 inject skills 服务，否则这条 peer 是虚假依赖');
+  assert.match(hostEntry, /import\('@deepseek-ai\/dsh-tools'\)/u,
+    '原生上下文工具必须显式加载真实host SDK，不能隐藏依赖或伪造宿主协议');
 
   // 反证：dsh-llm 这条 peer 同样有代码依据，且必须是**可选**的——
   // 缺它时只影响交接，不能让插件整体加载失败。
@@ -121,9 +123,11 @@ test('OB5.1 peer 只声明**真实用到**的那些，不抄他包的长列表',
   assert.deepEqual(offenders, [], '本包不得 import @deepseek-ai/* 运行时包（否则应升级为 dependencies）');
 });
 
-test('OB5.1 peer 版本范围绑定实测内核 0.2.0-rc.2，且不覆盖到未验证的大版本', (t) => {
+test('OB5.1 peer retains the original baseline and explicitly admits the target Mac candidate, not future prereleases', (t) => {
   const range = pkg.peerDependencies['@deepseek-ai/dsh-skill'];
-  assert.equal(range, '^0.2.0-rc.2', '范围必须来自 OB1 支持矩阵的实测内核版本');
+  assert.equal(range, '^0.2.0-rc.2 || 0.2.1-rc.2', 'include the observed target Mac component version without claiming runtime acceptance');
+  assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-llm'], range);
+  assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-tools'], '0.2.0-rc.2 || 0.2.1-rc.2', '新增原生工具仅声明已观察的两个host版本，不扩大未测支持面');
 
   // semver 是**传递**依赖（@modelcontextprotocol/sdk 引入），不是本包的直接依赖。
   // 在测试里硬依赖它会制造隐性前提，所以拿不到就如实 skip，不降级成"通过"。
@@ -134,7 +138,11 @@ test('OB5.1 peer 版本范围绑定实测内核 0.2.0-rc.2，且不覆盖到未�
     t.diagnostic('semver 不可解析：跳过范围求值（不冒充通过）');
     return;
   }
-  const opts = { includePrerelease: true };
+  const opts = {};
+  assert.equal(semver.satisfies('0.2.1-rc.2', '^0.2.0-rc.2', opts), false, 'ordinary package-manager semver excludes a different prerelease tuple');
+  assert.equal(semver.satisfies('0.2.1-rc.2', range, opts), true, 'the observed target Mac version must be installable as a candidate');
+  assert.equal(semver.satisfies('0.2.1-rc.3', range, opts), false, 'do not silently admit unobserved next prereleases');
+  assert.equal(semver.satisfies('0.2.2-rc.1', range, opts), false);
   assert.equal(semver.satisfies('0.2.0-rc.2', range, opts), true, '必须覆盖本机实测内核 0.2.0-rc.2');
   assert.equal(semver.satisfies('0.3.0', range, opts), false, '不得把未验证的 0.3.x 纳入支持面');
   assert.equal(semver.satisfies('0.2.0-rc.1', range, opts), false,
@@ -185,8 +193,9 @@ test('OB5.7 scripts 无生命周期安装钩子（安装时不执行任意脚本
 
 test('OB5.5 files 白名单精确覆盖运行入口与完整根规范', () => {
   const expected = [
-    'dist/', 'lib/', 'skills/', 'templates/', 'cordis.patch.yml',
+    'dist/', 'lib/', 'skills/', 'templates/', 'vendor/', 'THIRD_PARTY_NOTICES.md', 'cordis.patch.yml',
     'README.md', 'README.zh-CN.md', 'LICENSE',
+    'docs/QUICKSTART.md', 'docs/QUICKSTART.zh-CN.md',
     'docs/SECURITY.md', 'docs/SECURITY.zh-CN.md',
     'docs/CONTRIBUTING.md', 'docs/CODE_OF_CONDUCT.md', 'docs/SUPPORT.md', 'docs/CHANGELOG.md',
   ];
@@ -206,6 +215,7 @@ test('OB5.5 files 排除说明文档、展示图片与截图索引', () => {
   // 根规范文档已迁入 docs/；只允许这些显式条目的文件进入运行包，
   // 不允许 docs/ 目录整体兜底，也不允许草稿、归档或说明文档混入。
   const allowedDocs = [
+    'docs/QUICKSTART.md', 'docs/QUICKSTART.zh-CN.md',
     'docs/SECURITY.md', 'docs/SECURITY.zh-CN.md', 'docs/CONTRIBUTING.md',
     'docs/CODE_OF_CONDUCT.md', 'docs/SUPPORT.md', 'docs/CHANGELOG.md',
   ];
@@ -272,31 +282,36 @@ test('OB5.6 lib/index.js 声明的 skill 目录名与实际磁盘一致（防改
 // OB5.7 运行依赖与 native 前置
 // ─────────────────────────────────────────────────────────────
 
-test('OB5.7 运行依赖只有两条，且都是代码里真实 import 的', () => {
-  assert.deepEqual(Object.keys(pkg.dependencies).sort(),
-    ['@modelcontextprotocol/sdk', '@mongodb-js/zstd']);
-
-  const mcpServer = readText('src/mcp/server.ts');
-  assert.match(mcpServer, /from '@modelcontextprotocol\/sdk\/server\/index\.js'/,
-    'MCP 传输依赖真实存在');
-
-  // zstd 已改为**惰性**加载（OB2.7）：不再出现在顶层 import，只出现在 native.ts 的
-  // 惰性 import 与探针里。这条断言守住"不许退回顶层静态 import"——
-  // 退回会让 server 在 native 缺失时 import 阶段就崩，十个工具静默消失。
+test('OB5.7 release is self-contained: official SDK is bundled and native assets are lazy, not install-time dependencies', () => {
+  assert.deepEqual(Object.keys(pkg.dependencies ?? {}), [], 'plugin installation must not download runtime dependencies');
+  assert.equal(pkg.devDependencies['@modelcontextprotocol/sdk'], '1.32.1');
+  assert.equal(pkg.devDependencies['@mongodb-js/zstd'], '7.0.0');
+  assert.match(readText('src/mcp/server.ts'), /from '\.\/sdk\.js'/);
+  assert.match(readText('src/mcp/sdk.ts'), /from '@modelcontextprotocol\/sdk\/server\/index\.js'/, 'the bundle still uses the official SDK');
+  assert.match(readText('scripts/bundle-sdk.mjs'), /bundle: true/);
+  assert.match(pkg.scripts.build, /scripts\/bundle-sdk\.mjs/);
   const nativeTs = readText('src/adapters/dsh/native.ts');
-  assert.match(nativeTs, /@mongodb-js\/zstd/, 'native.ts 负责 zstd 的惰性加载');
-
-  const watchTs = readText('src/adapters/dsh/watch.ts');
-  const topLevelZstd = watchTs.split('\n').filter((line) =>
-    /^import .*@mongodb-js\/zstd/.test(line));
-  assert.deepEqual(topLevelZstd, [], 'watch.ts 不得在顶层静态 import zstd（OB2.7 硬约束）');
+  assert.match(nativeTs, /vendor\/zstd/);
+  assert.doesNotMatch(nativeTs, /await import\('@mongodb-js\/zstd'\)/);
+  assert.deepEqual(readText('src/adapters/dsh/watch.ts').split('\n').filter(line => /^import .*@mongodb-js\/zstd/.test(line)), []);
 });
 
-test('OB5.7 native 诊断只给"逐包批准"一条路，不给"全局放开脚本"的建议', () => {
+test('OB5.7 bundled native diagnostics never ask the user to install a toolchain or bypass script policy', () => {
   const nativeTs = readText('src/adapters/dsh/native.ts');
-  assert.match(nativeTs, /@mongodb-js\/zstd/, '必须点名确切包名，用户才知道批准哪一项');
-  for (const bad of ['--ignore-scripts', 'ignore-scripts=false', 'strict-ssl=false']) {
-    assert.ok(!nativeTs.includes(bad), `诊断文案不得出现 ${bad}`);
+  assert.match(nativeTs, /@mongodb-js\/zstd/);
+  assert.match(nativeTs, /修复/);
+  for (const bad of ['--ignore-scripts', 'ignore-scripts=false', 'strict-ssl=false', 'pnpm approve-builds', 'npm rebuild', 'node-gyp rebuild']) {
+    assert.ok(!nativeTs.includes(bad), `diagnostics must not prescribe ${bad}`);
+  }
+  const manifest = readJson('vendor/zstd/manifest.json');
+  assert.deepEqual(manifest.assets.map(item => item.platform).sort(), ['darwin-x64', 'win32-x64']);
+  for (const asset of manifest.assets) {
+    assert.equal(asset.napi, 9);
+    assert.ok(existsSync(join(PKG_ROOT, 'vendor/zstd', asset.binaryPath)));
+    assert.ok(existsSync(join(PKG_ROOT, 'vendor/zstd', asset.wrapperPath)));
+  }
+  for (const license of ['vendor/zstd/LICENSE-MONGODB-APACHE-2.0.txt', 'vendor/zstd/LICENSE-ZSTANDARD-BSD.txt', 'vendor/zstd/LICENSE-NODE-ADDON-API-MIT.md', 'THIRD_PARTY_NOTICES.md']) {
+    assert.ok(existsSync(join(PKG_ROOT, license)), `retain third-party notice ${license}`);
   }
 });
 
